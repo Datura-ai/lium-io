@@ -1,5 +1,5 @@
 """DAH-6430: /hardware_utilization and /ping accept a signature bound to this executor's miner hotkey
-and a fresh timestamp; the legacy fixed-string form stays accepted while ACCEPT_UNBOUND_SIGNATURES."""
+and a fresh timestamp only; the legacy fixed-string form is refused."""
 
 import asyncio
 import time
@@ -43,12 +43,10 @@ def _bound(validator, purpose, miner_hotkey, timestamp, payload_cls):
         ("ping_request", PingPayload, auth.verify_ping_signature),
     ],
 )
-def test_bound_form(validator, purpose, payload_cls, verifier, monkeypatch):
+def test_bound_form(validator, purpose, payload_cls, verifier):
     now = int(time.time())
     asyncio.run(verifier(_bound(validator, purpose, OWN, now, payload_cls)))  # accepted
 
-    monkeypatch.setattr(auth, "ACCEPT_UNBOUND_SIGNATURES", False)
-    asyncio.run(verifier(_bound(validator, purpose, OWN, now, payload_cls)))  # accepted without the legacy path
     for refused in (
         _bound(validator, purpose, OWN, now - 60, payload_cls),  # stale
         _bound(validator, purpose, OTHER, now, payload_cls),  # another miner's nodes
@@ -60,23 +58,15 @@ def test_bound_form(validator, purpose, payload_cls, verifier, monkeypatch):
         assert err.value.status_code == 401
 
 
-def test_a_refused_bound_form_falls_back_to_the_legacy_one_while_accepted(validator):
-    # a stale bound signature (host clock off) with a valid legacy one: accepted during the rollout
-    asyncio.run(auth.verify_ping_signature(_bound(validator, "ping_request", OWN, int(time.time()) - 60, PingPayload)))
-
-
-def test_legacy_form_only_while_accepted(validator, monkeypatch):
+def test_the_legacy_form_is_refused(validator):
     legacy = PingPayload(signature=validator.sign(b"ping_request").hex())
-    asyncio.run(auth.verify_ping_signature(legacy))
-
-    monkeypatch.setattr(auth, "ACCEPT_UNBOUND_SIGNATURES", False)
     with pytest.raises(HTTPException) as err:
         asyncio.run(auth.verify_ping_signature(legacy))
     assert err.value.status_code == 401
 
 
 def test_the_rental_egress_apply_takes_the_bound_form_only(validator):
-    # DAH-6855: a new endpoint, so the legacy fixed string is never enough, even while it is accepted elsewhere
+    # DAH-6855: a new endpoint, so the legacy fixed string is never enough
     purpose, now = RENTAL_EGRESS_APPLY_PURPOSE, int(time.time())
     verify = auth.verify_rental_egress_apply_signature
     asyncio.run(verify(_bound(validator, purpose, OWN, now, RentalEgressApplyPayload)))  # accepted

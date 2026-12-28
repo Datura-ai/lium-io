@@ -26,7 +26,8 @@ SYSBOX_VERSION="0.7.2"
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
 # second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
 # 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear.
-LAYER_RESET_VERSION=8
+# 10 undoes the shifts of several failed starts (9 is another open branch's).
+LAYER_RESET_VERSION=10
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
 # output changes.
@@ -458,7 +459,12 @@ def docker_running():
 
 
 def back(i, base):
-    return i - base if base <= i < base + RANGE else i
+    start, count = base
+    # every failed Sysbox start adds start once more to an entry it finds shifted, so it can lie at 2, 3, ... times start;
+    # only where the range is one slice: elsewhere such an owner can be another slice's
+    if count == RANGE and i >= start and i % start < RANGE:
+        return i % start
+    return i - start if start <= i < start + RANGE else i
 
 
 def subid(name):
@@ -477,6 +483,8 @@ def subid(name):
 def pod_base(i, ids):
     # the start of the RANGE-sized slice of sysbox's range that id i falls in; None outside it (not shifted)
     start, count = ids
+    if count == RANGE and i % start < RANGE and i >= start:
+        return start  # the only slice, shifted once or more often
     return start + (i - start) // RANGE * RANGE if start <= i < start + count else None
 
 
@@ -799,7 +807,7 @@ def main():
         bu = pod_base(top.st_uid, uids)
         if bu is None:
             continue
-        base = (bu, pod_base(top.st_gid, gids) or gids[0] + (bu - uids[0]))
+        base = ((bu, uids[1]), (pod_base(top.st_gid, gids) or gids[0] + (bu - uids[0]), gids[1]))
         n = 0
         # a walk cut off with no start of the pod since (a power loss mid-walk, or Docker not starting it) resumes where
         # it stopped. Once Docker started the pod (after a timeout, Docker starts anyway), sysbox re-shifted its layer:
@@ -916,7 +924,7 @@ def bundle_mode(bundle):
     if bu is None or bg is None or bu - uids[0] != bg - gids[0]:
         print(f"unresolved: top owned {top.st_uid}:{top.st_gid}, not one slice of sysbox's range", flush=True)
         return UNRESOLVED
-    n = shift_layer(ROOT + resolved, (bu, bg))
+    n = shift_layer(ROOT + resolved, ((bu, uids[1]), (bg, gids[1])))
     print(f"{'would shift' if DRY else 'shifted'} {n} entries of ...{resolved[-80:]} back from {bu}", flush=True)
     return SHIFTED_BACK
 
@@ -946,7 +954,7 @@ def layer_mode(upper):
         print(f"refused: owners from several slices {sorted(slices)}")
         return 1
     offset = slices.pop()
-    shift_layer(ROOT + upper, (uids[0] + offset, gids[0] + offset))
+    shift_layer(ROOT + upper, ((uids[0] + offset, uids[1]), (gids[0] + offset, gids[1])))
     return SHIFTED_BACK
 
 
@@ -1388,8 +1396,18 @@ check_arch() {
     pf_fix "Architecture $arch — sysbox ships for x86_64 and aarch64 only." "Use an x86_64 or aarch64 host."
 }
 
+hwe_2204_packages() {
+    # $1 the running kernel. A host on NVIDIA's own kernel (DGX OS 6) stays on that line, and a driver that came as
+    # prebuilt modules needs them for the new kernel too, or the GPUs are gone after the reboot.
+    local flavour=generic modules
+    case "$1" in *-nvidia*) flavour=nvidia ;; esac
+    modules=$(dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' 'linux-modules-nvidia-*' 2>/dev/null \
+        | sed -nE "s/^ii *(linux-modules-nvidia-[0-9]+(-server)?(-open)?)-$flavour\$/\\1/p" | tail -1)
+    echo "linux-$flavour-hwe-22.04${modules:+ $modules-$flavour-hwe-22.04}"
+}
+
 check_kernel() {
-    local kernel version_id
+    local kernel version_id reboot=" && sudo reboot"
     kernel=$(uname -r)
     if kernel_supports_idmapped; then
         pf_pass "Kernel $kernel (>= 5.19, ID-mapped mounts available)."
@@ -1399,11 +1417,13 @@ check_kernel() {
         pf_pass "Kernel $kernel accepted because SYSBOX_SKIP_KERNEL_CHECK=1 is set."
         return 0
     fi
+    # a new kernel and a new driver share one reboot: the driver's FIX line, printed later, has it
+    (check_nvidia_driver) &>/dev/null || reboot="   # no reboot yet: the NVIDIA driver FIX below ends with it"
     version_id=$(os_release_field VERSION_ID)
     case "$version_id" in
         22.04) pf_fix "Kernel $kernel is below 5.19 — sysbox cannot pass GPUs through without ID-mapped mounts." \
-                   "sudo apt-get install -y linux-generic-hwe-22.04 && sudo reboot" \
-                   "Before rebooting: stop any rentals; 'dkms status' must list the nvidia module or the driver will not load on the new kernel." \
+                   "sudo apt-get install -y $(hwe_2204_packages "$kernel")$reboot" \
+                   "Before rebooting: stop any rentals; 'dkms status' must list the nvidia module, or the command above a linux-modules-nvidia package, or the driver will not load on the new kernel." \
                    "If this kernel is known to carry the ID-mapped mounts backport: $(self_cmd SYSBOX_SKIP_KERNEL_CHECK=1)" ;;
         20.04) pf_fix "Kernel $kernel is below 5.19 and Ubuntu 20.04 tops out at 5.15 even with HWE." \
                    "Upgrade the host to Ubuntu 22.04 or newer (sudo do-release-upgrade), then re-run this script." ;;
@@ -1559,17 +1579,19 @@ nvidia_driver_package() {
 driver_fix_lines() {
     # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
     # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
-    local required=$1 branch=${1%%.*} pkg candidate
+    local required=$1 branch=${1%%.*} pkg candidate fabric=""
     pkg=$(nvidia_driver_package)
     pkg=${pkg/580/$branch}
     # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
     # empty string, not a failure that set -e would turn into an exit before the fix lines print.
     candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
         | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
+    # NVSwitch servers (HGX, DGX): CUDA works only while Fabric Manager has the driver's exact version
+    command -v nv-fabricmanager &>/dev/null && fabric=1
     if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
-        echo "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; apt installs $candidate"
+        echo "sudo apt-get install -y $pkg${fabric:+ nvidia-fabricmanager-$branch} && sudo reboot   # stop rentals first; apt installs $candidate"
     else
-        echo "Install NVIDIA's $branch-branch driver $required or later from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+        echo "Install NVIDIA's $branch-branch driver $required or later${fabric:+, and Fabric Manager in the same version,} from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
     fi
     echo "After the reboot: $(self_cmd --check)"
 }
@@ -1980,8 +2002,8 @@ STORAGE_PROBE_MAX_ROOT_KIB=$((2 * 1024 * 1024))
 vloopback_storage_opt_unsupported() {
     # the executor's storage probe without the GPU: a node whose Docker refuses --storage-opt, or accepts it and does
     # not apply it (the containerd snapshotter ignores it, so the container sees the whole host disk), is rented
-    # without a disk limit, so no rental there ever gets a vloopback volume. A timeout or any other error leaves the
-    # plugin repair and mount test to run.
+    # without a container disk limit, and the validator installs the volume plugin its rentals use itself. A timeout or
+    # any other error leaves the plugin repair and mount test to run.
     local out kib
     if out=$(timeout "$VLOOPBACK_CLEANUP_TIMEOUT" docker run --rm --storage-opt size=1g "$VERIFY_IMAGE" df -kP / 2>&1); then
         kib=$(echo "$out" | awk 'NF { last = $2 } END { print last }')
@@ -1992,7 +2014,7 @@ vloopback_storage_opt_unsupported() {
     echo "$out" | grep -qi -e 'storage-opt' -e 'storage opt'
 }
 
-VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so rentals run without a disk limit and never use the plugin."
+VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so a rental's container has no disk limit. The validator installs the volume plugin its rentals use itself."
 # a renter filling an uncapped disk fills the Docker data-root and takes the host down; validators score such a node 0
 STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota, not the containerd image store; a size=1g container must see a root of about 1 GiB in df -kP /); one renter can fill it and take the node down."
 # the portal install puts lium in ~/.local/bin, which sudo does not search
@@ -2218,6 +2240,7 @@ fi
 step 1 7 "Pre-flight checks"
 
 if ! check_root || ! preflight_blocking; then
+    check_nvidia_driver || true   # its FIX line has the reboot that the kernel's FIX line leaves out
     preflight_summary || true
     echo "  Fix the lines above and re-run. Nothing was installed."
     exit 1
@@ -2299,13 +2322,14 @@ step 2 7 "Checking running containers"
 
 EXECUTOR_COMPOSE_DIR=""
 all_containers=$(docker ps --format "{{.Names}}" 2>/dev/null || true)
-has_validator=false has_executor=false has_unknown=false
+has_validator=false has_executor=false has_unknown=false has_backup=false
 unknown_list=""
 
 for name in $all_containers; do
     case "$name" in
         pod_*)       ;;  # handled by abort_on_active_rentals below
         filler_*)    ;;  # Lium's Default Job: kept through setup, see filler_list below
+        lium-storage-*) has_backup=true ;;  # a renter's backup or restore; it can run on after the rental ends
         container_*|lium_storage_check_*) has_validator=true ;;  # a validator's scrape or its vloopback test
         executor-*|executor_*)
             has_executor=true
@@ -2322,6 +2346,12 @@ abort_on_active_rentals
 
 if [ "$has_validator" = true ]; then
     fail "Validator check in progress (container_* or lium_storage_check_* containers). Wait ~30 seconds and retry."
+    exit 1
+fi
+
+if [ "$has_backup" = true ]; then
+    fail "A renter's backup or restore is running (lium-storage-* container). Do not stop it: that loses the backup."
+    fail "Run this script again when this prints nothing: docker ps -q --filter name=lium-storage-"
     exit 1
 fi
 

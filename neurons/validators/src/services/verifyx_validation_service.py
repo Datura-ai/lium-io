@@ -319,7 +319,7 @@ class VerifyXValidationService:
             "storage_throughput_test_gb": settings.verifyx.STORAGE_THROUGHPUT_TEST_GB,
             "network_timeout_seconds": settings.verifyx.NETWORK_TIMEOUT_SECONDS,
             # every run, not only the first pass: without the floor each speed-test direction waits the whole
-            # timeout and one slow leg stretches the test far past it (package tries keep the full timeout)
+            # timeout and one slow leg stretches the test far past it (all package tries share one full timeout)
             "network_floor_mbps": min(
                 settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
             ),
@@ -1249,6 +1249,9 @@ def _perform_verification_checks(payload: dict, *, record_tally: bool = True) ->
     network_stats, network_errors = _verify_network_test(
         challenge_data, response_data, record_tally=record_tally
     )
+    speedtest = response_data["network_execution"].get("speedtest") or {}
+    if "partial_download_mbps" in speedtest:
+        network_stats["partial_download_speed"] = speedtest["partial_download_mbps"]
     memory_stats, memory_errors = _verify_memory_test(challenge_data, response_data)
     storage_stats, storage_errors = _verify_storage_test(challenge_data, response_data)
     all_errors = network_errors + memory_errors + storage_errors
