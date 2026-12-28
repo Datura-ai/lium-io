@@ -373,6 +373,12 @@ def test_the_script_adds_up_its_streams(tmp_path):
     assert 0 < mbps <= STREAMS * 8 / 0.5 and error is None
 
 
+def test_a_stream_asks_for_a_file_that_fits_its_cap():
+    # 64-8bits.tflite is 125,162,496 bytes at this revision; a larger file overshoots what `head -c` counts.
+    assert shared_uplink_probe._DOWNLOAD_URL.endswith("/64-8bits.tflite") and 125_162_496 <= shared_uplink_probe.STREAM_CAP_BYTES
+    assert shared_uplink_probe._DOWNLOAD_URL in shared_uplink_probe._SCRIPT
+
+
 def test_the_script_reports_why_nothing_came(tmp_path):
     lines = _run_script(tmp_path, "echo 'wget: bad address' >&2; exit 1", "go\n")
 

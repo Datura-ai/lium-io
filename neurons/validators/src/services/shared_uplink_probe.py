@@ -19,7 +19,7 @@ from core.utils import _m, get_extra_info
 from services.overlay_path_probe import REDIS_TIMEOUT_SECONDS
 from services.redis_service import PENDING_RENTER_CREATE, RedisService, create_started_at_key
 from services.roce_link_probe import _connected, budget_left_for_probe
-from services.task.checks.container_download_speed import ENDPOINTS, download_speed_command
+from services.task.checks.container_download_speed import download_speed_command
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
 from services.task.models import JobResult
 
@@ -42,6 +42,11 @@ MARKER = "lium_uplink"
 _ERROR_CHARS = 200
 RENTED = "rented"
 
+# A file smaller than the cap: cut by `head -c`, a larger one leaves the node with more than is counted.
+_DOWNLOAD_URL = (  # 125,162,496 bytes
+    "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/64-8bits.tflite"
+)
+
 # busybox sh; a lost SSH session closes stdin, which ends the container at any point. As PID 1 the shell needs the trap.
 _SCRIPT = (
     "up() { cut -d' ' -f1 /proc/uptime; }; "
@@ -49,7 +54,7 @@ _SCRIPT = (
     "exec 3<&0; trap 'exit 1' TERM; { read _ <&3; kill $$; } & "
     "s=$(up); p=; "
     f"for i in $(seq {STREAMS}); do "
-    f"timeout {DOWNLOAD_SECONDS} wget -q -O - {shlex.quote(dict(ENDPOINTS)['hf'])} 2>/tmp/e$i "
+    f"timeout {DOWNLOAD_SECONDS} wget -q -O - {shlex.quote(_DOWNLOAD_URL)} 2>/tmp/e$i "
     f"| head -c {STREAM_CAP_BYTES} | wc -c >/tmp/n$i & p=\"$p $!\"; done; wait $p; e=$(up); "
     f"echo \"{MARKER} $(cat /tmp/n* | awk '{{s+=$1}} END {{print s+0}}') $s $e "
     f"$(cat /tmp/e* | head -c {_ERROR_CHARS} | tr '\\n' ' ')\""
