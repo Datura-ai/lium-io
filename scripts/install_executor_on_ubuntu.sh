@@ -92,6 +92,8 @@ apt_refresh() {
 install_base() {
   log "Installing base packages"
   $APT_INSTALL ca-certificates curl git build-essential apt-transport-https gnupg lsb-release software-properties-common
+  # Ubuntu 26.04 moved sg out of its default install; the docker group steps below and `lium mine` need it
+  command -v sg >/dev/null 2>&1 || $APT_INSTALL util-linux-extra
   ok "Base packages installed"
 }
 

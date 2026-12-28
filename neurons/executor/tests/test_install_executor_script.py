@@ -12,7 +12,8 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "install_executor_on_ubuntu.sh"
 
 STUBS = {
-    "apt-get": 'echo "apt-get $*" >> "$STATE/log"; [[ "$*" == *install*compose* && -n "$COMPOSE_INSTALLABLE" ]] && touch "$STATE/compose"; exit 0',
+    "apt-get": 'echo "apt-get $*" >> "$STATE/log"; [[ "$*" == *install*compose* && -n "$COMPOSE_INSTALLABLE" ]] && touch "$STATE/compose"; '
+    '[[ "$*" == *install*util-linux-extra* ]] && mv "$STATE/sg" "$(dirname "$0")/sg"; exit 0',
     # -v caches the password; with SUDO_NEEDS_PASSWORD, `sudo -n` fails until then
     "sudo": '[[ "$1" == -v ]] && { touch "$STATE/sudo_ok"; exit 0; }; [[ "$1" == -n ]] && shift; '
     '[[ -n "$SUDO_NEEDS_PASSWORD" && ! -f "$STATE/sudo_ok" ]] && { echo "sudo: a password is required" >&2; exit 1; }; '
@@ -36,7 +37,7 @@ STUBS = {
 
 
 def _run(
-    tmp_path: Path, compose: bool = True, tty: bool = False, **env: str
+    tmp_path: Path, compose: bool = True, tty: bool = False, sg: bool = True, **env: str
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     bin_dir, state = tmp_path / "bin", tmp_path / "state"
     bin_dir.mkdir()
@@ -48,8 +49,17 @@ def _run(
         path = bin_dir / name
         path.write_text(f"#!/usr/bin/env bash\n{body}\n")
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    system_path = "/usr/bin:/bin"
+    if not sg:
+        (bin_dir / "sg").rename(state / "sg")
+        tools = tmp_path / "tools"  # the host's own commands, without its sg
+        tools.mkdir()
+        for tool in Path("/usr/bin").iterdir():
+            if tool.name != "sg":
+                (tools / tool.name).symlink_to(tool)
+        system_path = str(tools)
     base = {
-        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "PATH": f"{bin_dir}:{system_path}",
         "STATE": str(state),
         "USER": "u",
         "SHELL": "/bin/true",
@@ -107,6 +117,13 @@ def test_preinstalled_docker_adds_the_user_to_the_docker_group_and_verifies_thro
     assert "Docker daemon reachable & compose available" in proc.stdout
     # no terminal (lium mine captures the output): no new shell; fail with the re-login step so the caller shows it
     assert proc.returncode != 0 and "Activating docker group" not in proc.stdout
+    assert "run 'newgrp docker' or log in again, then rerun" in proc.stderr
+
+
+def test_sg_is_installed_where_ubuntu_no_longer_ships_it(tmp_path: Path) -> None:
+    proc, log = _run(tmp_path, sg=False)
+    assert "install --no-install-recommends util-linux-extra" in log
+    assert "Docker daemon reachable & compose available" in proc.stdout
     assert "run 'newgrp docker' or log in again, then rerun" in proc.stderr
 
 
