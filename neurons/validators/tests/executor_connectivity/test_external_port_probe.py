@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 from services.executor_connectivity.external_probe import ExternalPortProbe
 from services.executor_connectivity.models import (
     BatchResult,
@@ -212,7 +213,7 @@ async def test_external_probe_counts_only_answers_carrying_the_token():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
     try:
-        reached = await ExternalPortProbe(f"http://127.0.0.1:{port}/", "secret").reached("1.2.3.4", PORTS[:3], "tok")
+        reached = await ExternalPortProbe(f"http://127.0.0.1:{port}/", "secret", None).reached("1.2.3.4", PORTS[:3], "tok")
     finally:
         await runner.cleanup()
 
@@ -248,7 +249,7 @@ async def test_external_probe_sends_a_dns_named_node_only_at_its_single_public_a
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
     try:
-        probe = ExternalPortProbe(f"http://127.0.0.1:{port}/", "secret")
+        probe = ExternalPortProbe(f"http://127.0.0.1:{port}/", "secret", None)
         reached = await probe.reached("one.example", PORTS[:1], "tok")
         two_addresses = await probe.reached("two.example", PORTS[:1], "tok")
         refused = await probe.reached("refused.example", PORTS[:1], "tok")
@@ -264,7 +265,36 @@ async def test_external_probe_sends_a_dns_named_node_only_at_its_single_public_a
 
 @pytest.mark.asyncio
 async def test_external_probe_returns_none_when_the_prober_is_down():
-    assert await ExternalPortProbe("http://127.0.0.1:9", "secret").reached("1.2.3.4", PORTS[:1], "tok") is None
+    assert await ExternalPortProbe("http://127.0.0.1:9", "secret", None).reached("1.2.3.4", PORTS[:1], "tok") is None
+
+
+@pytest.mark.asyncio
+async def test_an_empty_sample_after_our_own_large_request_is_no_reading(mocker):
+    # a router that blocks the prober after the large request must not fail a node that renters reach
+    blocked = False
+
+    async def prober(request):
+        targets = (await request.json())["targets"]
+        return web.json_response({"results": [{"body": None if blocked else f"tok:{t['port']}"} for t in targets]})
+
+    kept = {}
+    redis = mocker.Mock(
+        set=mocker.AsyncMock(side_effect=lambda key, value, ex: kept.update({key: value})),
+        get=mocker.AsyncMock(side_effect=kept.get),
+    )
+    app = web.Application()
+    app.router.add_post("/", prober)
+    many = [PortPair(9000 + i, 9000 + i) for i in range(20)]
+    async with TestServer(app) as server:
+        probe = ExternalPortProbe(str(server.make_url("/")), "secret", redis)
+        assert await probe.reached("1.2.3.4", many[:3], "tok") == many[:3]
+        assert kept == {}
+        assert await probe.reached("1.2.3.4", many[3:], "tok") == many[3:]
+        blocked = True
+        assert await probe.reached("1.2.3.4", many[:3], "tok") is None
+        assert await probe.reached("1.2.3.5", many[:3], "tok") == []
+        kept.clear()  # the mark has run out
+        assert await probe.reached("1.2.3.4", many[:3], "tok") == []
 
 
 def _lambda_handler(monkeypatch):

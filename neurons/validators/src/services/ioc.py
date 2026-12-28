@@ -47,7 +47,7 @@ async def initiate_services():
         orchestrator=ConnectivityOrchestrator(
             PortSelector(),
             PortProbe(
-                BatchVerifier(port_tester, runner, external_port_probe()),
+                BatchVerifier(port_tester, runner, external_port_probe(ioc["RedisService"])),
                 SemiBatchVerifier(port_tester, runner),
                 FallbackVerifier(port_tester, runner),
             ),

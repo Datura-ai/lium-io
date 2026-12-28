@@ -10,7 +10,7 @@ from core.docker_utils import bound_host_port
 from core.utils import _m, get_extra_info
 from services.const import MIN_PORT_COUNT
 from services.executor_connectivity.container_runner import ContainerRunner
-from services.executor_connectivity.external_probe import ExternalPortProbe
+from services.executor_connectivity.external_probe import ROUTER_SAFE_PORTS, ExternalPortProbe
 from services.executor_connectivity.models import BatchResult, ContainerStartResult, PortPair
 from services.executor_connectivity.netcat_script import NetcatScript
 from services.executor_connectivity.port_tester import PortTester
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 EXTERNAL_PROBE_SAMPLE = 3
 # this many ports beside the sample are tested from outside: fewer trip no home router, and one request to the prober
 # holds no more (external_prober/handler.py MAX_TARGETS)
-OUTSIDE_FIRST = range(11, 65)
+OUTSIDE_FIRST = range(ROUTER_SAFE_PORTS + 1, 65)
 
 
 @dataclass
