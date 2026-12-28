@@ -97,6 +97,9 @@ class RecordingSSHClient:
         # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
         pass
 
+    def is_closed(self):
+        return False
+
 
 class RecordingRentalDockerClient:
     def __init__(self):
@@ -721,6 +724,7 @@ async def test_create_container_keeps_sysbox_runtime_for_s3fs_external_volume(
     assert run_spec.runtime == "sysbox-runc"
     assert any(
         volume.source == "celium-volume-safe" and volume.target == "/mnt"
+        and volume.expected_driver == "s3fs-celium-volume-safe"
         for volume in run_spec.volumes
     )
 
@@ -842,15 +846,17 @@ async def test_external_volume_setup_and_cleanup_share_the_sizing_turn(
     class VolumeSSHClient(RecordingSSHClient):
         async def create_process(self, command, *args, **kwargs):
             if "docker volume create" in command:
-                turns.append(lock.locked())
+                turns.append((lock.locked(), self))
                 return process
             return await super().create_process(command, *args, **kwargs)
 
-    async def stalled(*args, **kwargs):
-        turns.append(lock.locked())
+    async def stalled(ssh_client, *args, **kwargs):
+        turns.append((lock.locked(), ssh_client))
         await asyncio.Event().wait()
 
-    _patch_create_harness(monkeypatch, docker_service, VolumeSSHClient())
+    setup, cleanup = VolumeSSHClient(), RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, cleanup)
+    monkeypatch.setattr(docker_service_module, "_connect_own_ssh", lambda *a, **kw: DummySSHConnectionManager(setup))
     monkeypatch.delattr(docker_service, "execute_and_stream_logs")
     monkeypatch.setattr(docker_service_module, "_STREAM_CHANNEL_CLOSE_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(docker_service_module, "S3FS_SETUP_TIMEOUT_SECONDS", 0.1)
@@ -861,7 +867,7 @@ async def test_external_volume_setup_and_cleanup_share_the_sizing_turn(
     result = await asyncio.wait_for(_create_as_the_job_runner(docker_service, payload, executor_info, keypair), 5)
 
     assert result.failure_step == "external_volume_creation"
-    assert turns == [True, True]
+    assert turns == [(True, setup), (True, cleanup)]
     assert not lock.locked()
     if stall_at == "create":
         process.close.assert_called_once()
@@ -973,6 +979,34 @@ async def test_a_reboot_without_its_volume_takes_the_volume_and_its_plugin_off_t
         reads = [i for i, c in enumerate(ssh_client.commands) if c.startswith(("cat /proc/", "ls -1d /dev/nvidia"))]
         [attached_read] = [i for i, c in enumerate(ssh_client.commands) if "println .Driver .Name" in c]
         assert attached_read > max(reads)
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_leaves_a_volume_the_next_pod_is_starting_with(
+    docker_service, executor_info, keypair, monkeypatch
+):
+    ssh = MountedVolumeSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh)
+    monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    reboot = _base_create_payload(local_volume="volume_existing")
+    sibling = _base_create_payload(
+        pod_id=str(uuid4()), executor_id=reboot.executor_id, external_volume_info=_s3fs_volume_info()
+    )
+    after_reply = []
+    monkeypatch.setattr(
+        docker_service_module.create_steps_after_reply, "start", lambda pod, node, steps: after_reply.append(steps)
+    )
+    result = await _create_as_the_job_runner(docker_service, reboot, executor_info, keypair)
+    assert not isinstance(result, FailedContainerRequest)
+    client = docker_service.rental_docker_client_factory.client
+    monkeypatch.setattr(client, "run_container", lambda spec: after_reply.pop())
+    result = await _create_as_the_job_runner(docker_service, sibling, executor_info, keypair)
+    assert not isinstance(result, FailedContainerRequest)
+    [finish] = after_reply
+    await finish
+    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
+        assert not any(command in c for c in ssh.commands)
 
 
 @pytest.mark.asyncio
@@ -1366,7 +1400,7 @@ async def test_remove_s3fs_volume_plugin_removes_only_its_own_instance(
     )
 
     assert ssh_client.commands == [
-        "/usr/bin/docker plugin disable s3fs-celium-volume-safe -f",
+        "/usr/bin/docker plugin disable s3fs-celium-volume-safe",
         "/usr/bin/docker plugin rm s3fs-celium-volume-safe",
     ]
 

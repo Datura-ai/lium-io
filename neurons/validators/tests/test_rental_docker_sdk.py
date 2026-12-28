@@ -2159,6 +2159,27 @@ def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels)
     assert api.started == []
 
 
+@pytest.mark.parametrize("adopt", [False, True])
+def test_a_start_requires_the_requested_volume_driver(adopt):
+    api, spec = _guarded_pod_api()
+    spec.volumes = (VolumeMount("data", "/mnt", expected_driver="s3fs-data"),)
+    mount = {"Type": "volume", "Destination": "/mnt", "Name": "data", "Driver": "local"}
+    ours = {"Image": spec.image, "Labels": {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}
+    api.container_states = [
+        {"Id": "container-id", "Config": ours, "HostConfig": {"NetworkMode": spec.network_id}, "Mounts": [mount]}
+    ]
+    client = RentalDockerSdkClient(api)
+
+    with pytest.raises(RentalDockerOperationError, match="requested Volume") as failed:
+        client._run_container_sync(spec, adopt_existing=adopt)
+    assert created_container_id(failed.value) == "container-id"
+    assert api.started == []
+
+    mount["Driver"] = "s3fs-data:latest"
+    client._run_container_sync(spec, adopt_existing=adopt)
+    assert api.started == ["container-id"]
+
+
 def test_a_create_stamps_its_own_label():
     api, spec = _guarded_pod_api()
 

@@ -404,14 +404,19 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sysbox, step", [(False, "encrypted_volume_check"), (True, "encrypted_volume_image_inspect")])
-async def test_a_stalled_encryption_read_leaves_the_edit_free_to_restore_the_pod(svc, monkeypatch, sysbox, step):
+@pytest.mark.parametrize("sysbox, step", [
+    (False, "container_cleanup"), (False, "encrypted_volume_check"), (True, "encrypted_volume_image_inspect")
+])
+async def test_a_stalled_volume_read_leaves_the_edit_free_to_restore_the_pod(svc, monkeypatch, sysbox, step):
     payload = _edit_payload(is_sysbox=sysbox, enable_volume_encryption=True)
     ssh = _ssh_recording()
     _patch_happy(svc, monkeypatch, ssh)
     monkeypatch.setattr(svc, "probe_prerun_host", AsyncMock(return_value=None))
     monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
     monkeypatch.setattr(docker_service, "VOLUME_SIZING_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service, "CACHE_RECLAIM_TIMEOUT_SECONDS", 0.05)
+    if step != "container_cleanup":
+        monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
 
     read = Mock(side_effect=lambda *a, **kw: asyncio.Event().wait())
 
@@ -620,8 +625,8 @@ async def test_an_undo_whose_bridge_reservation_and_release_stall_is_its_guards_
     assert result.error_code == getattr(FailedContainerErrorCodes, code)
     client.start.assert_not_awaited()
     # the reservation only, on the guard's own connection, aborted when the guard gave up: never released
-    assert stalled_on == own_sessions[:1]
-    own_sessions[0].abort.assert_called_once()
+    assert len(stalled_on) == 1 and stalled_on[0] in own_sessions
+    stalled_on[0].abort.assert_called_once()
 
 
 @pytest.mark.real_egress_guard
@@ -763,7 +768,7 @@ async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_
     # under the pod's host start lock, a GB10's GPU page pool emptied before the start
     assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id), docker_service.EMPTY_GPU_PAGE_POOL]
     assert True not in dials  # nothing authenticated after the purge
-    assert len(dials) == 2  # the guard's connection and the start lock's, both at the edit's start
+    assert len(dials) == 3  # the guard, the start lock and cache reclaim
     assert all(p.close.called for p in holders if p.stdout.readline.await_count)  # the lock went with its hold
 
 
