@@ -845,14 +845,15 @@ class RentedGpuDropCheck:
                     except GPU_DROP_REDIS_ERRORS:
                         self._log_redis_unavailable(ctx, pod.pod_id, "write")
                         return None
-                observed_at = now_iso
+                observed_at = since or now_iso
                 if since:
                     mark = replace(mark, first_seen_at=since)
-                    # A new card fault between short reads makes an older count stale. Use the confirming read then.
-                    if not mark.observed_at or since >= mark.observed_at:
-                        observed_at = since
                 elif (listed_only or device_loss) and mark.evidence == evidence:
                     observed_at = mark.observed_at or now_iso
+                elif listed_only and devices_unread:
+                    # after one short read a card's fault carries that read's time: the backend ignores the count of a
+                    # scrape older than its newest, and a loss confirmed later is credited from the first short read
+                    observed_at = mark.short_since or now_iso
                 answer = await self._post(
                     ctx, pod, STATE_FAULT, mark, drop, rented_total, nvml_count, observed_at
                 )

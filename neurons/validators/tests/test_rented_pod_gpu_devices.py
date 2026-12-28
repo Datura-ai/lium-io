@@ -155,11 +155,11 @@ async def test_one_short_read_does_not_hide_a_new_fault_while_devices_are_unread
     ssh = FakeSSH() if status == "RUNNING" else FakeSSH(FULL)
     [fault] = await _split_cycle(context_factory, services, ssh, ECC, status)
     assert fault["faults"] == [FAULT_ECC_UNCORRECTED] and UUIDS[3] in fault["missing_uuids"]
-    assert fault["observed_at"] > after
 
+    # the loss still counts from the first short read: the fault sent in between carries no later time
     [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
     assert loss["faults"] == [FAULT_BELOW_RENTED] and before <= loss["first_seen_at"] <= after
-    assert loss["observed_at"] > fault["observed_at"]
+    assert loss["observed_at"] == fault["observed_at"] == loss["first_seen_at"]
 
 
 @pytest.mark.asyncio
