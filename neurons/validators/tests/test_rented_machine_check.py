@@ -1686,6 +1686,19 @@ def test_ssh_stays_closed_until_an_encrypted_volume_is_mounted(tmp_path, mounts,
     assert (result.returncode, result.stdout) == (0, "started\n" if runs else "")
 
 
+@pytest.mark.parametrize("process, starts", [("sleep", True), ("dpkg", False)])
+def test_reopening_ssh_restores_a_lost_config_for_an_older_bootstrap(tmp_path, process, starts):
+    (tmp_path / "1").mkdir()
+    (tmp_path / "1" / "comm").write_text(process + "\n")
+    (tmp_path / "bootstrap.sh").write_text('grep -qx "AuthenticationMethods publickey" "$LIUM_SSHD_CONFIG"\n')
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_SSHD_CONFIG": str(tmp_path / "sshd_config"),
+           "LIUM_SSHD_BIN": "/bin/true", "LIUM_PROC_DIR": str(tmp_path)}
+    result = subprocess.run(["sh", "-c", script], capture_output=True, env=env)
+    assert (result.returncode == 0, (tmp_path / "sshd_config").exists()) == (starts, starts)
+
+
 @pytest.mark.parametrize("args, kept", [([], False), (["--watchdog-loop"], True)])
 def test_reopening_ssh_forgets_a_watchdog_pid_another_process_took(tmp_path, args, kept):
     (tmp_path / "bootstrap.sh").write_text("true\n")

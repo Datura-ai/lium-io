@@ -1502,6 +1502,11 @@ _REOPEN_SSH_SCRIPT = (
     # Older pods' bootstrap takes any live PID for its watchdog; [w] keeps this shell from matching itself.
     'pidfile="${LIUM_RUN_DIR:-/run}/sshd-watchdog.pid"; '
     'grep -qs -e "--[w]atchdog-loop" "/proc/$(cat "$pidfile" 2>/dev/null)/cmdline" || rm -f "$pidfile"; '
+    # An older bootstrap cannot replace a lost config. Not while openssh-server installs: it would keep ours.
+    'config="${LIUM_SSHD_CONFIG:-/etc/ssh/sshd_config}"; '
+    'if [ ! -e "$config" ] && [ -x "${LIUM_SSHD_BIN:-/usr/sbin/sshd}" ] && '
+    """! grep -qsxE 'apt|apt-get|dpkg' "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; then """
+    """printf '%s\\n' 'Subsystem sftp internal-sftp' 'AuthenticationMethods publickey' > "$config"; fi; """
     f"exec sh {IN_CONTAINER_SSH_BOOTSTRAP_PATH}"
 )
 
