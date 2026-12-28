@@ -10748,17 +10748,25 @@ class DockerService:
                         owner = name.rsplit("_", 1)[0] + "_"
                     if state != "exited" or owner not in own_names:
                         return []
-                # Recheck parked copies under the lock start_with_volume takes between Docker create and start.
-                parked = "|".join(shlex.quote(f"exited:{name}") for _, _, name in copies)
+                remove = f"/usr/bin/docker volume rm {volume}"
+                if copies:
+                    # Docker can hold the Volume before a sibling appears in ps. Under start_with_volume's lock,
+                    # only force a refresh if Docker's refusal names just our parked containers.
+                    parked = "|".join(shlex.quote(f"exited:{name}") for _, _, name in copies)
+                    remove = (
+                        f"now=$(/usr/bin/docker ps -a --filter volume={volume} --no-trunc "
+                        "--format '{{.State}}:{{.Names}}:{{.ID}}') || exit 1; "
+                        'ids=; for holder in $now; do '
+                        f'case "${{holder%:*}}" in {parked}) ids="$ids ${{holder##*:}}" ;; *) exit 1 ;; esac; done; '
+                        f'if [ -z "$now" ]; then {remove}; elif ! error=$({remove} 2>&1); then '
+                        r"""refs=$(printf '%s\n' "$error" | sed -n 's/.*volume is in use - \[\([0-9a-f, ]*\)\]$/\1/p' | tr , ' '); """
+                        'set -- $refs; [ "$#" -gt 0 ] || exit 1; '
+                        'for id do case "$ids " in *" $id "*) ;; *) exit 1 ;; esac; done; '
+                        f'/usr/bin/docker plugin disable {plugin_alias} -f; exit $?; fi'
+                    )
                 release = (
-                    f"now=$(/usr/bin/docker ps -a --filter volume={volume} --format '{{{{.State}}}}:{{{{.Names}}}}') || exit 1; "
-                    f'for holder in $now; do case "$holder" in {parked}) ;; *) exit 1 ;; esac; done; '
-                    f'if [ -n "$now" ]; then /usr/bin/docker plugin disable {plugin_alias} -f; exit $?; fi; '
-                ) if copies else ""
-                # With no copies left, drop the unused handle and let Docker refuse a disable if a sibling took it.
-                release += (
                     f"case $(/usr/bin/docker volume inspect --format '{{{{.Driver}}}}' {volume}) in "
-                    f"{plugin_alias}|{plugin_alias}:latest) /usr/bin/docker volume rm {volume} ;; esac; "
+                    f"{plugin_alias}|{plugin_alias}:latest) {remove} ;; esac; "
                 )
                 disabled = await ssh_client.run(
                     f'exec 9<>{lock}; flock -n 9 && read -r latest <&9 && [ "$latest" = {turn} ] || exit 1; '

@@ -1393,16 +1393,21 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
         await asyncio.to_thread(docker_service.rental_docker_client_factory.client.run_specs[0].before_start_call)
         inspect = next(c for c in ssh_client.commands if "{{.Enabled}}" in c)
         attach = next(c for c in other.commands if "echo attached" in c)
-        # The last parked copy disappears before the locked read. A sibling takes the Volume just after removal.
         script = (
-            f"{inspect}\nheld=exited:pod_own__prev\n({changes[0]}) || exit 2\n"
-            f'(held="$held created:pod_next"; {changes[0]})\n'
+            f'{inspect}\nheld="exited:pod_own__prev:aa exited:kept_unmounted_own_123:bb"\n'
+            f'users="aa, bb"\n({changes[0]}) || exit 2\n'
+            f'(held="$held created:pod_next:cc"; {changes[0]})\n'
+            # Docker create already holds the Volume while ps still shows only the parked copies.
+            f'(users="$users, cc"; {changes[0]}) && exit 4\n'
+            # The last parked copy disappears before the locked read. A sibling takes the Volume just after removal.
             f"(held=; {changes[0]}) && exit 3\n{attach}\n({changes[0]})"
         )
         script = script.replace("/proc/1/root/run/", "./").replace("/usr/bin/docker", "docker")
         stubs = (
             'flock() { :; }; docker() { case "$2" in -a) echo "$held";; '
-            f'inspect) [ "$1" != volume ] || echo {alias};; rm) echo removed; held=running:pod_next;; '
+            f'inspect) [ "$1" != volume ] || echo {alias};; '
+            'rm) if [ -n "$held" ]; then echo "volume is in use - [$users]" >&2; return 1; fi; '
+            'echo removed; held=running:pod_next;; '
             'disable) if [ "$4" = -f ]; then echo disabled; else echo "in use by $held"; return 1; fi;; esac; }; '
         )
         result = subprocess.run(["sh", "-c", stubs + script], cwd=tmp_path, capture_output=True)
