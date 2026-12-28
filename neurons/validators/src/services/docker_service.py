@@ -10867,7 +10867,8 @@ class DockerService:
             return
 
         plugin_alias: str = _s3fs_plugin_alias(volume_name)
-        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias} -f")
+        # no -f: Docker refuses while a volume uses the plugin, so a removal that runs late cuts no other pod's mount
+        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias}")
         await ssh_client.run(f"/usr/bin/docker plugin rm {plugin_alias}")
 
     async def run_jupyter(

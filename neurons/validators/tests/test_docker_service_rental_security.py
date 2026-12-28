@@ -1458,7 +1458,7 @@ async def test_remove_s3fs_volume_plugin_removes_only_its_own_instance(
     )
 
     assert ssh_client.commands == [
-        "/usr/bin/docker plugin disable s3fs-celium-volume-safe -f",
+        "/usr/bin/docker plugin disable s3fs-celium-volume-safe",
         "/usr/bin/docker plugin rm s3fs-celium-volume-safe",
     ]
 
