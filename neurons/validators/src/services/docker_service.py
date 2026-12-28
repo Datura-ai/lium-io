@@ -6217,7 +6217,8 @@ class DockerService:
             runtime="sysbox-runc" if payload.is_sysbox else None,
             cap_add=self._capabilities_for(devices),
             # Keep the daemon's policy for runc, where we cannot assume Sysbox's user namespace isolation.
-            seccomp_profile=pod_seccomp_profile() if payload.is_sysbox else None,
+            # Only a pod that takes the whole node gets ours (DAH-9031); whole_host is None from an older backend.
+            seccomp_profile=pod_seccomp_profile() if payload.is_sysbox and payload.whole_host else None,
             # A sysbox pod owns its network namespace, so its root (wg-quick) sets this itself; preset by sysbox-runc
             # it is written through sysbox-fs on every start, and a Docker restart where that path is not up yet
             # fails the pod (OCI create "src_valid_mark: no such file"). runc pods cannot write /proc/sys, so keep it.

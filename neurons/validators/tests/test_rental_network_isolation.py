@@ -29,7 +29,9 @@ def docker_service() -> DockerService:
     )
 
 
-def _payload(*, is_sysbox: bool = False, cluster_membership: ClusterMembership | None = None) -> ContainerCreateRequest:
+def _payload(
+    *, is_sysbox: bool = False, whole_host: bool | None = None, cluster_membership: ClusterMembership | None = None
+) -> ContainerCreateRequest:
     return ContainerCreateRequest(
         miner_hotkey="hk",
         executor_id="ex",
@@ -37,6 +39,7 @@ def _payload(*, is_sysbox: bool = False, cluster_membership: ClusterMembership |
         docker_image="img:tag",
         gpu_uuids=["g0"],
         is_sysbox=is_sysbox,
+        whole_host=whole_host,
         cluster_membership=cluster_membership,
     )
 
@@ -66,11 +69,22 @@ def test_a_rental_joins_the_isolated_network(docker_service, is_sysbox) -> None:
     # what the pod needs from docker0 it keeps on the new bridge: its published ports and NET_ADMIN
     assert [(port.container_port, port.host_port) for port in run_spec.ports] == [(22, 30022)]
     assert "NET_ADMIN" in run_spec.cap_add
-    assert (run_spec.seccomp_profile is not None) is is_sysbox
+
+
+@pytest.mark.parametrize(
+    ("is_sysbox", "whole_host", "is_ours"),
+    [(True, True, True), (True, False, False), (True, None, False), (False, True, False)],
+)
+def test_only_a_sysbox_pod_that_takes_the_whole_node_gets_our_seccomp_profile(
+    docker_service, is_sysbox, whole_host, is_ours
+) -> None:
+    run_spec = _run_spec(docker_service, _payload(is_sysbox=is_sysbox, whole_host=whole_host))
+
+    assert (run_spec.seccomp_profile is not None) is is_ours
 
 
 def test_a_sysbox_pod_gets_dockers_seccomp_profile_plus_the_two_numa_policy_calls(docker_service) -> None:
-    profile = json.loads(_run_spec(docker_service, _payload(is_sysbox=True)).seccomp_profile)
+    profile = json.loads(_run_spec(docker_service, _payload(is_sysbox=True, whole_host=True)).seccomp_profile)
 
     docker_default = json.loads(
         (Path(docker_service_module.__file__).parent / "assets" / "docker_default_seccomp.json").read_text()
@@ -81,7 +95,7 @@ def test_a_sysbox_pod_gets_dockers_seccomp_profile_plus_the_two_numa_policy_call
 
 
 def test_a_sysbox_pod_keeps_docker_29_4_2_socketcall_restriction(docker_service) -> None:
-    profile = json.loads(_run_spec(docker_service, _payload(is_sysbox=True)).seccomp_profile)
+    profile = json.loads(_run_spec(docker_service, _payload(is_sysbox=True, whole_host=True)).seccomp_profile)
 
     assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
     for rule in profile["syscalls"]:
