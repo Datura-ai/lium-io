@@ -508,6 +508,8 @@ class ContainerCreated(PodContainerResponse):
     # image reference so placement leaves room for the one-layer copy a many-layer image needs on such a node.
     image_layers: int | None = None
     image_size_bytes: int | None = None
+    # the pod has the files of the request's cached_model; False: it downloads them; None from an older validator
+    cached_model_mounted: bool | None = None
 
 
 @VALIDATOR_MESSAGES.register

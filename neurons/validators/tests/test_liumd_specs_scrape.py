@@ -14,6 +14,7 @@ import pytest
 from helpers import build_context_config, build_services, build_state, make_context
 from services.liumd_exec_client import LiumdRefusal
 from services.executor_api_client import LiumdAnswer, LiumdUnavailable
+from services.liumd_spec_keys import ORIGINAL_KEYS
 from services.nvidia_devices import KernelGpuView
 from services.task import liumd_facts
 from services.task.checks import gpu_identity, machine_spec_scrape
@@ -468,6 +469,20 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
     assert normalized["os"] == "Ubuntu 24.04 LTS"
     assert "vloopback_check" not in normalized
     assert raw == snapshot
+
+
+def test_the_traffic_keys_are_registered_in_the_liumd_spec_keys():
+    # the ssh and new-connection ones are liumd's: the pod bridge's counts from the executor's LIUM-SSH-COUNT chain
+    emitted = {
+        "each_net_rx_bytes",
+        "each_net_tx_bytes",
+        "each_ssh_rx_bytes",
+        "each_ssh_tx_bytes",
+        "each_new_connections",
+        "each_over_limit_connections",
+    }
+
+    assert emitted <= ORIGINAL_KEYS.keys()
 
 
 def test_normalization_maps_every_infiniband_port_key_liumd_emits():

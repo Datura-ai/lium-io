@@ -3249,6 +3249,40 @@ async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_dele
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other, recorded_id, deleting, passed",
+    [
+        ("pod_gone", "c-gone", True, True),
+        ("pod_someone_else", "c-gone", True, False),
+        ("pod_gone", "c-before", True, False),
+        ("pod_gone", "", True, True),
+        ("pod_gone", None, True, True),
+        ("pod_someone_else", None, True, False),
+        ("pod_gone", "c-gone", False, False),
+    ],
+)
+async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, recorded_id, deleting, passed):
+    """23 Dec: a node with six rented pods scored 0 because the scan still saw the seventh pod, whose delete was under
+    way, on its GPU."""
+    ctx = _unnamed_pod_ctx(
+        context_factory,
+        _DeletingSiblingSSH(pod_running=True),
+        [{"container_name": "pod_53a68595", "pid": 1}, {"container_name": other, "pid": 2}],
+    )
+    pod = {"pod_id": "pod-gone", "container_name": "pod_gone", "container_id": recorded_id}
+    if recorded_id is None:
+        del pod["container_id"]  # an older backend: the name is all there is, as for a rented pod
+    # cleanup_pending_by_executor stays empty: it leaves out a delete that was not sent to the node yet
+    ctx.state.rented_data.deleting_pods_by_executor = {ctx.executor.uuid: [pod]} if deleting else {}
+    ctx.state.specs["docker"] = {"containers": [{"name": other, "container_id": "c-gone" if other == "pod_gone" else "c"}]}
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is passed
+    assert result.event.reason_code == (Msg.ALREADY_RENTED if passed else Msg.GPU_OUTSIDE_TENANT).reason
+
+
+@pytest.mark.asyncio
 async def test_the_rented_halt_reads_no_container_when_no_pod_is_being_deleted(context_factory):
     ssh = _DeletingSiblingSSH(pod_running=True, ssh_keys=["ssh-rsa AAA"])
     ctx = _tenant_ctx(context_factory, ssh, {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}]})

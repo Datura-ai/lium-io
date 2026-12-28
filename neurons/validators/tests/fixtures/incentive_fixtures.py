@@ -161,6 +161,7 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.miner_wave = MinerWave(validator.miner_service, validator.default_extra)
     validator.miner_service.request_job_to_miner = AsyncMock()
     validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock()
+    validator.miner_service.publish_gpu_set_changes = AsyncMock()
     validator.miner_service.publish_new_executors_at_pass = AsyncMock()
     validator.miner_service.publish_unreachable_early = AsyncMock()
     validator.express_lane = MagicMock()
