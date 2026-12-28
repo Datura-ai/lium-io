@@ -3376,8 +3376,12 @@ async def test_the_rental_egress_read_runs_beside_the_ssh_connect(svc, monkeypat
         ([docker_service.RentalEgressGuardRefused("rental egress rules not read"), None], False),
         ([docker_service._RentalEgressRulesMissing("drop-in not loaded"), None], False),
         ([docker_service._RentalEgressRulesMissing("drop-in not loaded")] * 2, True),
+        ([
+            docker_service._RentalEgressRulesMissing("drop-in not loaded"),
+            docker_service.RentalEgressGuardRefused("rental egress rules not read"),
+        ], True),
     ],
-    ids=["unread-then-clean", "missing-then-clean", "missing-twice"],
+    ids=["unread-then-clean", "missing-then-clean", "missing-twice", "missing-then-unread"],
 )
 async def test_a_refused_early_egress_check_is_run_once_more_and_only_a_second_miss_holds(
     svc, monkeypatch, answers, held

@@ -13584,11 +13584,14 @@ class DockerService:
                 try:
                     try:
                         executor_apply = await rental_egress_check
-                    except _GUARD_REFUSALS:
+                    except _GUARD_REFUSALS as first:
                         # it ran beside the Docker connect and the memory guard: a dockerd still coming back is unread,
                         # and the guard's set-property can leave docker.service to be reloaded, which reads as a miss.
                         # Both are done now, so the rules are written and read once more; a second refusal stands
-                        executor_apply = await check_rental_egress()
+                        try:
+                            executor_apply = await check_rental_egress()
+                        except RentalEgressGuardRefused:
+                            raise first  # an unread retry clears nothing: a confirmed miss stays one
                 except _RentalEgressRulesMissing as missing:
                     # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
                     from services.task.checks.rental_egress_guard import hold_create_miss
