@@ -123,7 +123,7 @@ Optional, commented out in the template (`src/core/config.py` has the defaults):
 - **LIUM_POOL_HOTKEY**: the Lium pool hotkey, also accepted for validator SSH keys and `/verify` intents because a provider on Lium-held (USDT) payouts is served under it (default: the Lium pool hotkey; empty accepts only `MINER_HOTKEY_SS58_ADDRESS`). Written at start to `/etc/liumd/pool_hotkey` for liumd. A TEE (dstack) node cannot set it and always uses the default
 - **NODE_HEARTBEAT_ENABLED**: send a signed heartbeat to `{COMPUTE_REST_API_URL}/v1/node-heartbeat` every interval, signed with this host's SSH ed25519 host key, so the backend sees uptime between validator checks (default `false`; a failed send is logged and retried, and repeated 401/404 answers back off up to one hour). A new container makes a new host key at start, so the backend refuses its heartbeats until the next validator check has connected to the node and passed on the new key
 - **NODE_HEARTBEAT_INTERVAL_SECONDS**: seconds between heartbeats (default `60`; a value below `10` is used as `10` with a warning)
-- **TELEMETRY_REPORTS_ENABLED**: send CPU, memory, disk, network and GPU readings of this host every 30 seconds to `/v1/liumd-reports` on the host of `COMPUTE_REST_API_URL`, signed with this host's SSH ed25519 host key (default `true`). They also hold the name, state, start or stop time and exit code of `pod_*` and `filler_*` containers, but no other container, process or file names. A failed send is not repeated, and repeated 401/404 answers back off up to ten minutes. A TEE (dstack) node cannot set it and always uses the default
+- **TELEMETRY_REPORTS_ENABLED**: send CPU, memory, disk, network and GPU readings of this host every 30 seconds to `/v1/liumd-reports` on the host of `COMPUTE_REST_API_URL`, signed with this host's SSH ed25519 host key (default `true`). They also hold the name, state, start or stop time and exit code of `pod_*` and `filler_*` containers, but no other container, process or file names. After a network error or a temporary refusal (408, 429, 5xx) the same report is sent again every 5 seconds for up to 25 seconds, and repeated 401/404 answers back off up to two minutes. A TEE (dstack) node cannot set it and always uses the default
 
 
 * Run project
@@ -191,6 +191,7 @@ sudo apt update
 sudo apt install --install-recommends linux-generic-hwe-22.04
 sudo reboot
 ```
+On NVIDIA's own kernel (`uname -r` ends in `-nvidia`, as on DGX OS 6) install `linux-nvidia-hwe-22.04` instead. The setup script below prints the right command, including the driver's modules where they came prebuilt.
 
 Installation of sysbox (as root; `sudo ./nvidia_docker_sysbox_setup.sh --check` only runs the host checks)
 ```shell
@@ -249,7 +250,7 @@ Causes the installer names:
 - **`error setting up ID-mapped mount on path /…` (an absolute path) from the volume test**: Sysbox mounts volumes through ID-mapped mounts, and the filesystem under Docker's data-root does not support them. Put the data-root on ext4 or XFS ([Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)), then run the installer again.
 - **`docker plugin install` fails**: the host cannot pull `ashald/docker-volume-loopback` from Docker Hub. Check the host's proxy or DNS, then run the installer again.
 
-Validator releases after this change also run the test in the machine scrape, on nodes whose Docker accepts `--storage-opt` (a node without it is rented without a disk limit and is not tested); a validator on an earlier release does not run it. The scrape checks the plugin, `Mountpoint`, and a volume mounted into a container under the runtime this node's rentals get (Sysbox when the scrape's Sysbox GPU test passes, Docker's default runtime otherwise). They only read the plugin, never install or change it, and remove their test container and volume (`lium_storage_check_*`) when the test ends.
+Validator releases after this change also run the test in the machine scrape, on nodes whose Docker accepts `--storage-opt` (a node without it is rented without a container disk limit and is not tested); a validator on an earlier release does not run it. The scrape checks the plugin, `Mountpoint`, and a volume mounted into a container under the runtime this node's rentals get (Sysbox when the scrape's Sysbox GPU test passes, Docker's default runtime otherwise). They only read the plugin, never install or change it, and remove their test container and volume (`lium_storage_check_*`) when the test ends.
 
 ### Docker data-root on a loop image
 

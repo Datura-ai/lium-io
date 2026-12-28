@@ -25,6 +25,7 @@ from neurons.validators.src.services.task.checks import (
     post_rental_gpu_recheck,
     rented_gpu_drop,
 )
+from neurons.validators.src.services.check_requests import OPEN_CHECK_REQUESTS_HASH
 from neurons.validators.src.services.nvidia_devices import KernelGpuView
 from neurons.validators.src.services.task.messages import GpuLossHoldMessages as Msg
 from neurons.validators.src.services.task.messages import PostRentalGpuRecheckMessages as RecheckMsg
@@ -696,6 +697,8 @@ async def test_a_pod_left_on_the_old_cards_asks_for_a_recheck_once_instead_of_wa
 
     assert first.event.event == again.event.event == Msg.POD_GPUS_GONE.event
     assert redis.recheck_requests == [default_executor().uuid]
+    [record] = redis.hashes[OPEN_CHECK_REQUESTS_HASH].values()
+    assert json.loads(record)["reason"] == "pod_gpus_replaced"
 
 
 @pytest.mark.asyncio

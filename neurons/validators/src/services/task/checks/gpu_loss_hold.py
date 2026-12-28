@@ -49,6 +49,7 @@ from datetime import UTC, datetime
 
 import asyncssh
 from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
+from services.check_requests import CheckRequestReason, CheckRequestRecorder
 from services.gpu_reset import container_gpu_uuids
 from services.redis_service import GPU_ANCHOR_KEY
 
@@ -474,11 +475,16 @@ class GpuLossHoldCheck:
         if settings.DRY_RUN:
             return
         try:
-            await ctx.services.redis.request_executor_recheck_once(
+            is_queued = await ctx.services.redis.request_executor_recheck_once(
                 ctx.executor.uuid, POD_GPUS_GONE_RECHECK_SECONDS
             )
         except GPU_DROP_REDIS_ERRORS:
             self._log_redis_unavailable(ctx, "recheck request")
+            return
+        if is_queued:
+            CheckRequestRecorder(ctx.services.redis).open(
+                ctx.executor.uuid, CheckRequestReason.POD_GPUS_REPLACED, datetime.now(UTC)
+            )
 
     async def _save(self, ctx: Context, key: str, mark: DropMark, ttl: int | None) -> None:
         # A dry run shares Redis with the live validator, so it leaves the live hold alone.

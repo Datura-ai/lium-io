@@ -3,6 +3,7 @@ import pytest
 from unittest.mock import AsyncMock, patch
 
 from constants import TOTAL_BURN_EMISSION
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
 BASE_JOB_SCORE = 1.0
 BURNER_COUNT = 2
@@ -1752,8 +1753,9 @@ async def test_wave_finish_line_carries_the_wave_duration_cpu_and_miner_counts(
 async def test_cycle_claims_survive_a_failed_validation_marker_write(validator_with_mocks):
     validator = validator_with_mocks
     validator.redis_service.mark_executors_validated = AsyncMock(side_effect=ConnectionError("redis down"))
+    validator.miner_service.wave_results.open("2024-01-01 00:00:00", RentedExecutorsResponse(executors={}))
 
     await validator.mark_executors_validated(["node"])
 
     validator.redis_service.mark_executors_validated.assert_awaited_once_with(["node"])
-    validator.miner_service.forget_cycle_done.assert_not_called()
+    assert validator.miner_service.wave_results.is_cycle_recorded is False

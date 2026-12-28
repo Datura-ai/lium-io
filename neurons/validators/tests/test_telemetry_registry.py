@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import shutil
@@ -6,7 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -17,12 +18,13 @@ from redis.exceptions import NoPermissionError
 
 from core.validator import MINER_SCORES_KEY
 from services.telemetry_registry import (
+    LATEST_REPORT_TTL_SECONDS,
     READER,
     REGISTRY,
     REGISTRY_TTL_SECONDS,
     TelemetryRegistry,
     latest_report_key,
-    verified_bindings,
+    read_host_keys,
 )
 from tests.test_incentive_flow import _run_sync_with_jobs
 
@@ -38,6 +40,7 @@ def checked_node(key, *, executor=None, verified=True):
         executor_info=SimpleNamespace(uuid=str(executor or uuid4()), ssh_host_key=public),
         ssh_host_key_verified=verified,
         node_account_passed=True,
+        node_account_mismatched=False,
         carried_for_renter_gpu_reset=False,
         carried_for_rental_change=False,
     )
@@ -48,7 +51,7 @@ def test_duplicate_key_excludes_both_registrations_even_with_comments():
     first, second = checked_node(key), checked_node(key)
     second.executor_info.ssh_host_key += " optional-comment"
 
-    assert verified_bindings({"a": [first], "b": [second]}) == {}
+    assert read_host_keys({"a": [first], "b": [second]}).verified_bindings == {}
 
 
 def test_ambiguous_executor_and_unverified_keys_are_not_bound():
@@ -58,14 +61,14 @@ def test_ambiguous_executor_and_unverified_keys_are_not_bound():
     original = checked_node(key, executor=executor)
     unknown = checked_node(Ed25519PrivateKey.generate().public_key(), verified=False)
 
-    assert verified_bindings({"miner": [original, rotated, unknown]}) == {}
+    assert read_host_keys({"miner": [original, rotated, unknown]}).verified_bindings == {}
 
 
 def test_rejected_account_cannot_register_a_pinned_key():
     node = checked_node(Ed25519PrivateKey.generate().public_key())
     node.node_account_passed = False
 
-    assert verified_bindings({"miner": [node]}) == {}
+    assert read_host_keys({"miner": [node]}).verified_bindings == {}
 
 
 @pytest.mark.parametrize("flag", ["carried_for_rental_change", "carried_for_renter_gpu_reset"])
@@ -73,7 +76,7 @@ def test_carried_verdict_cannot_extend_a_key(flag):
     node = checked_node(Ed25519PrivateKey.generate().public_key())
     setattr(node, flag, True)
 
-    assert not verified_bindings({"miner": [node]})
+    assert not read_host_keys({"miner": [node]}).verified_bindings
 
 
 def test_one_bad_or_multiline_key_does_not_discard_other_nodes():
@@ -82,7 +85,7 @@ def test_one_bad_or_multiline_key_does_not_discard_other_nodes():
     bad.executor_info.ssh_host_key = "ssh-ed25519 malformed"
     multiple.executor_info.ssh_host_key += "\n" + valid.executor_info.ssh_host_key
 
-    bindings = verified_bindings({"miner": [bad, valid, multiple]})
+    bindings = read_host_keys({"miner": [bad, valid, multiple]}).verified_bindings
 
     assert list(bindings) == [key_id(key)]
     assert valid.executor_info.uuid in bindings[key_id(key)]
@@ -135,7 +138,7 @@ def redis_socket(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_rotation_removal_and_scoped_reader_on_real_redis(redis_socket):
+async def test_rotation_and_scoped_reader_on_real_redis(redis_socket):
     key = Ed25519PrivateKey.generate().public_key()
     replacement = Ed25519PrivateKey.generate().public_key()
     executor = uuid4()
@@ -158,8 +161,113 @@ async def test_rotation_removal_and_scoped_reader_on_real_redis(redis_socket):
         )
         assert await resolver.lookup(key_id(key)) is None
         assert await resolver.lookup(key_id(replacement)) == (executor, replacement)
+
+
+async def seconds_left(redis, key):
+    (seconds,) = await redis.httl(REGISTRY, key_id(key))
+    return seconds
+
+
+@pytest.mark.asyncio
+async def test_a_host_the_wave_did_not_read_keeps_its_key_for_the_rest_of_its_hour(redis_socket):
+    missed, present = (Ed25519PrivateKey.generate().public_key() for _ in range(2))
+    missed_node, present_node = checked_node(missed), checked_node(present)
+    unread_node = checked_node(missed, executor=missed_node.executor_info.uuid, verified=False)
+    async with Redis(unix_socket_path=redis_socket) as writer:
+        registry = TelemetryRegistry(writer)
+        await registry.publish({"miner": [missed_node, present_node]}, TEST_ACL_HASH)
+        await writer.hexpire(REGISTRY, 100, key_id(missed), key_id(present))
+
+        await registry.publish({"miner": [unread_node, present_node]}, TEST_ACL_HASH)
         await registry.publish({}, TEST_ACL_HASH)
-        assert await resolver.lookup(key_id(replacement)) is None
+
+        assert await registry.lookup(key_id(missed))
+        assert await seconds_left(writer, missed) <= 100
+        assert await seconds_left(writer, present) > 3590
+        await writer.hpexpire(REGISTRY, 1, key_id(missed))
+        await asyncio.sleep(0.01)
+        assert await registry.lookup(key_id(missed)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"node_account_passed": False},
+        {"carried_for_rental_change": True},
+        {"carried_for_renter_gpu_reset": True},
+    ],
+    ids=["ended-before-the-account-check", "rental-change", "gpu-reset"],
+)
+async def test_a_run_without_a_verdict_neither_removes_nor_renews_a_key(redis_socket, state):
+    key = Ed25519PrivateKey.generate().public_key()
+    node = checked_node(key)
+    async with Redis(unix_socket_path=redis_socket) as writer:
+        registry = TelemetryRegistry(writer)
+        await registry.publish({"miner": [node]}, TEST_ACL_HASH)
+        await writer.hexpire(REGISTRY, 100, key_id(key))
+
+        vars(node).update(state)
+        await registry.publish({"miner": [node]}, TEST_ACL_HASH)
+
+        assert 0 < await seconds_left(writer, key) <= 100
+
+
+@pytest.mark.parametrize(
+    "disproof",
+    ["other-account", "shared-key", "two-keys", "rotated-in-an-unfinished-run", "moved-in-an-unfinished-run"],
+)
+def test_a_wave_contradicts_a_stored_key(disproof):
+    key, another = (Ed25519PrivateKey.generate().public_key() for _ in range(2))
+    node = checked_node(key)
+    executor = node.executor_info.uuid
+    rotated = checked_node(another, executor=executor)
+    if disproof == "other-account":
+        node.node_account_passed, node.node_account_mismatched = False, True
+        wave = [node]
+    elif disproof == "shared-key":
+        wave = [node, checked_node(key)]
+    elif disproof == "two-keys":
+        wave = [node, rotated]
+    elif disproof == "rotated-in-an-unfinished-run":
+        rotated.node_account_passed = False
+        wave = [rotated]
+    else:
+        moved = checked_node(key)
+        moved.node_account_passed = False
+        wave = [moved]
+
+    host_keys = read_host_keys({"miner": wave})
+
+    assert host_keys.verified_bindings == {}
+    assert host_keys.contradict(key_id(key), UUID(executor))
+
+
+def test_a_wave_does_not_contradict_a_host_it_did_not_judge():
+    unread, unfinished = (Ed25519PrivateKey.generate().public_key() for _ in range(2))
+    unread_node = checked_node(unread, verified=False)
+    unfinished_node = checked_node(unfinished)
+    unfinished_node.node_account_passed = False
+
+    host_keys = read_host_keys({"miner": [unread_node, unfinished_node]})
+
+    assert host_keys.verified_bindings == {}
+    assert not host_keys.contradict(key_id(unread), UUID(unread_node.executor_info.uuid))
+    assert not host_keys.contradict(key_id(unfinished), UUID(unfinished_node.executor_info.uuid))
+
+
+@pytest.mark.asyncio
+async def test_a_key_stored_without_its_own_expiry_gets_one(redis_socket):
+    old, present = (Ed25519PrivateKey.generate().public_key() for _ in range(2))
+    async with Redis(unix_socket_path=redis_socket) as writer:
+        bindings = read_host_keys({"miner": [checked_node(old)]}).verified_bindings
+        await writer.hset(REGISTRY, mapping=bindings)
+        await writer.expire(REGISTRY, 100)
+
+        await TelemetryRegistry(writer).publish({"miner": [checked_node(present)]}, TEST_ACL_HASH)
+
+        assert 3590 < await seconds_left(writer, old) <= 3600
+        assert await writer.ttl(REGISTRY) > 3590
 
 
 def report(measured_at_ms):
@@ -186,16 +294,19 @@ async def test_receiver_saves_the_latest_report_and_cannot_touch_other_keys(redi
         await validator.publish(wave, TEST_ACL_HASH)
         assert await validator.get_latest_report(executor) is None
 
+        # the host's clock is wrong: only the time since we received the report counts
         now = time.time_ns() // 1_000_000
-        await receiver.save_latest_report(executor, report(now - 91_000))
+        await receiver.save_latest_report(executor, report(now + 300_000))
+        await writer.expire(latest_report_key(executor), LATEST_REPORT_TTL_SECONDS - 95)
         caplog.clear()
         await validator.publish(wave, TEST_ACL_HASH)
         assert "0 of 1 verified executors have a fresh report" in caplog.text
-        assert (await validator.get_latest_report(executor)).measured_at_ms == now - 91_000
+        assert (await validator.get_latest_report(executor)).measured_at_ms == now + 300_000
 
-        await receiver.save_latest_report(executor, report(now))
+        await receiver.save_latest_report(executor, report(now - 300_000))
         await validator.publish(wave, TEST_ACL_HASH)
         assert "1 of 1 verified executors have a fresh report" in caplog.text
+        await receiver.save_latest_report(executor, report(now))
 
         latest = await validator.get_latest_report(executor)
         assert latest.measured_at_ms == now and latest.observation.ram_available_bytes == 2048
@@ -242,7 +353,7 @@ async def test_only_configured_live_wave_registers_its_verified_node(
         publish.assert_awaited_once()
         wave, password_hash = publish.await_args.args
         assert password_hash == digest
-        assert list(verified_bindings(wave)) == [key_id(key)]
+        assert list(read_host_keys(wave).verified_bindings) == [key_id(key)]
 
 
 @pytest.mark.asyncio

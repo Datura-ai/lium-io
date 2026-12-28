@@ -529,6 +529,25 @@
       "title": "CacheVolume",
       "type": "object"
     },
+    "CachedModel": {
+      "description": "A public Hugging Face model the node's DPHN weights cache holds, for a rental that starts this model.",
+      "properties": {
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "volume": {
+          "title": "Volume",
+          "type": "string"
+        }
+      },
+      "required": [
+        "volume",
+        "repo"
+      ],
+      "title": "CachedModel",
+      "type": "object"
+    },
     "CancelStorageOperationRequest": {
       "properties": {
         "command_id": {
@@ -732,6 +751,17 @@
           ],
           "default": null,
           "title": "Cache Volumes"
+        },
+        "cached_model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CachedModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "cluster_membership": {
           "anyOf": [
@@ -1125,6 +1155,18 @@
           ],
           "default": null,
           "title": "Backup Log Id"
+        },
+        "cached_model_mounted": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cached Model Mounted"
         },
         "command_id": {
           "default": "",
@@ -3277,6 +3319,18 @@
           "default": "",
           "title": "Command Id",
           "type": "string"
+        },
+        "container_output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Output"
         },
         "detail": {
           "anyOf": [
@@ -5646,6 +5700,18 @@
         "message_type": {
           "$ref": "#/$defs/BackendMessageType",
           "default": "RecheckExecutorRequest"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
         }
       },
       "required": [

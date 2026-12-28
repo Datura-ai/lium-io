@@ -11,6 +11,7 @@ from services.const import FILLER_CONTAINER_PREFIX, POD_CONTAINER_PREFIX
 logger = logging.getLogger(__name__)
 
 GPU_RUNTIME_NVML_MISMATCH_REASON = "GPU_RUNTIME_NVML_MISMATCH"
+HOST_PACKAGE_INDEX_UNREACHABLE_REASON = "HOST_PACKAGE_INDEX_UNREACHABLE"
 # The GPU itself is gone until a host reset (post-Xid): "gpu requires reset", "unknown device",
 # "NVML unknown". Same quarantine as the mismatch above — the host cannot serve a rental either way.
 GPU_RUNTIME_DEVICE_FAULT_REASON = "GPU_RUNTIME_DEVICE_FAULT"
@@ -266,8 +267,8 @@ class RentedExecutorsResponse(BaseModel):
     # DAH-3333: pod ids whose volume_<pod_id> the reapers keep while still removing the container (a balance stop
     # keeps the renter's disk, never the running container). An older backend names none.
     retained_volume_pod_ids: list[str] = []
-    # executor_id -> [{pod_id, container_name}] of its pods being deleted. The executors map leaves them out, so the
-    # rented halt reads their containers from here. An older backend names none.
+    # executor_id -> [{pod_id, container_name, container_id}] of its pods being deleted. The executors map leaves them
+    # out, so the rented halt reads their containers from here. An older backend names none, or sends no container_id.
     deleting_pods_by_executor: dict[str, list[dict[str, str]]] = {}
     # Rentals awaiting a fresh container check. This list does not establish tenancy.
     cleanup_pending_by_executor: dict[str, list[dict[str, str]]] = {}
