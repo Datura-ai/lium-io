@@ -82,9 +82,14 @@ DOCKER_PS_COMMAND = (
     f"{DOCKER} inspect --format '{{{{.Id}}}} {{{{.HostConfig.AutoRemove}}}} {{{{.Config.Image}}}}' "
     f"$({DOCKER} ps -q --no-trunc)"
 )
-# The one error that leaves a scan whole: a /proc entry that went away mid-scan. Any other line (a missing stat,
-# "find: 'stat': No such file or directory", included) leaves it not whole
-_OTHER_SCAN_ERRORS = "-v \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" \"$d/e\""
+# The errors that leave a scan whole: a /proc entry that went away mid-scan, and an open file the host's root may not
+# stat. That one is on a FUSE mount of another user namespace (a pod's encrypted volume), where the kernel opens no
+# device, so it is no GPU. Any other line (a missing stat, "find: 'stat': No such file or directory", included)
+# leaves it not whole
+_OTHER_SCAN_ERRORS = (
+    "-v -e \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" "
+    "-e \"'/proc/[0-9][0-9]*/fd/[0-9][0-9]*': Permission denied$\" \"$d/e\""
+)
 VANISHED_PROC_ONLY = f"! grep -q {_OTHER_SCAN_ERRORS}"
 # reads "<pid> <fd>" lines and prints the pid of each that really opened the device: a descriptor opened O_PATH
 # (octal 010000000 in its fdinfo flags) only names the node, the driver never saw an open. An unreadable fdinfo counts
@@ -98,8 +103,8 @@ OPENED_NOT_O_PATH = (
 _AWK_PID_FD = 'p = n; sub("/fd/.*", "", p); sub(".*/", "", p); f = n; sub(".*/", "", f); print p, f'
 # the host PIDs holding any NVIDIA device open, matched by device number (every major the nvidia drivers registered
 # in /proc/devices), not by path, since any node with those numbers opens the device; exits 3 when the scan is not
-# whole (an open file whose device could not be read). Its stat can block on a stalled filesystem (a descriptor on a
-# hung FUSE mount), so it runs before anything is stopped, never inside the host unit.
+# whole (see _OTHER_SCAN_ERRORS). Its stat can block on a stalled filesystem (a descriptor on a hung FUSE mount), so
+# it runs before anything is stopped, never inside the host unit.
 # (a subshell: put a space after a "$(" that wraps it, or the shell reads "$((" as arithmetic)
 GPU_HOLDER_PIDS_SCRIPT = (
     "( m=$(awk '$2 ~ /^nvidia/ { printf \" %x \", $1 }' /proc/devices) && [ -n \"$m\" ] || exit 3; "
@@ -126,9 +131,8 @@ def device_holders_command(bus_ids: list[str]) -> str:
     The driver refuses `nvidia-smi -r` while any process has the GPU open: a graphics (Xorg) or monitoring one
     too, which the compute-app listing never shows. An open device is matched by its device number (the NVIDIA
     major 195 and the minor from the driver's own per-bus file), not by its path, since any device node with those
-    numbers opens the GPU. A GPU without a "gpu" line was not read whole (no minor, or an open file whose device
-    could not be read), so its holders are unknown. The one error that leaves the reading whole is a process or
-    file that went away mid-scan (No such file or directory)."""
+    numbers opens the GPU. A GPU without a "gpu" line was not read whole (no minor, or an error that
+    _OTHER_SCAN_ERRORS does not let pass), so its holders are unknown."""
     buses = " ".join(shlex.quote(_proc_bus(bus)) for bus in bus_ids)
     return (
         "for c in find stat awk grep; do command -v $c >/dev/null || exit 3; done; "

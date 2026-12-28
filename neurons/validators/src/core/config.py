@@ -395,8 +395,8 @@ class Settings(BaseSettings):
     )
     # The shortest VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle
     # alike. The library sizes each speed-test direction from its transfer at the acceptance floor plus a
-    # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. Package download tries are not sized: they
-    # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
+    # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. The package download is not sized: all its
+    # tries share one NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
     # (DAH-7126). A library without sizing ignores the keys and waits the full time.
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(
         env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45

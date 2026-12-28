@@ -33,6 +33,7 @@ from incentive.estimates import score_added_result
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import MAX_ROLLOUT_GRACE_CYCLES
 from services.executor_image_policy import normalize_sha256_digest
+from services.node_check_locks import NodeOfMiner
 from services.redis_service import (
     LAST_SCORED_RESULT_TTL_SECONDS,
     RedisService,
@@ -635,6 +636,8 @@ RENTAL_CHANGE_REASONS = frozenset(
         ExecutorImageMessages.OUTDATED.reason,
     }
 )
+# published before the cycle's end, such a failure would stand although the end takes it back
+REASONS_THE_CYCLE_END_MAY_WITHHOLD = ROLLOUT_FAILURE_REASONS | RENTAL_CHANGE_REASONS
 # one hash for the fleet: "<miner hotkey>:<executor uuid>" -> {"batches": [withheld job_batch_ids], "at": epoch}
 RENTAL_CHANGE_STATE_KEY = "rental_change_withheld"
 # cycles withheld by this rule since the node last passed; the backend's 45 min inactive sweep is not reset by it
@@ -665,11 +668,11 @@ def _rental_change(
     miner_hotkey: str,
     at_start: RentedExecutorsResponse,
     at_end: RentedExecutorsResponse,
-    published_early: set[str],
+    published_early: set[NodeOfMiner],
 ) -> tuple[frozenset[str], frozenset[str]] | None:
     """(rentals at the cycle start, at its end) when the rule may withhold this failure, else None."""
     reason = result.failure_reason_code
-    if reason not in RENTAL_CHANGE_REASONS or str(result.executor_info.uuid) in published_early:
+    if reason not in RENTAL_CHANGE_REASONS or NodeOfMiner.of(miner_hotkey, result.executor_info.uuid) in published_early:
         return None
     # a node that declares fewer ports than it needs fails whatever its rentals are
     if result.validation_event and _is_the_nodes_own_fault(result.validation_event.model_dump()):
@@ -690,7 +693,7 @@ async def withhold_rental_change_verdicts(
     rented_at_start: RentedExecutorsResponse,
     rented_at_end: RentedExecutorsResponse | None,
     redis_service: RedisService,
-    published_early: set[str],
+    published_early: set[NodeOfMiner],
 ) -> tuple[dict[str, list[JobResult]], list[WithheldVerdict]]:
     """DAH-6564: a ports, rental-check (DAH-7586: also a probe skipped for an unlisted pod), GPU-usage or free-node
     outdated-image failure on a node whose pods or
@@ -1026,7 +1029,7 @@ async def carry_rental_change_passes(
     rented_at_start: RentedExecutorsResponse | None,
     rented_at_end: RentedExecutorsResponse | None,
     miner_coldkeys: dict[str, str | None],
-    published_early: set[str],
+    published_early: set[NodeOfMiner],
     rollout_window: RolloutWindow,
     *,
     job_block: int,
