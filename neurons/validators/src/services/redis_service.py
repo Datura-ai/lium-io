@@ -36,8 +36,8 @@ PENDING_PODS_PREFIX = "pending_pods_prefix"
 # the probe's create, cleared only once the container is gone; no TTL and kept across a restart (unlike
 # PENDING_PODS_PREFIX), so the stale sweep can remove a probe container a killed teardown left behind
 RENTAL_PROBE_PODS_PREFIX = "rental_probe_pods:"
-# epoch seconds of the node's latest create (add_pending_pod); outlives VERIFYX_COMMAND_TIMEOUT_SECONDS (600) so a
-# VerifyX cold retry sees a create whose pending-pod marker came and went between two of its reads
+# epoch seconds of the node's latest create (add_pending_pod), so a check sees a create whose pending-pod marker
+# came and went between two of its reads
 CREATE_STARTED_AT_PREFIX = "create_started_at"
 CREATE_STARTED_AT_TTL_SECONDS = 900
 # set on the pending-pod entry of a renter's create (not a filler's, a probe's or a GPU operation's)
@@ -568,9 +568,9 @@ def holder_still_held(
     card the claimant's attestation shows under it (`attested`, the holder's GPU_IDENTITY_ATTESTED_PREFIX value, JSON
     UUID -> identity; `claimed_identity`, the claimant's): the host picks which UUID it shows with an attested card, so
     a UUID alone is not proof the two nodes list the same card. Only the
-    holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run
-    releases a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info
-    moves it to its listed owner."""
+    holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS) or when its provider
+    removes the node, so no other node's run releases a holder. A bare executor id (a record from before the per-hotkey
+    key) holds none; get_verified_job_info moves it to its listed owner."""
     if ":" not in holder or not pass_covers(last_pass, card):
         return False
     if holder.rpartition(":")[0] == claimant.rpartition(":")[0]:
@@ -2351,6 +2351,21 @@ class RedisService:
             },
         )
         return lost
+
+    async def nodes_holding_gpus(self) -> frozenset[tuple[str, str]]:
+        """(miner hotkey, executor id) of every node with a pass mark; a bare executor id holds none."""
+        prefix = gpu_identity_pass_key("")
+        keys = [_decoded(key) async for key in self.redis.scan_iter(match=f"{prefix}*", count=1000)]
+        fields = [key.removeprefix(prefix).rpartition(":") for key in keys]
+        return frozenset((miner_hotkey, executor_id) for miner_hotkey, _, executor_id in fields if miner_hotkey)
+
+    async def node_holds_its_gpus(self, miner_hotkey: str, executor_id: str) -> bool:
+        return bool(await self.redis.exists(gpu_identity_pass_key(_verified_job_field(miner_hotkey, executor_id))))
+
+    async def release_gpus_of_removed_node(self, miner_hotkey: str, executor_id: str) -> None:
+        """The provider removed the node: its pass mark ends now instead of after GPU_HOLDER_RELEASE_SECONDS, so the
+        same host added again under a new id is listed by its first check. The record keeps its GPUs, as after a lapse."""
+        await self.redis.delete(gpu_identity_pass_key(_verified_job_field(miner_hotkey, executor_id)))
 
     async def _write_held_reset(
         self,

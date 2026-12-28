@@ -122,6 +122,22 @@ def test_legacy_s3_connection_override_is_ignored() -> None:
     assert "s3.connections=64" not in runner._restic_command("snapshots")
 
 
+@pytest.mark.parametrize(
+    "action, endpoint, no_lock",
+    [
+        ("restore", "https://s3.example.com", True),
+        ("backup", "https://s3.example.com", False),
+        ("restore", "s3.amazonaws.com", False),
+    ],
+)
+def test_only_a_restore_from_another_s3_store_runs_without_a_lock(action: str, endpoint: str, no_lock: bool) -> None:
+    payload = _operation_payload(action=action)
+    payload["repository"] = {**payload["repository"], "endpoint": endpoint}  # type: ignore[dict-item]
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), LocalWorkspace(Path("/workspace")))
+
+    assert ("--no-lock" in runner._restic_command(["snapshots"])) is no_lock
+
+
 def test_restore_requires_snapshot_id() -> None:
     payload = _operation_payload(action="restore")
     payload["snapshot_id"] = None
@@ -245,7 +261,7 @@ def test_backup_repository_probe_retries_transient_access_denied(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "snapshots",
         "init",
@@ -280,7 +296,7 @@ def test_backup_repository_probe_retries_closed_connection(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "snapshots",
     ]
@@ -328,7 +344,7 @@ def test_backup_repository_initialization_retries_transient_access_denied(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "init",
         "init",
@@ -891,6 +907,8 @@ def test_in_helper_restore_uses_native_json_restore_to_requested_directory() -> 
     assert command[-2:] == ["--", SNAPSHOT_ID]
     script = command.index(SAFE_ENTER_SCRIPT)
     assert command[script + 1 : script + 4] == ["/workspace", "restored", "restore"]
+    assert "--no-cache" not in command  # uncached, every folder is two S3 requests, one after the other
+    assert "s3.connections=16" in command
     assert command[command.index("--target") + 1] == "."
     assert "restore" in command
     assert "--json" in command
@@ -920,7 +938,7 @@ def test_encrypted_backup_runs_restic_inside_the_rental_namespaces() -> None:
     # restic and CA opened beforehand
     assert command[launcher + 1 :] == [
         "4321", CONTAINER_ID, "/root/checkpoints", "/root/checkpoints", "/usr/local/bin/restic", CA_BUNDLE,
-        "--no-cache", "backup", "--json", ".",
+        "backup", "--json", ".",  # no --no-cache: uncached, every folder of the last backup is its own S3 request
     ]
     assert not any("/proc/" in argument for argument in command[launcher + 1 :])
     assert not any(argument.startswith("s3.connections=") for argument in command)
@@ -938,6 +956,7 @@ def test_encrypted_restore_preserves_user_xattrs() -> None:
     launcher = command.index(RENTAL_EXEC_SOURCE)
     # no backup pre-check; restic creates the target inside the rental's root, from the rental's /
     assert command[launcher + 1 : launcher + 5] == ["4321", CONTAINER_ID, "/", ""]
+    assert "--no-cache" not in command
     assert command[command.index("--target") + 1] == "/root/restored"
     assert not any("/proc/4321" in argument for argument in command)
     assert "restore" in command
@@ -1064,6 +1083,26 @@ def test_a_helper_whose_start_fails_is_removed(monkeypatch: pytest.MonkeyPatch) 
         runner.launch_wrapper_helper("/usr/bin/python3", RUNNER, json.dumps(payload))
 
     assert calls[-1][1:] == ["rm", "--force", runner._helper_container_name()]
+
+
+def test_a_second_start_leaves_the_running_helper_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _operation_payload()
+    workspace = DockerVolumeWorkspace("executor:test", "customer-volume", PurePosixPath("/workspace/x"), False)
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), workspace)
+    conflict = (
+        "docker: Error response from daemon: Conflict. The container name "
+        f'"/{runner._helper_container_name()}" is already in use by container "0319a9844c62".'
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], *args: object, **kwargs: object) -> SimpleNamespace:
+        calls.append(command)
+        return SimpleNamespace(returncode=125 if command[1] == "run" else 0, stdout="", stderr=conflict)
+
+    monkeypatch.setattr("storage.restic.subprocess.run", fake_run)
+    runner.launch_wrapper_helper("/usr/bin/python3", RUNNER, json.dumps(payload))
+
+    assert calls[-1][1] == "run"
 
 
 def _launched_helper(
@@ -1204,6 +1243,26 @@ def test_reporter_preserves_zero_counters_and_receives_cancellation() -> None:
     assert payload["processed_files"] == 0
     assert payload["total_bytes"] == 0
     assert payload["processed_bytes"] == 0
+
+
+def test_a_rerun_reports_its_own_progress() -> None:
+    session = _ReporterSession()
+    clock = _ManualClock()
+    reporter = StorageEventReporter(
+        OPERATION_ID,
+        StorageAction.BACKUP,
+        ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.BACKUP),
+        session=session,
+        clock=clock,
+    )
+
+    reporter.send({"event": "restic", "payload": {"message_type": "status", "percent_done": 1}})
+    reporter.send({"event": "rerun"})
+    clock.now += 10
+    reporter.send({"event": "restic", "payload": {"message_type": "status", "percent_done": 0.25}})
+
+    assert [request["json"]["progress"] for request in session.requests] == [99.9, 25.0]
+    assert session.requests[-1]["json"]["stage"] == "BACKUP"
 
 
 def test_restore_reporter_surfaces_scan_then_restore_stages() -> None:
@@ -1972,12 +2031,17 @@ TIMEOUT_EXIT = (
     '{"message_type":"exit_error","code":1,"message":"Fatal: unable to save snapshot: client.PutObject: '
     'Put \\"https://bucket.s3.amazonaws.com/restic/v1/pods/p/data/54/54ce\\": request timeout"}\n'
 )
+SOCKET_EXIT = (
+    '{"message_type":"exit_error","code":1,"message":"Fatal: unable to save snapshot: client.PutObject: Your socket '
+    'connection to the server was not read from or written to within the timeout period. Idle connections will be closed."}\n'
+)
 
 
 @pytest.mark.parametrize(
     ("first_runs", "runs", "completed"),
     [
         pytest.param([TIMEOUT_EXIT], 2, True, id="one timeout reruns and completes"),
+        pytest.param([SOCKET_EXIT], 2, True, id="any failed upload reruns"),
         pytest.param([TIMEOUT_EXIT, TIMEOUT_EXIT], 2, False, id="a second timeout fails"),
         pytest.param(
             [TIMEOUT_EXIT, '{"message_type":"exit_error","code":1,"message":"Fatal: repository is already locked"}\n'],
@@ -2031,6 +2095,10 @@ _SUMMARY = {"message_type": "summary", "files_restored": 38373, "total_files": 3
     [
         (1, _SUMMARY, [_ENOENT, "Fatal: There were 1 errors"], "PARTIAL"),
         (1, _SUMMARY, ["mkdir : no such file or directory", "lstat : no such file or directory"], "PARTIAL"),
+        # restic 0.19.1 when the file goes between its owner and its timestamp
+        (1, _SUMMARY, ['failed to restore timestamp of "/root/a": no such file or directory'], "PARTIAL"),
+        (1, _SUMMARY, ["xattr.LList /root/a: no such file or directory"], "PARTIAL"),
+        (1, _SUMMARY, ['failed to restore timestamp of "/root/a": operation not permitted'], None),
         (1, _SUMMARY, ["write : no space left on device", "Fatal: There were 1 errors"], None),
         (1, _SUMMARY, [_ENOENT, "ciphertext verification failed"], None),
         (1, _SUMMARY, ["Fatal: unable to load index: pack not found"], None),
@@ -2078,8 +2146,13 @@ def test_failed_restore_reports_the_renter_path_not_proc_root() -> None:
         ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.RESTORE),
         session=session,
     )
-    first = "write /proc/88100/root/root/restored/model.safetensors: no space left on device"
-    reporter.send({"event": "restic", "payload": {"message_type": "error", "error": {"message": first}}})
+    for message in (
+        "open /proc/88100/root/root/cache/a: no such file or directory",  # removed by the pod's own work: not the cause
+        "write /proc/88100/root/root/restored/model.safetensors: no space left on device",
+        "write /proc/88100/root/root/restored/other: no space left on device",
+    ):
+        reporter.send({"event": "restic", "payload": {"message_type": "error", "error": {"message": message}}})
+    reporter.send({"event": "restic", "payload": {"message_type": "exit_error", "message": "Fatal: There were 3 errors"}})
     reporter.send({"event": "restic", "payload": {"message_type": "summary", "files_restored": 120, "total_files": 400}})
     reporter.send({"event": "result", "status": "FAILED", "exit_code": 1})
 
@@ -2411,7 +2484,7 @@ def test_rental_launcher_checks_the_source_then_executes_restic_by_descriptor(
     if kind == "file":
         source.write_text("x")
     # /bin/sh stands in for restic (a static binary): prints where and how it was started
-    probe = 'echo "$(pwd -P) $PWD $SSL_CERT_FILE $SSL_CERT_DIR $TMPDIR"'
+    probe = 'echo "$(pwd -P) $PWD $SSL_CERT_FILE $SSL_CERT_DIR $TMPDIR $RESTIC_CACHE_DIR"'
     cwd = source if kind == "files" else tmp_path
     run = (
         "import os, runpy, sys; launcher = runpy.run_path(sys.argv[1]); "
@@ -2425,7 +2498,7 @@ def test_rental_launcher_checks_the_source_then_executes_restic_by_descriptor(
     )
 
     assert result.returncode == exit_code, result.stderr
-    assert result.stdout == (f"{cwd} {cwd} /proc/certs/lium-ca.crt /proc/certs /proc\n" if exit_code == 0 else "")
+    assert result.stdout == (f"{cwd} {cwd} /proc/certs/lium-ca.crt /proc/certs /proc /proc/restic-cache\n" if exit_code == 0 else "")
 
 
 def test_real_encrypted_restore_through_a_rental_symlink_stays_in_the_rental_root(

@@ -734,7 +734,7 @@ async def test_an_unreadable_reset_unit_cgroup_skips_the_fallback_and_the_contai
 
 
 # a fake stat: each fake fd links to ".../dev-<major>-<minor>" (tests cannot make device nodes); a link to
-# "denied" fails the way an fd the scan may not read does. Fills %t (major), %T (minor), %f (raw mode: 21b6 for a
+# "denied" fails the way a file on a pod's encrypted volume does. Fills %t (major), %T (minor), %f (raw mode: 21b6 for a
 # character device, 61b0 for a "-block" one) and %n (path) of the format, in hex like stat
 FAKE_STAT = """#!/bin/sh
 for f; do
@@ -757,7 +757,7 @@ PROC_DEVICES = "Character devices:\n  1 mem\n195 nvidia-frontend\n226 drm\n510 n
 
 
 def _fake_fd(proc, pid: int, device: str, flags: str | None = None) -> None:
-    """pid holds "<major>:<minor>" open ("denied": an fd the scan cannot read; a "-block" suffix: a block device);
+    """pid holds "<major>:<minor>" open ("denied": a file the host may not stat; a "-block" suffix: a block device);
     flags, when given, is its fdinfo flags line (octal, as the kernel prints it)."""
     (proc / str(pid) / "fd").mkdir(parents=True, exist_ok=True)
     (proc / str(pid) / "fd" / "5").symlink_to("denied" if device == "denied" else "/dev/x/dev-" + device.replace(":", "-"))
@@ -1049,10 +1049,9 @@ def test_the_host_holder_scan_exits_3_when_a_live_holders_cgroup_cannot_be_read(
     assert done.returncode == 3
 
 
-def test_the_host_holder_scan_exits_3_when_an_open_file_cannot_be_read(tmp_path):
+def test_the_host_holder_scan_is_whole_with_a_file_open_on_a_pods_encrypted_volume(tmp_path):
     done = _run_holder_units_scan(tmp_path, {4242: (f"0::/system.slice/{AGENT}", "195:0"), 4250: ("0::/", "denied")})
-    assert done.returncode == 3
-    assert "Permission denied" in done.stderr  # the validator logs why nothing was reset
+    assert done.returncode == 0 and done.stdout.split() == [AGENT]
 
 
 def test_the_host_holder_scan_names_a_holder_in_a_user_session(tmp_path):
@@ -1069,6 +1068,7 @@ def test_the_host_holder_scan_is_not_whole_without_stat(tmp_path):
     no_stat = "#!/bin/sh\necho \"find: 'stat': No such file or directory\" >&2\nexit 1\n"
     done = _run_holder_units_scan(tmp_path, {4242: (f"0::/system.slice/{AGENT}", "195:0")}, stat=no_stat)
     assert done.returncode == 3
+    assert "find: 'stat'" in done.stderr  # the validator logs why nothing was reset
 
 
 def test_the_host_holder_scan_counts_only_a_character_device_really_opened(tmp_path):
@@ -2164,7 +2164,7 @@ async def test_a_refused_reset_reports_the_start_of_the_nvidia_smi_text():
 
 def _run_holder_scan(tmp_path, holders: dict[int, str], minors: dict[str, int], find: str | None = None) -> list[str]:
     """The holder command run by sh over a fake /proc: holders maps pid -> "<major>:<minor>" of the device it holds
-    open ("denied": an fd the scan cannot read). find, when given, is the body of a fake find put first on PATH
+    open ("denied": a file the host may not stat). find, when given, is the body of a fake find put first on PATH
     ($ROOT is the fake /proc)."""
     root = tmp_path / "proc"
     env = {**os.environ, "ROOT": str(root)}
@@ -2182,21 +2182,24 @@ def _run_holder_scan(tmp_path, holders: dict[int, str], minors: dict[str, int], 
         (root / str(pid) / "comm").write_text(f"proc{pid}\n")
     command = gpu_reset.device_holders_command(["00000000:1b:00.0", "00000000:0a:00.0"])
     command = command.replace("/proc/driver", f"{root}/driver").replace("/proc/[0-9]*", f"{root}/[0-9]*")
+    command = command.replace("'/proc/[0-9][0-9]*/fd/", f"'{root}/[0-9][0-9]*/fd/")  # stat's error names the fake path
     command = command.replace("/proc/$k/comm", f"{root}/$k/comm").replace("/proc/$p/fdinfo", f"{root}/$p/fdinfo")
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=env)
     assert done.returncode == 0, done.stderr
+    print(done.stderr)
     return done.stdout.splitlines()
 
 
-def test_a_find_error_other_than_an_exited_process_leaves_the_gpu_unread(tmp_path):
+def test_a_find_error_other_than_an_exited_process_leaves_the_gpu_unread(tmp_path, capsys):
     # Arrange: find lists Xorg, then fails on a /proc entry it could not read
     find = """printf 'c3 3 21b6 %s\\n' "$ROOT/1500/fd/5"; echo "find: '/proc/9/fd': Permission denied" >&2; exit 1"""
 
     # Act
     lines = _run_holder_scan(tmp_path, {1500: "195:3"}, {"0000:1b:00.0": 3}, find=find)
 
-    # Assert: the holder is named, and the GPU has no "gpu" line, so the reset is refused as unread
+    # Assert: the holder is named, and the GPU has no "gpu" line, so the reset is refused as unread; stderr says why
     assert lines == ["1500 proc1500"]
+    assert capsys.readouterr().out.split("\n")[:2] == ["find exit 1", "find: '/proc/9/fd': Permission denied"]
 
 
 def test_a_find_killed_without_a_message_leaves_the_gpu_unread(tmp_path):
@@ -2242,11 +2245,10 @@ def test_the_holder_scan_ignores_a_descriptor_that_never_opened_the_gpu(tmp_path
     assert sorted(lines) == ["43 proc43", "gpu 0000:1b:00.0"]
 
 
-def test_an_open_file_whose_device_cannot_be_read_leaves_the_gpu_unread(tmp_path):
-    # DAH-6741 review: an fd the scan cannot stat may be the GPU, so the reading is not whole
+def test_a_file_open_on_a_pods_encrypted_volume_keeps_the_gpu_read(tmp_path):
     lines = _run_holder_scan(tmp_path, {1500: "denied", 41: "195:3"}, {"0000:1b:00.0": 3})
 
-    assert lines == ["41 proc41"]
+    assert sorted(lines) == ["41 proc41", "gpu 0000:1b:00.0"]
 
 
 def test_the_holder_scan_never_names_its_own_session(tmp_path):
@@ -2258,14 +2260,17 @@ def test_the_holder_scan_never_names_its_own_session(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_gpu_whose_holders_could_not_be_read_is_refused_before_the_pod_stops():
+async def test_a_gpu_whose_holders_could_not_be_read_is_refused_before_the_pod_stops(caplog):
     # Arrange: the scan answered for GPU 1b (U[0]) only
-    host = FakeHost(holder_scan=make_command_result(True, f"gpu {BUS[0][-12:].lower()}\n"))
+    scan = make_command_result(True, f"gpu {BUS[0][-12:].lower()}\n")
+    scan.stderr = "find exit 1\nstat: cannot statx '/proc/9/fd/5': Permission denied\n"
+    host = FakeHost(holder_scan=scan)
 
     # Act
     report, start = await _reset(host)
 
     # Assert
+    assert "/proc/9/fd/5': Permission denied" in caplog.text  # the log says why
     assert not report.ok and report.error_code == GpuResetErrorCode.ResetNotSupported
     assert "could not read which host processes hold GPU 0" in report.detail and "pod was not stopped" in report.detail
     _no_change(host, start)

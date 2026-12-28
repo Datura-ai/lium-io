@@ -5,7 +5,6 @@ import io
 import json
 import os
 import queue
-import re
 import signal
 import subprocess
 import sys
@@ -19,13 +18,14 @@ from pathlib import Path, PurePosixPath
 from typing import IO
 
 from storage.models import (
+    AWS_S3_ENDPOINT,
     OperationResultQuality,
     StorageAction,
     StorageEngine,
     StorageOperationSpec,
     WorkspaceMode,
 )
-from storage.reporting import StorageEventReporter
+from storage.reporting import ERRORS_SUMMARY, VANISHED_FILE, StorageEventReporter
 from storage.safe_path import NOT_A_DIRECTORY_EXIT, SYMLINK_EXIT, safe_enter_command
 from storage.workspace import (
     DockerUserNamespaceWorkspace,
@@ -39,7 +39,9 @@ RESTORE_CHECKPOINT_PREFIX = "LIUM_RESTORE_CHECKPOINT_"
 TAR_RECORD_SIZE_BYTES = 20 * 512
 TAR_CHECKPOINT_RECORDS = 1024
 MEBIBYTE = 1024 * 1024
-RESTIC_TMPFS_BYTES = 512 * MEBIBYTE
+# Holds restic's cache too: about 190 bytes per file for folder lists and index, and restic fails when it is full.
+RESTIC_TMPFS_BYTES = 2048 * MEBIBYTE
+RESTIC_CACHE_DIR = "/tmp/restic-cache"
 # DAH-2002: bound the helper so a backup cannot OOM the rental. Measured restic 0.19.1 peak RSS: 0.41 GiB at
 # 2M files, ~125 B per extra file; bytes barely matter (20 GiB file: 0.17 GiB). 4g covers ~30M files.
 # restic sizes its worker pools from GOMAXPROCS (~7.5 MiB per CPU); unpinned, 192+ CPU hosts hit 4g in seconds.
@@ -55,6 +57,7 @@ MEMINFO_PATH = "/proc/meminfo"
 # Highest OOM score: the kernel kills the helper before the rental.
 RESTIC_HELPER_OOM_SCORE_ADJ = "1000"
 RESTIC_HELPER_GOGC = "50"
+RESTIC_RESTORE_CONNECTIONS = 16
 SIGKILL_EXIT = 137
 HELPER_LABEL = "lium.backup-helper"
 # Set on helpers whose entrypoint is storage_runner.py: they report for themselves and outlive the executor.
@@ -635,7 +638,7 @@ class ResticStorageRunner:
         # restic counts files it wrote, even ones removed afterwards: the files left are the total less the distinct
         # failed items, and a restore whose whole target vanished has none left
         total_files = (summary or {}).get("total_files")
-        failed_items = len({item for item, text in self._restore_errors if not _ERRORS_SUMMARY.match(text.strip())})
+        failed_items = len({item for item, text in self._restore_errors if not ERRORS_SUMMARY.match(text.strip())})
         if (
             exit_code == 1
             and isinstance(total_files, int)
@@ -982,6 +985,9 @@ class ResticStorageRunner:
             *arguments,
         ]
         started = subprocess.run(command, capture_output=True, text=True)
+        if started.returncode != 0 and f'"/{self._helper_container_name()}" is already in use' in (started.stderr or ""):
+            # the operation was dispatched twice within seconds: the helper that started first runs it and reports
+            return
         if started.returncode == 0:
             started = subprocess.run(
                 [self._docker_binary, "exec", "-i", self._helper_container_name(), python, "-I", "-c",
@@ -1056,13 +1062,15 @@ class ResticStorageRunner:
         return f"lium-storage-{str(self._operation.operation_id)[:12]}"
 
     def _restic_command(self, arguments: list[str]) -> list[str]:
-        # Restic's native concurrency avoided the intermittent S3 transfer tails
-        # observed when Lium forced 64 connections.
-        return [
-            self._restic_binary,
-            "--no-cache",
-            *arguments,
-        ]
+        # No --no-cache: a restore reads the folder tree twice and a backup the last one's once, one folder at a time;
+        # uncached, each read is its own S3 request.
+        # 64 connections gave intermittent S3 transfer tails; restic's default of 5 is slow far from the storage.
+        restore = self._operation.action is StorageAction.RESTORE
+        options = ["-o", f"s3.connections={RESTIC_RESTORE_CONNECTIONS}"] if restore else []
+        if restore and self._operation.repository.endpoint != AWS_S3_ENDPOINT:
+            # needs read access only; the backend runs one operation at a time on a repository
+            options.append("--no-lock")
+        return [self._restic_binary, *options, *arguments]
 
     def _workspace_path(self) -> str:
         return str(self._workspace.path)
@@ -1082,6 +1090,7 @@ class ResticStorageRunner:
                 "AWS_SECRET_ACCESS_KEY": repository.secret_access_key,
                 "AWS_DEFAULT_REGION": repository.region,
                 "RESTIC_REPOSITORY": repository.url_for_pod(self._operation.repository_pod_id),
+                "RESTIC_CACHE_DIR": RESTIC_CACHE_DIR,
             }
         )
         if repository.password:
@@ -1120,10 +1129,11 @@ def _connection_closed(failure_detail: str) -> bool:
 
 def _transient_upload_failure(error_text: str) -> bool:
     # restic gives up on an S3 upload after its own retries; 24h on 27 Oct: 11 auto backups failed on
-    # "Fatal: unable to save snapshot: client.PutObject: Put ...: request timeout"
+    # "Fatal: unable to save snapshot: client.PutObject: Put ...: request timeout", 26 Dec: 16 on other texts
     text = error_text.casefold()
     return "unable to save snapshot" in text and any(
-        marker in text for marker in ("request timeout", "i/o timeout", "connection reset", "tls handshake timeout")
+        marker in text
+        for marker in ("client.putobject", "request timeout", "i/o timeout", "connection reset", "tls handshake timeout")
     )
 
 
@@ -1134,17 +1144,12 @@ def _credentials_expired(error_text: str) -> bool:
     return normalized in ("expiredtoken", "theprovidedtokenhasexpired")
 
 
-# a restore item the live workload removed mid-restore; anything else (ENOSPC, permission, repository) stays FAILED
-_VANISHED_FILE = re.compile(r"^(open|lstat|mkdir|rename|remove|chmod|l?chown|utimes?|symlink|link)\b.*: no such file or directory$")
-_ERRORS_SUMMARY = re.compile(r"^Fatal: (There were )?\d+ errors?\.?$")
-
-
 def _only_vanished_files(errors: list[tuple[str, str]]) -> bool:
     """every error is a file the workload removed mid-restore, or restic's "N errors" summary. No loss bound
     (Pixel, PR #2018): a whole deleted folder can be hundreds of files. Trade-off: a restic bug that loses files
     as "no such file or directory" would also read as PARTIAL."""
-    failed = [text for _, text in errors if not _ERRORS_SUMMARY.match(text.strip())]
-    return bool(failed) and all(_VANISHED_FILE.match(text.strip()) for text in failed)
+    failed = [text for _, text in errors if not ERRORS_SUMMARY.match(text.strip())]
+    return bool(failed) and all(VANISHED_FILE.match(text.strip()) for text in failed)
 
 
 def _error_text(payload: Mapping[str, object]) -> str:

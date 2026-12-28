@@ -564,6 +564,9 @@ class FailedContainerRequest(PodContainerResponse):
     # 1.1.0 (DAH-3504): the last lines a failed custom-Dockerfile build printed — the renter's own output,
     # never executor host data; None for every other failure and from validators before it
     build_log_tail: str | None = None
+    # DAH-8874: the last lines a renter's container printed before it exited at start, its environment values masked.
+    # It can hold the renter's secrets: for that renter only. None otherwise and from older validators
+    container_output: str | None = None
     # 1.1.0 (DAH-3505): the Docker daemon's bounded reason for a failed volume step, or the fixed
     # dead-SSH-session hint for any other step; never executor host data; None otherwise and from older validators
     step_detail: str | None = None
