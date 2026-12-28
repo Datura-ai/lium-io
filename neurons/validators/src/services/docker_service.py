@@ -3530,12 +3530,8 @@ class _InflightCreateRegistry:
     @contextlib.asynccontextmanager
     async def _external_volume_turn(self, executor: ExecutorKey, volume_name: str) -> AsyncIterator[None]:
         lock = self._external_volume_locks.setdefault((executor, volume_name), asyncio.Lock())
-        async with asyncio.timeout(S3FS_SETUP_SIZING_LOCK_SECONDS):
-            await lock.acquire()
-        try:
+        async with asyncio.timeout(S3FS_SETUP_SIZING_LOCK_SECONDS), lock:
             yield
-        finally:
-            lock.release()
 
     @contextlib.asynccontextmanager
     async def starts_with_external_volume(
@@ -10710,6 +10706,11 @@ class DockerService:
         cache_before: float,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
+        # Another pod may already be attaching the Volume, even before it has a container in `docker ps`.
+        enabled = await ssh_client.run(f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}")
+        if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
+            return []
+
         install_command: str = (
             f"/usr/bin/docker plugin install {plugin_image} "
             f"--alias {plugin_alias} --grant-all-permissions --disable"
@@ -10722,7 +10723,6 @@ class DockerService:
             await asyncio.sleep(S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS)
             install_result = await ssh_client.run(install_command)
         commands: list[str] = [
-            f"/usr/bin/docker plugin disable {plugin_alias} -f",
             # backend-sent keys and options: each assignment is one quoted word
             f"/usr/bin/docker plugin set {plugin_alias} "
             f"{shlex.quote(f'AWSACCESSKEYID={volume_info.iam_user_access_key}')} "
@@ -10730,7 +10730,7 @@ class DockerService:
             f"/usr/bin/docker plugin set {plugin_alias} {shlex.quote(f'DEFAULT_S3FSOPTS={mount_options}')}",
         ]
         results = [install_result] + [await ssh_client.run(command) for command in commands]
-        # between disable and enable: disable drops the instance's mounts, enable takes the ones that are there
+        # install leaves the instance disabled so it picks up the cache mount on enable
         # the deadline goes along on the host's own clock: a command that reaches the host late is refused there
         remaining = cache_before - time.monotonic()
         host_uptime = None
@@ -10786,7 +10786,7 @@ class DockerService:
         # error when it already is)
         await ssh_client.run(f"/usr/bin/docker plugin enable {plugin_alias}")
         await ssh_client.run(f"/usr/bin/docker volume rm {volume_name}")
-        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias} -f")
+        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias}")
         removed = await ssh_client.run(f"/usr/bin/docker plugin rm {plugin_alias}")
         if removed.exit_status == 0:
             return None
