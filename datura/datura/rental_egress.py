@@ -482,8 +482,9 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
     steps.append((
         "count-jump",
         f"$IPT -N {COUNT_CHAIN} 2>/dev/null; HOOKED=1; $IPT -A $FNEW -j {COUNT_CHAIN} || "
-        + f"{{ HOOKED=; echo '{COUNT_FAILED}: no jump'; $IPT -C DOCKER-USER -j {COUNT_CHAIN} >/dev/null 2>&1 || "
-        + f"$IPT -I DOCKER-USER -j {COUNT_CHAIN}; }}",
+        + f"{{ HOOKED=; echo '{COUNT_FAILED}: no jump'; $IPT -C DOCKER-USER -j {COUNT_CHAIN} >/dev/null 2>&1; RC=$?; "
+        + f"if [ $RC -eq 1 ]; then $IPT -I DOCKER-USER -j {COUNT_CHAIN}; elif [ $RC -ne 0 ]; then "
+        + f"echo '{COUNT_FAILED}: DOCKER-USER not read'; fi; }}",
     ))
     if forward_only:
         return steps + [

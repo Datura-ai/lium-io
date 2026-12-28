@@ -18,7 +18,7 @@ op=$1; chain=$2; shift 2
 f="$STATE/$chain"
 [ "$op $chain" = "${FAIL_ON:-}" ] && exit 4
 [ "$op $*" = "${FAIL_RULE:-}" ] && exit 2
-[ "$op $chain $*" = "${FAIL_CALL:-}" ] && exit 4
+case "|${FAIL_CALL:-}|" in *"|$op $chain $*|"*) exit 4 ;; esac
 case "$op" in
   -L) [ -f "$f" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
   -N) [ -f "$f" ] && exit 1; : > "$f" ;;
@@ -118,6 +118,18 @@ def test_the_counting_chain_keeps_exactly_one_jump_when_the_host_refuses_a_step(
 
     assert COUNT_FAILED not in _run(script, env)  # the next apply without a refusal heals it
     assert jumps() == 1 and _forward_chain(state)[-1] == f"-j {COUNT_CHAIN}"
+
+
+def test_a_check_that_errors_after_a_refused_append_adds_no_second_jump(tmp_path):
+    env, state, root = _host(tmp_path)
+    (state / "DOCKER-USER").write_text(f"-j {COUNT_CHAIN}\n-j RETURN\n")
+    env["FAIL_CALL"] = f"-A LIUM-EGRESS-FWD-A -j {COUNT_CHAIN}|-C DOCKER-USER -j {COUNT_CHAIN}"
+
+    out = _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), env).splitlines()
+
+    assert f"-j {COUNT_CHAIN}" not in _forward_chain(state)
+    assert _rules(state, "DOCKER-USER").count(f"-j {COUNT_CHAIN}") == 1
+    assert f"{COUNT_FAILED}: no jump" in out and f"{COUNT_FAILED}: DOCKER-USER not read" in out
 
 
 def test_a_docker_start_keeps_the_jump_and_the_counting_rules(tmp_path):
