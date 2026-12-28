@@ -54,9 +54,17 @@ def test_only_the_pods_own_gpus_stay_in_the_drivers_list(tmp_path, command, has_
     assert [gpu_id for gpu_id in ids if gpu_id != NO_GPU] == expected
 
 
-@pytest.mark.parametrize("loadable", [True, False])
-def test_the_pod_loads_the_library_only_when_it_can(tmp_path, loadable):
-    library = build(tmp_path / "built.so").read_bytes() if loadable else b"another CPU's library"
+@pytest.mark.parametrize(
+    ("library", "loadable"),
+    [("ours", True), ("another CPU's", False), ("one that crashes and prints nothing", False)],
+)
+def test_the_pod_loads_the_library_only_when_it_can(tmp_path, library, loadable):
+    if library == "another CPU's":
+        library = b"another CPU's library"
+    else:
+        (tmp_path / "crash.c").write_text("__attribute__((constructor)) static void crash(void) { __builtin_trap(); }")
+        crash = [] if loadable else [str(tmp_path / "crash.c")]
+        library = build(tmp_path / "built.so", *crash).read_bytes()
     script = docker_service._INSTALL_NVENC_LIBRARY.replace("/usr/local/lib", f"{tmp_path}/lib").replace(
         "/etc/", f"{tmp_path}/"
     )

@@ -5209,11 +5209,12 @@ _RUN_JUPYTER_PATHS = (
 
 # built by the Dockerfile from assets/nvenc_own_gpus.c
 _NVENC_LIBRARY_PATH = Path("/app/executor_setup/liblium-nvenc.so")
-# a library the pod cannot load (other CPU, no glibc) would make every program print an error, so it is tried first
+# a library the pod cannot load (other CPU, no glibc) would make every program print an error or crash, so it is tried
+# first: it has to end well and print nothing
 _INSTALL_NVENC_LIBRARY = """
 lib=/usr/local/lib/liblium-nvenc.so
 mkdir -p /usr/local/lib && cat > $lib.new && chmod 644 $lib.new || exit 1
-if [ -n "$(LD_PRELOAD=$lib.new /bin/true 2>&1)" ]; then rm -f $lib.new; exit 1; fi
+if ! said=$(LD_PRELOAD=$lib.new /bin/true 2>&1) || [ -n "$said" ]; then rm -f $lib.new; exit 1; fi
 mv -f $lib.new $lib
 grep -qsxF $lib /etc/ld.so.preload || printf '\\n%s\\n' $lib >> /etc/ld.so.preload
 """
