@@ -577,6 +577,7 @@ class GpuThermalThrottleCheck:
                 or (
                     readings is not None
                     and not int(_to_number(detail["clocks_event_reasons"])) & CLOCKS_EVENT_REASON_SW_POWER_CAP
+                    and judge_gpu(detail, own_load=True) is None
                 )
             )
         }

@@ -905,6 +905,25 @@ async def test_a_slow_module_clears_only_below_its_power_cap_under_the_validator
 
 
 @pytest.mark.asyncio
+async def test_a_slow_module_stays_held_when_the_uncapped_probe_still_warns(context_factory):
+    redis = FakeRedis()
+    await run(context_factory, capped_module(), rented=True, redis=redis)
+    await run(context_factory, capped_module(), rented=True, redis=redis)
+
+    slow = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(capped_module(clocks_event_reasons=0)))
+
+    assert slow.passed is False
+    assert slow.event.reason_code == Msg.COLLAPSED.reason
+    assert json.loads(redis.store[_hold_key(context_factory)])["slow"] == ["GPU-aaaa"]
+
+    clean = capped_module(graphics_speed=1800, clocks_event_reasons=0)
+    recovered = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(clean))
+
+    assert recovered.event.reason_code == Msg.OK.reason
+    assert _hold_key(context_factory) not in redis.store
+
+
+@pytest.mark.asyncio
 async def test_a_slow_module_at_its_cap_stays_held_without_the_default_limit(context_factory):
     redis = FakeRedis()
     await run(context_factory, capped_module(), rented=True, redis=redis)
