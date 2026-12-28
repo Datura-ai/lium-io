@@ -5653,6 +5653,18 @@
         "message_type": {
           "$ref": "#/$defs/BackendMessageType",
           "default": "RecheckExecutorRequest"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
         }
       },
       "required": [

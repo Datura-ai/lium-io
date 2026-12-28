@@ -689,6 +689,7 @@ class MinerService:
                     )
                     if isinstance(result, JobResult):
                         result.check_started_at = check_started_at
+                        result.check_finished_at = datetime.now(UTC)
                     return result
 
                 async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):

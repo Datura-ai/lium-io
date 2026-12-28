@@ -636,8 +636,6 @@ RENTAL_CHANGE_REASONS = frozenset(
         ExecutorImageMessages.OUTDATED.reason,
     }
 )
-# published before the cycle's end, such a failure would stand although the end takes it back
-REASONS_THE_CYCLE_END_MAY_WITHHOLD = ROLLOUT_FAILURE_REASONS | RENTAL_CHANGE_REASONS
 # one hash for the fleet: "<miner hotkey>:<executor uuid>" -> {"batches": [withheld job_batch_ids], "at": epoch}
 RENTAL_CHANGE_STATE_KEY = "rental_change_withheld"
 # cycles withheld by this rule since the node last passed; the backend's 45 min inactive sweep is not reset by it

@@ -266,6 +266,10 @@ class FakeRedis:
         self._touch()
         self.hashes.setdefault(key, {})[field] = value
 
+    async def hsetnx(self, key: str, field: str, value: str):
+        self._touch()
+        self.hashes.setdefault(key, {}).setdefault(field, value)
+
     async def hget(self, key: str, field: str):
         self._touch()
         return self.hashes.get(key, {}).get(field)
