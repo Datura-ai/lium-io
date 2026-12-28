@@ -1177,7 +1177,7 @@ class ComputeClient:
             logger.warning(_m("Recheck request with an invalid executor id", extra=get_extra_info(extra)))
             return
         redis_service = self.container_service.redis_service
-        await CheckRequestRecorder(redis_service).open(executor_id, CheckRequestReason(req.reason), datetime.now(UTC))
+        CheckRequestRecorder(redis_service).open(executor_id, CheckRequestReason(req.reason), datetime.now(UTC))
         await redis_service.request_executor_recheck(executor_id)
         logger.info(_m("Executor recheck queued", extra=get_extra_info(extra)))
 

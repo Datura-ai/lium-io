@@ -482,7 +482,7 @@ class GpuLossHoldCheck:
             self._log_redis_unavailable(ctx, "recheck request")
             return
         if is_queued:
-            await CheckRequestRecorder(ctx.services.redis).open(
+            CheckRequestRecorder(ctx.services.redis).open(
                 ctx.executor.uuid, CheckRequestReason.POD_GPUS_REPLACED, datetime.now(UTC)
             )
 

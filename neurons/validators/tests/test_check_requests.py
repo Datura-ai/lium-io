@@ -1,5 +1,6 @@
 """DAH-8886: one record per request to check a node outside the cycle, closed by whoever answers it."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from services.check_requests import (
     CheckRequestRecorder,
     ExpressRunOutcome,
     OpenCheckRequest,
+    background_writes,
 )
 from services.task.availability import AvailabilityErrorCode
 from test_express_lane import (  # noqa: F401  (job_files_root is autouse)
@@ -50,6 +52,16 @@ def lane_of(monkeypatch, wallet):
     return build
 
 
+async def _records_written() -> None:
+    while background_writes:
+        await asyncio.gather(*background_writes)
+
+
+async def _tick(harness: _Harness) -> None:
+    await harness.tick_and_settle()
+    await _records_written()
+
+
 async def _request_recheck(harness: _Harness, node: str, reason: str | None = "provider_recheck") -> None:
     # as the connector does: another process with a recorder of its own
     await harness.redis_service.mark_executors_validated([node])
@@ -58,6 +70,7 @@ async def _request_recheck(harness: _Harness, node: str, reason: str | None = "p
     )
     request = RecheckExecutorRequest(message_type="RecheckExecutorRequest", executor_id=node, reason=reason)
     await ComputeClient.handle_recheck_executor(connector, request)
+    await _records_written()
 
 
 async def _open_records(harness: _Harness) -> list[OpenCheckRequest]:
@@ -74,6 +87,7 @@ def _checked_by_cycle(node: str, *, score: float = 1.0):
 
 async def _publish_cycle_result(harness: _Harness, result) -> None:
     await harness.miner_service.spec_publisher.publish_machine_specs([result], "miner-a", "miner-coldkey")
+    await _records_written()
 
 
 @pytest.mark.asyncio
@@ -86,7 +100,7 @@ async def test_a_recheck_answered_by_the_express_lane_is_recorded_with_all_its_m
     harness.job_for = lambda payload, executor_id: {"results": [answer]}
     await _request_recheck(harness, node)
 
-    await harness.tick_and_settle()
+    await _tick(harness)
 
     [record] = closed()
     assert (record["executor_uuid"], record["miner_hotkey"], record["reason"]) == (node, "miner-a", "provider_recheck")
@@ -105,7 +119,7 @@ async def test_a_request_the_lane_could_not_answer_is_closed_by_the_cycle_and_ke
     harness = lane_of(node)
     harness.job_for = lambda payload, executor_id: {"results": []}
     await _request_recheck(harness, node)
-    await harness.tick_and_settle()
+    await _tick(harness)
 
     await _publish_cycle_result(harness, _checked_by_cycle(node))
 
@@ -119,10 +133,11 @@ async def test_a_request_nobody_answered_is_recorded_without_an_answer(lane_of, 
     node = str(uuid4())
     harness = lane_of(node)
     asked_at = datetime.now(UTC) - UNANSWERED_AFTER - timedelta(seconds=1)
-    await CheckRequestRecorder(harness.redis_service).open(node, CheckRequestReason.PROVIDER_RECHECK, asked_at)
+    CheckRequestRecorder(harness.redis_service).open(node, CheckRequestReason.PROVIDER_RECHECK, asked_at)
     harness.inputs = None  # no cycle has started: the lane itself does nothing
 
     await harness.lane.tick()
+    await _records_written()
 
     [record] = closed()
     assert record["requested_at"].startswith(asked_at.isoformat()[:19])
@@ -137,7 +152,7 @@ async def test_one_check_answers_both_earlier_requests_and_not_one_made_during_i
     recorder = harness.lane.check_requests
     now = datetime.now(UTC)
     for seconds in (-20, -10, 30):
-        await recorder.open(node, CheckRequestReason.PROVIDER_RECHECK, now + timedelta(seconds=seconds))
+        recorder.open(node, CheckRequestReason.PROVIDER_RECHECK, now + timedelta(seconds=seconds))
 
     await _publish_cycle_result(harness, _checked_by_cycle(node))
 
@@ -153,7 +168,7 @@ async def test_a_request_outlives_a_validator_restart(lane_of, closed) -> None:
     await _request_recheck(before, node)
     after.lane.check_requests.redis_service = before.redis_service
 
-    await after.lane.check_requests.refresh()
+    after.lane.check_requests.refresh()
     await _publish_cycle_result(after, _checked_by_cycle(node))
 
     assert [record["answered_by"] for record in closed()] == ["cycle"]
@@ -173,7 +188,7 @@ async def test_a_report_that_is_no_answer_leaves_the_request_open(lane_of, close
         report.session_lost_in_port_check = True
     else:
         harness.miner_service.spec_publisher.redis_service.publish = AsyncMock(return_value=0)
-    await harness.lane.check_requests.open(
+    harness.lane.check_requests.open(
         node, CheckRequestReason.PROVIDER_RECHECK, datetime.now(UTC) - timedelta(minutes=1)
     )
 
@@ -187,7 +202,7 @@ async def test_a_report_that_is_no_answer_leaves_the_request_open(lane_of, close
 async def test_the_cycles_report_that_the_miner_cannot_reach_the_node_is_an_answer(lane_of, closed) -> None:
     node = str(uuid4())
     harness = lane_of(node)
-    await harness.lane.check_requests.open(
+    harness.lane.check_requests.open(
         node, CheckRequestReason.PROVIDER_RECHECK, datetime.now(UTC) - timedelta(minutes=1)
     )
     report = _job_result(node, score=0.0, job_batch_id=BATCH)
@@ -221,8 +236,8 @@ async def test_a_new_node_is_recorded_once_from_its_registration(lane_of, closed
     harness = lane_of(node, registered_seconds_ago=40)
     harness.job_for = lambda payload, executor_id: {"results": [_job_result(executor_id, score=0.0)]}
 
-    await harness.tick_and_settle()
-    await harness.tick_and_settle()  # it failed, so it is still not validated
+    await _tick(harness)
+    await _tick(harness)  # it failed, so it is still not validated
 
     [record] = closed()
     registered_at = harness.portal_api.get_all_executors.return_value["miner-a"][0].created_at
@@ -238,7 +253,7 @@ async def test_a_recheck_at_the_end_of_maintenance_is_recorded(lane_of, closed) 
     await harness.redis_service.mark_executors_validated([node])
     harness.inputs.maintenance_ends = {node: datetime.now(UTC) - timedelta(seconds=5)}
 
-    await harness.tick_and_settle()
+    await _tick(harness)
 
     assert [(record["reason"], record["answered_by"]) for record in closed()] == [("maintenance_ended", "express")]
 
@@ -250,7 +265,7 @@ async def test_a_run_that_raised_is_recorded_as_an_error(lane_of) -> None:
     harness.miner_service.request_job_to_miner = AsyncMock(side_effect=TimeoutError)
     await _request_recheck(harness, node)
 
-    await harness.tick_and_settle()
+    await _tick(harness)
 
     [record] = await _open_records(harness)
     assert [(run.outcome, run.failure_reason) for run in record.express_runs] == [("error", "TimeoutError")]
@@ -281,8 +296,43 @@ async def test_a_redis_error_in_a_record_never_stops_the_check_or_its_answer(lan
     setattr(harness.redis_service, command, AsyncMock(side_effect=ConnectionError("redis is down")))
     await _request_recheck(harness, node)
 
-    await harness.tick_and_settle()
+    await _tick(harness)
 
     published = harness.miner_service.spec_publisher.redis_service.publish.await_args_list
     assert [call.args[1]["executor_uuid"] for call in published] == [node]
     assert await harness.redis_service.get_executor_recheck_requests() == set()
+
+
+@pytest.mark.asyncio
+async def test_a_check_and_its_answer_do_not_wait_for_a_hanging_record(lane_of, closed) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    await _request_recheck(harness, node)
+    redis_answers = asyncio.Event()
+    write_now = harness.redis_service.hset
+
+    async def write_late(*args: str) -> None:
+        await redis_answers.wait()
+        await write_now(*args)
+
+    harness.redis_service.hset = write_late
+
+    await asyncio.wait_for(harness.tick_and_settle(), timeout=5)
+
+    assert harness.miner_service.spec_publisher.redis_service.publish.await_count == 1
+    assert closed() == []
+    redis_answers.set()
+    await _records_written()
+    assert [record["answered_by"] for record in closed()] == ["express"]
+
+
+@pytest.mark.asyncio
+async def test_a_request_added_after_the_lanes_last_read_is_still_answered(lane_of, closed) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    harness.lane.check_requests.refresh = lambda: None
+    await _request_recheck(harness, node)
+
+    await _tick(harness)
+
+    assert [record["answered_by"] for record in closed()] == ["express"]

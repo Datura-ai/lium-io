@@ -40,7 +40,7 @@ from services.check_requests import (
     ExpressRunOutcome,
 )
 from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
-from services.executor_rollout import RolloutWindow, rollout_grace_reason
+from services.executor_rollout import RENTAL_CHANGE_REASONS, RolloutWindow, rollout_grace_reason
 from services.machine_spec_publisher import MINER_ANSWER_REASON_CODES
 from services.miner_service import MinerService
 from services.node_check_locks import CheckOwner, NodeCheckLease, NodeOfMiner
@@ -301,7 +301,7 @@ class ExpressLane:
         # background, so a slow portal never holds discovery
         if self._owner_refresh is None or self._owner_refresh.done():
             self._owner_refresh = start_owner_hotkeys_read()  # the same read the upload gate waits on
-        await self.check_requests.refresh()
+        self.check_requests.refresh()
         inputs = self.cycle_inputs()
         if inputs is None:
             return 0
@@ -314,7 +314,7 @@ class ExpressLane:
         snapshot = self._with_self_hosted(snapshot)
 
         validated = await self.redis_service.get_validated_executors()
-        await self._record_new_nodes(snapshot, validated)
+        self._record_new_nodes(snapshot, validated)
         await self._request_rechecks_at_maintenance_end(inputs.maintenance_ends, snapshot)
         rechecks = await self.redis_service.get_executor_recheck_requests()
         chosen = self._select(snapshot, validated, inputs, rechecks)
@@ -381,7 +381,7 @@ class ExpressLane:
             if pending.executor.id in stored:
                 pending.first_seen_at = datetime.fromtimestamp(stored[pending.executor.id], UTC)
 
-    async def _record_new_nodes(self, snapshot: dict[str, list[PortalExecutor]], validated: set[str]) -> None:
+    def _record_new_nodes(self, snapshot: dict[str, list[PortalExecutor]], validated: set[str]) -> None:
         # whoever checks them first, this lane or the wave
         registered_since = datetime.now(UTC) - UNANSWERED_AFTER
         registered_at = {
@@ -394,7 +394,7 @@ class ExpressLane:
             and executor.created_at > registered_since
         }
         for executor_id in registered_at.keys() - self._recorded_new_nodes:
-            await self.check_requests.open(executor_id, CheckRequestReason.NEW_NODE, registered_at[executor_id])
+            self.check_requests.open(executor_id, CheckRequestReason.NEW_NODE, registered_at[executor_id])
         self._recorded_new_nodes = set(registered_at)
 
     async def _request_rechecks_at_maintenance_end(
@@ -411,7 +411,7 @@ class ExpressLane:
         self._maintenance_end_rechecks &= current
         for executor_id, ends_at in current - self._maintenance_end_rechecks:
             if ends_at <= now:
-                await self.check_requests.open(executor_id, CheckRequestReason.MAINTENANCE_ENDED, now)
+                self.check_requests.open(executor_id, CheckRequestReason.MAINTENANCE_ENDED, now)
                 await self.redis_service.request_executor_recheck(executor_id)
                 self._maintenance_end_rechecks.add((executor_id, ends_at))
 
@@ -682,14 +682,14 @@ class ExpressLane:
             "attempt": attempt,
         }
 
-        async def record_run(outcome: ExpressRunOutcome, failure_reason: str | None = None) -> None:
+        def record_run(outcome: ExpressRunOutcome, failure_reason: str | None = None) -> None:
             run = ExpressRun(
                 started_at=check_started_at,
                 finished_at=datetime.now(UTC),
                 outcome=outcome,
                 failure_reason=failure_reason,
             )
-            await self.check_requests.add_express_run(executor_id, run)
+            self.check_requests.add_express_run(executor_id, run)
 
         try:
             payload = MinerJobRequestPayload(
@@ -730,7 +730,7 @@ class ExpressLane:
                         extra=get_extra_info({**extra, "directory": directory}),
                     )
                 )
-                await record_run(ExpressRunOutcome.ERROR, "job files removed")
+                record_run(ExpressRunOutcome.ERROR, "job files removed")
                 pending.not_before = time.monotonic() + RETRY_SECONDS
                 return
             pending.attempts = attempt
@@ -742,18 +742,18 @@ class ExpressLane:
                 if result.executor_info.uuid == executor_id
             ]
             if not results:
-                await record_run(ExpressRunOutcome.UNREACHABLE)
+                record_run(ExpressRunOutcome.UNREACHABLE)
                 self._defer(pending, MINER_DID_NOT_RETURN_EXECUTOR)
                 return
             for result in results:
                 # published under the cycle's id; the backend reads this against a maintenance window's end
                 result.check_started_at = check_started_at
                 result.run_id = lease.run_id
-            await record_run(_run_outcome(results[0]), results[0].failure_reason_code)
+            record_run(_run_outcome(results[0]), results[0].failure_reason_code)
             await self._publish(pending, miner, results, extra, started)
         except Exception as exc:
             pending.attempts = attempt
-            await record_run(ExpressRunOutcome.ERROR, type(exc).__name__)
+            record_run(ExpressRunOutcome.ERROR, type(exc).__name__)
             logger.error(
                 _m(
                     "[express] Verification failed before a result could be published",
@@ -950,9 +950,11 @@ class ExpressLane:
         tally = self.miner_service.outage_tally
         is_trusted = tally is not None and bool(tally.add([failed], node.miner_hotkey))
         if not failed.availability_errors:
-            # it replaces the wave's early report of the node, and the cycle end may still withhold its score
-            if tally is not None:
+            if tally is not None and failed.failure_reason_code in RENTAL_CHANGE_REASONS:
+                # it replaces the wave's early report of the node, and the cycle end may still withhold its score
                 tally.published_early.discard(node)
+            elif tally is not None:
+                tally.published_early.add(node)
             return True
         # by the rule of the wave's own early failures
         may_publish = (

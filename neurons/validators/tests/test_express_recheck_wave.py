@@ -260,7 +260,7 @@ async def test_a_failure_with_no_availability_finding_is_published_at_once(stand
 
     assert published_before_wave_end == [(WAVE_BATCH, 0.0)]
     if recheck.service.outage_tally is not None:
-        assert recheck.service.outage_tally.published_early == set()
+        assert recheck.service.outage_tally.published_early == {NodeOfMiner.of("miner-a", node)}
 
 
 @pytest.mark.asyncio

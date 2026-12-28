@@ -272,7 +272,7 @@ class MachineSpecPublisher:
                 await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, miner_log=miner_log)
                 return
             if receivers and has_verdict(result) and (looked_at := _looked_at(result)) is not None:
-                await self.check_requests.close_answered(
+                self.check_requests.close_answered(
                     result, miner_hotkey=miner_hotkey, looked_at=looked_at, is_express_run=is_express_run
                 )
             if receivers and is_express_run and (result.score > 0 or result.job_score > 0):
