@@ -7,9 +7,12 @@ unpublished ports. The validator builds the run spec, so the property is pinned 
 cluster node alike; the CVM quote broker, which talks over unix sockets only, stays where it was.
 """
 
+import json
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import services.docker_service as docker_service_module
 from payload_models.payloads import ClusterMembership, ContainerCreateRequest, CustomOptions
 from services.docker_service import DockerService
 from services.rental_docker_sdk import GpuDockerConfig, rental_network_for
@@ -63,7 +66,17 @@ def test_a_rental_joins_the_isolated_network(docker_service, is_sysbox) -> None:
     # what the pod needs from docker0 it keeps on the new bridge: its published ports and NET_ADMIN
     assert [(port.container_port, port.host_port) for port in run_spec.ports] == [(22, 30022)]
     assert "NET_ADMIN" in run_spec.cap_add
-    # NUMA memory policy calls: sysbox pods only, on runc SYS_NICE would be a capability on the host
-    assert ("SYS_NICE" in run_spec.cap_add) is is_sysbox
+    assert (run_spec.seccomp_profile is not None) is is_sysbox
+
+
+def test_a_sysbox_pod_gets_dockers_seccomp_profile_plus_the_two_numa_policy_calls(docker_service) -> None:
+    profile = json.loads(_run_spec(docker_service, _payload(is_sysbox=True)).seccomp_profile)
+
+    docker_default = json.loads(
+        (Path(docker_service_module.__file__).parent / "assets" / "docker_default_seccomp.json").read_text()
+    )
+    assert profile["syscalls"].pop() == {"names": ["get_mempolicy", "set_mempolicy"], "action": "SCMP_ACT_ALLOW"}
+    assert profile == docker_default
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
 
 
