@@ -50,9 +50,9 @@ NOW_TS = 1_000_000_000
 
 
 def _ps_line(name: str, label: str, age_min: float | None = 120, now: int = NOW_TS) -> str:
-    """One `docker ps` line as the listing prints it: JSON [name, pod id label, CreatedAt]."""
+    """One `docker ps` line as the listing prints it: JSON [name, pod id label, CreatedAt, ID]; the name serves as id."""
     created = "" if age_min is None else _created_at(now - int(age_min * 60))
-    return json.dumps([name, label, created])
+    return json.dumps([name, label, created, name])
 
 
 def _created_at(ts: int) -> str:
@@ -1086,10 +1086,10 @@ async def test_the_listing_reads_each_containers_pod_id_label():
 
     listed = await ContainerCleanup()._get_all_rental_containers(ssh)
 
-    assert listed == [("pod_a", "a", 120), ("podman", "", 120)]
+    assert listed == [("pod_a", "a", 120, "pod_a"), ("podman", "", 120, "podman")]
     assert len(seen) == 1  # DAH-7109: ages come with the listing, no per-container inspect or date
     assert seen[0].startswith("date +%s && ")
-    assert """--format '[{{json .Names}},{{json (.Label "io.lium.pod_id")}},{{json .CreatedAt}}]'""" in seen[0]
+    assert """--format '[{{json .Names}},{{json (.Label "io.lium.pod_id")}},{{json .CreatedAt}},{{json .ID}}]'""" in seen[0]
 
 
 @pytest.mark.asyncio
@@ -1104,7 +1104,7 @@ async def test_a_multiline_pod_id_label_cannot_forge_a_second_container_record()
 
     listed = await ContainerCleanup()._get_all_rental_containers(ssh)
 
-    assert listed == [("pod_a", forged, 120)]  # one container, one record; the label stays inside it
+    assert listed == [("pod_a", forged, 120, "pod_a")]  # one container, one record; the label stays inside it
 
 
 @pytest.mark.asyncio
@@ -1116,7 +1116,7 @@ async def test_an_unparseable_listing_line_is_skipped():
     ssh = AsyncMock()
     ssh.run = AsyncMock(side_effect=handler)
 
-    assert await ContainerCleanup()._get_all_rental_containers(ssh) == [("pod_a", "a", 120)]
+    assert await ContainerCleanup()._get_all_rental_containers(ssh) == [("pod_a", "a", 120, "pod_a")]
 
 
 @pytest.mark.asyncio
@@ -1127,7 +1127,7 @@ async def test_a_listing_without_the_host_clock_gives_no_age_so_nothing_is_old_e
     ssh = AsyncMock()
     ssh.run = AsyncMock(side_effect=handler)
 
-    assert await ContainerCleanup()._get_all_rental_containers(ssh) == [("pod_a", "a", None)]
+    assert await ContainerCleanup()._get_all_rental_containers(ssh) == [("pod_a", "a", None, "pod_a")]
 
 
 def _cleanup_check_ctx(removed: list[str], gpu_processes: list[dict], backend=None, redis=None):
@@ -1152,6 +1152,7 @@ def _cleanup_check_ctx(removed: list[str], gpu_processes: list[dict], backend=No
         state=build_state(
             rented_data=_real_rented_data("another-node", [LIVE_POD]), gpu_processes=gpu_processes
         ),
+        ssh=AsyncMock(run=AsyncMock(return_value=MagicMock(exit_status=0, stdout=""))),
     )
 
 
@@ -1950,6 +1951,7 @@ async def test_the_cleanup_runs_once_and_its_removed_filler_stays_excluded_when_
         [name], [{"pid": 1, "container_name": name}], backend=_ended_here_backend(holder), redis=redis
     )
     ssh = MagicMock(spec=asyncssh.SSHClientConnection)
+    ssh.run.return_value = MagicMock(exit_status=0, stdout="")
     ssh.is_closed.return_value = False
     ctx = holder["ctx"] = ctx.model_copy(update={"ssh": ssh})
     hset = redis.hset

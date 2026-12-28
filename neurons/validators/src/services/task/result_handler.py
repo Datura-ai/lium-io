@@ -13,6 +13,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason, ValidationEvent
+from services.efa_link_probe import SPEC_KEY as EFA_LINK_SPEC_KEY
 from services.gpu_spec_table import (
     classify_gpu_model,
     list_sxm_on_pcie_adapter_as_pcie,
@@ -23,11 +24,13 @@ from services.redis_service import (
     INSPECTOR_EVENT_CHANNEL,
     RedisService,
 )
+from services.roce_link_probe import SPEC_KEY as ROCE_LINK_SPEC_KEY
 
 from core.config import settings
 from core.utils import _m, get_extra_info
 from incentive.config import BASE_GPU_MAP
 
+from .checks.container_download_speed import SPECS_KEYS, slow_download_mbps
 from .checks.rental_owner import rental_of_this_node
 from .checks.verifyx import hold_verifyx_ema, verifyx_ema_hold_reason
 from .event_report_fit import fit_event_report
@@ -293,13 +296,24 @@ class ResultHandler:
         # via MACHINE_SPEC_CHANNEL → executor.specs)
         specs = _canonicalize_published_gpu_names(
             {
-                **(context.state.specs or {}),
+                # only the validator's own link probes may write link measurements
+                **{
+                    key: value
+                    for key, value in (context.state.specs or {}).items()
+                    if key not in (ROCE_LINK_SPEC_KEY, EFA_LINK_SPEC_KEY)
+                },
                 "tdx_attestation_passed": context.tdx_attestation_passed,
                 # the raw Spot list: FLEX pay does not change the tier the backend stores and shows
                 "is_spot": bool(rented_data and executor_info.uuid in rented_data.spot_executor_ids),
             }
         )
         specs = self._specs_with_verifyx_ema_hold(context, specs, validation_event)
+        # DAH-7387: here, not in a check, so a cycle that any check ended still sends it (the backend keeps only the
+        # latest specs)
+        for direction, key in SPECS_KEYS.items():
+            specs[key] = await slow_download_mbps(
+                self.redis_service, miner_info.miner_hotkey, executor_info.uuid, direction
+            )
         # G1 — NVIDIA CC GPU attestation outcome. Only added when a verification
         # was actually performed (None → key omitted), mirroring gpu_metrics.
         # Rides executor.specs to the backend like tdx_attestation_passed.

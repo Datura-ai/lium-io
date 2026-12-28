@@ -46,8 +46,12 @@ LOGGED_READINGS = {
     "containers": True,
 }
 
+# some hosts cannot reach a time server and drift for months
+MAX_CLOCK_OFFSET_SECONDS = 600
 # must outlast the measurement time window, or a repeated report would pass again
-REPLAY_RETENTION_SECONDS = 100
+REPLAY_RETENTION_SECONDS = 2 * MAX_CLOCK_OFFSET_SECONDS + 10
+# liumd retries a report for up to 25 s and the next one leaves 30 s after the first try
+MIN_REPORT_INTERVAL_SECONDS = 5
 
 
 class AcceptedReport(NamedTuple):
@@ -89,7 +93,12 @@ def create_registered_app() -> FastAPI:
             await redis.aclose()
 
     registry = TelemetryRegistry(redis)
-    return receiver(registry.lookup, min_interval=25, save=registry.save_latest_report, lifespan=lifespan)
+    return receiver(
+        registry.lookup,
+        min_interval=MIN_REPORT_INTERVAL_SECONDS,
+        save=registry.save_latest_report,
+        lifespan=lifespan,
+    )
 
 
 def receiver(
@@ -199,7 +208,7 @@ def receiver(
             return finish(408)
         measured = report.measured_at_ms
         now = time.time_ns() // 1_000_000
-        if not now - 90_000 < measured <= now + 5000:
+        if abs(now - measured) > MAX_CLOCK_OFFSET_SECONDS * 1000:
             return finish(422)
         status = record_report(executor, fingerprint, measured)
         if status == 204 and save:

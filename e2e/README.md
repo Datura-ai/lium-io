@@ -133,6 +133,9 @@ offline executor gets its own `EXECUTOR_UNREACHABLE_BY_MINER` result at score 0 
 a pod whose image defaults to a bare shell (`CMD ["/bin/bash"]`) stays up and opens to the renter, and the cycle's rented
 pod SSH probe reads a banner from a live pod and none once its container is stopped (`tests/rental/test_rental_pod_runtime.py`).
 
+**`tests/recreate`** — a recreate that keeps the pod's container layer, with the validator killed at each step. Not in the
+default suites: it needs a machine with Sysbox, so `.github/workflows/pod-layer-swap.yml` runs it in KVM guests.
+
 ## Known verdicts the suite pins
 
 - **No GPU → `SCRAPE_FAILED_ON_HOST`, not `GPU_COUNT_ZERO`.** The stack's executor has no `libnvidia-ml`, so

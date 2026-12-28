@@ -253,7 +253,9 @@ class _FakeRentalDockerClient:
             restart_count=0, error=None, oom_killed=False,
         )
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
+    async def start(
+        self, *, container_name: str, network: str | None = None, network_id: str | None = None, timeout: int | None = None
+    ) -> None:
         self.started_containers.append(container_name)
         self.start_networks.append(network)
         if self.start_error is not None:
@@ -10628,6 +10630,83 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mount_error", "put_exit", "commands_run", "raised"),
+    [
+        ("fusermount3: fuse device not found", 0, ["setup", "put", "setup"], contextlib.nullcontext()),
+        (
+            "fusermount3: fuse device not found",
+            1,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back failed: not permitted .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            TimeoutError(),
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            124,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            137,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        ("Password incorrect.", 0, ["setup"], pytest.raises(RuntimeError, match="incorrect")),
+    ],
+    ids=["device_put_back", "host_has_none", "host_never_answers", "host_ends_it", "host_kills_it", "other_failure"],
+)
+async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
+    docker_service, caplog, monkeypatch, mount_error, put_exit, commands_run, raised
+):
+    caplog.set_level(logging.WARNING, logger="services.docker_service")
+    stream_log = AsyncMock()
+    monkeypatch.setattr(docker_service, "stream_log", stream_log)
+    commands = []
+
+    async def host(cmd, *args, **kwargs):
+        if kwargs.get("input") is not None:
+            commands.append("setup")
+            failed = commands.count("setup") == 1
+            return _make_ssh_command_result(exit_status=91 if failed else 0, stderr=mount_error if failed else "")
+        if "/dev/fuse" in cmd:
+            commands.append("put")
+            if isinstance(put_exit, TimeoutError):
+                raise put_exit
+            return _make_ssh_command_result(exit_status=put_exit, stderr="not permitted" if put_exit == 1 else "")
+        return _make_ssh_command_result(exit_status=0)
+
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=host)
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
+
+    with patch.object(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!"), raised:
+        await docker_service.setup_encrypted_local_volume(
+            ssh_client=ssh_client,
+            container_name="pod_test",
+            plaintext_path="/root",
+            volume_name="volume_test",
+            pod_id="pod-id",
+            log_tag="test",
+            log_extra={},
+            allow_init=False,
+        )
+
+    assert commands == commands_run
+    # "put it back" only when it was; a failure names its step to the renter's log too
+    messages = [str(record.msg) for record in caplog.records]
+    assert ("Pod had no /dev/fuse, put it back" in messages) == (commands_run == ["setup", "put", "setup"])
+    streamed = [call.args[0] for call in stream_log.await_args_list]
+    assert ("Encrypted volume setup failed (restore_fuse_device)" in streamed) == (commands_run == ["setup", "put"])
+
+
+@pytest.mark.asyncio
 async def test_setup_encrypted_local_volume_sets_the_model_cache_only_when_asked(
     docker_service, monkeypatch
 ):
@@ -13492,7 +13571,14 @@ def _state(**overrides) -> ContainerStateSnapshot:
 
 
 async def _create_failing_at_add_public_keys(
-    docker_service, monkeypatch, *, state, exec_error, failure_step="add_public_keys", container_missing=False
+    docker_service,
+    monkeypatch,
+    *,
+    state,
+    exec_error,
+    failure_step="add_public_keys",
+    container_missing=False,
+    workload_kind=WorkloadKind.FILLER,
 ):
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(
@@ -13504,6 +13590,7 @@ async def _create_failing_at_add_public_keys(
     monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup)
     payload = _filler_create_payload()
     payload.docker_image = _CUDA_IMAGE
+    payload.workload_kind = workload_kind
 
     result = await docker_service.create_container(
         payload=payload,
@@ -13588,8 +13675,8 @@ def _failure_error_field(result: FailedContainerRequest) -> str:
 async def test_a_key_injection_that_fails_on_an_exiting_image_names_the_image(
     docker_service, monkeypatch, state, expected_backend_marker
 ):
-    delays = docker_service_module.FILLER_LOG_TAIL_REREAD_DELAYS_S
-    monkeypatch.setattr(docker_service_module, "FILLER_LOG_TAIL_REREAD_DELAYS_S", (0,) * len(delays))
+    delays = docker_service_module.EXIT_LOG_TAIL_REREAD_DELAYS_S
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,) * len(delays))
 
     result = await _create_failing_at_add_public_keys(
         docker_service, monkeypatch, state=state, exec_error=_EXEC_KILLED_BY_EXIT
@@ -13622,7 +13709,127 @@ async def test_a_filler_that_exits_at_start_sends_its_log_tail_as_its_own_detail
 
     detail_fields = json.loads(result.detail.split(" >>> ", 1)[1])
     assert detail_fields["container_logs_tail"] == "error: missing --pool"
+    assert result.container_output is None
     assert "missing --pool" not in detail_fields["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_renters_container_output_travels_in_its_own_field_alone(docker_service, monkeypatch, caplog) -> None:
+    """DAH-8874: the output can hold the renter's secrets: not in the detail, the headline, the repr or a log line of
+    the create itself. The cleanup, mocked here, logs a failed container's last output in its diagnostics as before."""
+    build_run_spec = docker_service._build_rental_container_run_spec
+
+    def with_a_group_key(**kwargs):  # what only the run spec adds, as the keys of a group rental
+        run_spec = build_run_spec(**kwargs)
+        run_spec.environment["GROUP_KEY"] = "group-key-123"
+        return run_spec
+
+    monkeypatch.setattr(docker_service, "_build_rental_container_run_spec", with_a_group_key)
+    docker_service.rental_docker_client_factory.client.container_log_tail = AsyncMock(
+        return_value="Traceback\ngroup-key-123\nKeyError: 'renter output'\n"
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = await _create_failing_at_add_public_keys(
+            docker_service,
+            monkeypatch,
+            state=_state(status="exited", running=False, exit_code=1),
+            exec_error=_EXEC_KILLED_BY_EXIT,
+            workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        )
+
+    assert result.container_output == "Traceback\n***\nKeyError: 'renter output'"
+    assert result.build_log_tail is None  # an older backend puts that one into the error text
+    logged = [f"{record.getMessage()} {getattr(record.msg, 'extra', '')}" for record in caplog.records]
+    assert not [text for text in [result.msg, result.detail, str(result), *logged] if "renter output" in text]
+
+
+@pytest.mark.asyncio
+async def test_a_renters_container_that_exits_after_the_key_step_still_sends_its_output(
+    docker_service, monkeypatch
+) -> None:
+    """DAH-8874: the last State read before "created" finds it stopped; no exec failed before that."""
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,))
+    client = docker_service.rental_docker_client_factory.client
+    client.running = False
+    calls: list[str] = []
+
+    async def log_tail(**_kwargs) -> str:
+        calls.append("log")
+        return "KeyError: 'renter output'\n"
+
+    async def cleanup(**_kwargs) -> bool:
+        calls.append("cleanup")
+        return False
+
+    client.container_log_tail = log_tail
+    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup)
+    payload = _filler_create_payload()
+    payload.workload_kind = WorkloadKind.CUSTOMER_RENTAL
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_filler_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "finalize"
+    assert calls == ["log", "cleanup"]
+    assert result.container_output == "KeyError: 'renter output'"
+    assert "renter output" not in result.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_step", ["jupyter_setup", "set_environment"])
+@pytest.mark.parametrize(
+    ("state", "sent"),
+    [
+        pytest.param({"status": "restarting", "restarting": True, "exit_code": 1, "restart_count": 2}, True, id="crash-loop"),
+        pytest.param({"status": "running", "exit_code": 1, "restart_count": 2}, True, id="crash-loop-between-restarts"),
+        pytest.param({"status": "exited", "running": False, "exit_code": 1}, True, id="exited"),
+        pytest.param({"status": "exited", "running": False, "exit_code": 137}, False, id="killed"),
+        pytest.param({"status": "running"}, False, id="still-running"),
+    ],
+)
+async def test_a_step_that_fails_with_a_plain_error_sends_the_output_only_when_the_image_exited(
+    docker_service, monkeypatch, failing_step, state, sent
+) -> None:
+    """DAH-8874: the error of these steps does not say that the container exited; its State does."""
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,))
+    client = docker_service.rental_docker_client_factory.client
+    client.inspect_container_state = AsyncMock(return_value=_state(**state))
+    client.container_log_tail = AsyncMock(return_value="KeyError: 'renter output'\n")
+    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        docker_service,
+        "generate_portMappings",
+        AsyncMock(return_value=([(22, 20010, 20010), (8888, 20020, 20020)], (8888, 20020))),
+    )
+    failing = {
+        "jupyter_setup": ("run_jupyter", AsyncMock(side_effect=RuntimeError("docker exec failed"))),
+        "set_environment": ("add_environment_variables_with_rental_docker", AsyncMock(return_value="exec refused")),
+    }
+    monkeypatch.setattr(docker_service, *failing[failing_step])
+    payload = _filler_create_payload()
+    payload.workload_kind = WorkloadKind.CUSTOMER_RENTAL
+    payload.enable_jupyter = failing_step == "jupyter_setup"
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_filler_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert failing[failing_step][1].await_count == 1
+    assert result.container_output == ("KeyError: 'renter output'" if sent else None)
+    assert client.container_log_tail.await_count == (1 if sent else 0)
+    assert "renter output" not in result.detail
 
 
 @pytest.mark.asyncio
@@ -13644,7 +13851,7 @@ async def test_a_restarting_filler_whose_first_log_read_is_empty_is_read_again_b
     # other tasks in the loop sleep through the same stub (CI saw their 15 s waits): give the re-reads
     # delays nothing else uses and count only those
     reread_delays = (0.101, 0.102, 0.103)
-    monkeypatch.setattr("services.docker_service.FILLER_LOG_TAIL_REREAD_DELAYS_S", reread_delays)
+    monkeypatch.setattr("services.docker_service.EXIT_LOG_TAIL_REREAD_DELAYS_S", reread_delays)
 
     result = await _create_failing_at_add_public_keys(
         docker_service,
@@ -13817,7 +14024,7 @@ async def test_a_failed_mount_in_the_volume_setup_exec_fails_the_encryption(
 
     assert result.failure_step == "encrypted_volume_setup"
     assert result.volume_encryption_status == VolumeEncryptionStatus.FAILED
-    inspect.assert_not_awaited()
+    inspect.assert_awaited_once()  # whether the image exited, for its output (DAH-8874); the setup's answer needs no State
 
 
 # prod 3 Nov: a renter image exiting at start ("workspace mount required") failed the setup exec itself
@@ -14624,7 +14831,7 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
     store.redis = FakeRedis()
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
-    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20008)]
 
     first_id = uuid4()
@@ -14660,6 +14867,75 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ended", [True, False])
+async def test_a_create_gets_the_ports_of_a_pod_whose_rental_is_closed(
+    docker_service, test_executor_id, test_miner_hotkey, ended
+):
+    """Prod 22 Dec 2026: a rent ended a Spot pod created 86 s earlier; the Spot pod's claim on all 10 ports still
+    stood, so the rent failed with "No port mappings found" and both renters lost the node."""
+    from fakeredis.aioredis import FakeRedis
+
+    from services.redis_service import RedisService
+
+    store = RedisService.__new__(RedisService)
+    store.redis = FakeRedis()
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
+    lock = docker_service.redis_service.acquire_executor_lock.return_value
+
+    async def rental_active(pod_id):
+        # the backend can take seconds, and another create waits 10 s for the lock
+        assert lock.__aenter__.await_count == lock.__aexit__.await_count
+        return SimpleNamespace(allows_container_cleanup=lambda: ended)
+
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=AsyncMock(side_effect=rental_active))
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20010)]
+    spot_id = uuid4()
+
+    spot, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, spot_id, None, 20, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+    secure, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 20, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+
+    assert len(spot) == 10
+    assert len(secure) == (10 if ended else 0)
+    docker_service.backend_client.get_pod_rental_active.assert_awaited_once_with(str(spot_id))
+
+
+@pytest.mark.asyncio
+async def test_a_slow_rental_answer_keeps_only_its_own_pods_ports(
+    docker_service, test_executor_id, test_miner_hotkey, monkeypatch
+):
+    """Review of #2918: one answer past the deadline must not discard the rental already confirmed closed."""
+    from services import docker_service as ds_module
+
+    monkeypatch.setattr(ds_module, "_POD_RENTAL_ACTIVE_TIMEOUT_SECONDS", 0.05)
+    closed_id, slow_id = str(uuid4()), str(uuid4())
+
+    async def rental_active(pod_id):
+        if pod_id == slow_id:
+            await asyncio.sleep(30)
+        return SimpleNamespace(allows_container_cleanup=lambda: True)
+
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=rental_active)
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = AsyncMock()
+    docker_service.redis_service.pending_pod_port_claims = AsyncMock(
+        return_value=[(20000, closed_id), (20001, slow_id)]
+    )
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20003)]
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 1, True, available_ports_raw=offer, pod_mapping_raw=[]
+    )
+
+    assert {mapping[2] for mapping in result} == {20000, 20002}
+
+
+@pytest.mark.asyncio
 async def test_a_reboot_keeps_its_own_pending_ports(docker_service, test_executor_id, test_miner_hotkey):
     from fakeredis.aioredis import FakeRedis
 
@@ -14669,7 +14945,7 @@ async def test_a_reboot_keeps_its_own_pending_ports(docker_service, test_executo
     store.redis = FakeRedis()
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
-    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
     pod_id = uuid4()
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20004)]
 
@@ -14875,7 +15151,7 @@ async def test_a_pod_never_starts_on_a_bridge_without_the_egress_drop(docker_ser
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append(("start", network, network_id))
             if outcome == "bridge_gone_after_the_guard":
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
@@ -14931,6 +15207,82 @@ async def test_a_pod_never_starts_on_a_bridge_without_the_egress_drop(docker_ser
         assert not [
             c for c in docker_service.redis_service.set.await_args_list if RENTAL_PROBE_FAILED_PREFIX in str(c.args[:1])
         ]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_session", [True, False])
+@pytest.mark.parametrize(
+    "answer", ["", "gpu_page_pool_set emptied", "gpu_page_pool_failed write_denied", OSError("lost"), TimeoutError()]
+)
+async def test_every_pod_start_empties_the_gpu_page_pool_first(docker_service, monkeypatch, caplog, own_session, answer):
+    # a create and an edit's undo lend their session, a start of an existing pod opens its own: all pass this guard
+    events = []
+
+    async def guard(ssh, attempts=None, required_network_id=None):
+        events.append("rules")
+        return {}, None
+
+    async def run(ssh, command, timeout, input=None):
+        events.append(command)
+        if isinstance(answer, TimeoutError):
+            await asyncio.sleep(3 * timeout)  # the longest the helper takes
+        if isinstance(answer, Exception):
+            raise answer
+        return _make_ssh_command_result(stdout=answer)
+
+    monkeypatch.setattr(docker_service_module, "PRE_START_GUARD_SECONDS", 2)
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        yield Mock()
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr(docker_service_module, "_run_closing_channel_on_timeout", run)
+
+    network_id = await docker_service._guard_pod_network_before_start(
+        docker_client=Mock(ensure_network=AsyncMock(return_value="guarded-id")),
+        ssh_client=None if own_session else Mock(),
+        connect=connect if own_session else None,
+        network=rental_network_for("pod_a"),
+        default_extra={},
+    )
+
+    assert network_id == "guarded-id"  # a failed emptying never refuses the start
+    assert events == ["rules", docker_service_module.EMPTY_GPU_PAGE_POOL]
+    logged = "GPU_PAGE_POOL_NOT_EMPTIED" in caplog.text
+    assert logged is (isinstance(answer, Exception) or "failed" in answer)
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_session", [True, False])
+async def test_a_stuck_emptying_refuses_the_start_only_on_the_callers_session(docker_service, monkeypatch, own_session):
+    ssh = Mock()
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        yield ssh
+
+    monkeypatch.setattr(
+        "services.task.checks.rental_egress_guard.apply_rental_egress_guard", AsyncMock(return_value=({}, None))
+    )
+    stuck = AsyncMock(side_effect=docker_service_module.SshSessionMayStillBeTakenError("x"))
+    monkeypatch.setattr(docker_service_module, "_run_closing_channel_on_timeout", stuck)
+    guarded = docker_service._guard_pod_network_before_start(
+        docker_client=Mock(ensure_network=AsyncMock(return_value="guarded-id")),
+        ssh_client=None if own_session else ssh,
+        connect=connect if own_session else None,
+        network=rental_network_for("pod_a"),
+        default_extra={},
+    )
+
+    if own_session:
+        assert await guarded == "guarded-id"
+        ssh.abort.assert_called_once_with()  # its close waits on nothing
+    else:
+        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+            await guarded
 
 
 @pytest.mark.real_egress_guard
@@ -15260,7 +15612,7 @@ async def test_a_bridge_renewal_never_takes_the_session_the_guards_inventory_nee
             events.append("start")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append("start")
 
         async def container_identity(self, *, container_name):
@@ -15475,7 +15827,7 @@ def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true"):
     docker.write_text(_FAKE_DOCKER.format(state=state, pid=os.getpid()))  # this process: no /lium-cipher mount (2)
     docker.chmod(0o755)
     command = docker_service_module._fenced_stop_command("pod-id", "cid", started_at, "/workspace", expected_mount)
-    command = command.replace("/usr/bin/docker", str(docker)).replace("/run/lock/", f"{tmp_path.parent}/")
+    command = command.replace("/usr/bin/docker", str(docker)).replace("/proc/1/root/run/lock/", f"{tmp_path.parent}/")
     exit_code = subprocess.run(["sh", "-c", command], timeout=30).returncode
     calls = (state / "calls").read_text().splitlines() if (state / "calls").exists() else []
     return exit_code, calls, (state / "paused").read_text().strip(), (state / "running").read_text().strip()
@@ -15502,7 +15854,8 @@ def test_the_fenced_stop_kills_only_the_same_paused_run_and_otherwise_leaves_it_
 def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_lock_did(tmp_path):
     # (c)/(d): the start could not take the Redis lock (or its lease lapsed) and went ahead; it still holds the pod's
     # host start lock from before its `docker start` to its remount, so the fence stops nothing until it is done
-    hold = docker_service_module._pod_start_fence_hold_command("pod-id").replace("/run/lock/", f"{tmp_path}/")
+    hold = docker_service_module._pod_start_fence_hold_command("pod-id")
+    hold = hold.replace("/proc/1/root/run/lock/", f"{tmp_path}/")
     holder = subprocess.Popen(["sh", "-c", hold], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"

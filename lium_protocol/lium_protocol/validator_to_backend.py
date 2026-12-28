@@ -62,6 +62,8 @@ class ValidatorMessageType(enum.Enum):
     PodGpuClocksResult = "PodGpuClocksResult"
     # 2.5.0: after its start sweep, the creates a new connector runs again (DAH-5437)
     ResumedCreatesReport = "ResumedCreatesReport"
+    # unreleased: while a connector drives a create, the beat that says so
+    CreateDriverHeartbeat = "CreateDriverHeartbeat"
 
 
 VALIDATOR_MESSAGES: Registry[ValidatorMessage] = Registry(ValidatorMessageType)
@@ -123,6 +125,8 @@ class ContainerWarningCode(enum.Enum):
     HungGpuNotResetNvlinkShared = "HungGpuNotResetNvlinkShared"
     HungGpuNotResetInUse = "HungGpuNotResetInUse"
     HungGpuNotResetUnsupported = "HungGpuNotResetUnsupported"
+    # a create with `keep_container_layer` found no container of the pod on the node: it started from the image
+    ContainerLayerGone = "ContainerLayerGone"
 
 
 class ValidatorMessage(Message, DeliveryStamps):
@@ -142,6 +146,8 @@ class AuthenticateRequest(ValidatorMessage):
     message_type: ValidatorMessageType = ValidatorMessageType.AuthenticateRequest
     payload: AuthenticationPayload
     signature: str
+    # outside the signed payload: the validator acts on ContainerCreateRequest.keep_container_layer
+    keeps_container_layer: bool | None = None
 
     def blob_for_signing(self) -> str:
         return self.payload.blob_for_signing()
@@ -280,6 +286,18 @@ class ResumedCreatesReport(ValidatorMessage):
 
     message_type: ValidatorMessageType = ValidatorMessageType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
+
+
+@VALIDATOR_MESSAGES.register
+class CreateDriverHeartbeat(ValidatorMessage):
+    """Sent on this socket while this connector still drives the create `command_id` for `pod_id`, every command
+    heartbeat, including during the drain after it hands back the lead. The backend keeps the create's resend held
+    while the beats come from the socket that sent it and resends it only once they stop. An older backend does not
+    know the type and drops it."""
+
+    message_type: ValidatorMessageType = ValidatorMessageType.CreateDriverHeartbeat
+    pod_id: str
+    command_id: str
 
 
 @VALIDATOR_MESSAGES.register
@@ -546,6 +564,9 @@ class FailedContainerRequest(PodContainerResponse):
     # 1.1.0 (DAH-3504): the last lines a failed custom-Dockerfile build printed — the renter's own output,
     # never executor host data; None for every other failure and from validators before it
     build_log_tail: str | None = None
+    # DAH-8874: the last lines a renter's container printed before it exited at start, its environment values masked.
+    # It can hold the renter's secrets: for that renter only. None otherwise and from older validators
+    container_output: str | None = None
     # 1.1.0 (DAH-3505): the Docker daemon's bounded reason for a failed volume step, or the fixed
     # dead-SSH-session hint for any other step; never executor host data; None otherwise and from older validators
     step_detail: str | None = None

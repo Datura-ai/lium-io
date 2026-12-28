@@ -662,6 +662,21 @@ def test_g1_attestation_passed_invariant():
 # ---------------------------------------------------------------------------
 
 
+async def test_g5_a_verified_quote_stores_the_host_key_it_came_with(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
+    redis = FakeRedis()
+    service = AttestationService(redis_service=redis)
+    monkeypatch.setattr(service, "_verify_tdx", AsyncMock(return_value=("digest", "tdx")))
+    monkeypatch.setattr(service, "_verify_gpu", AsyncMock(return_value=None))
+
+    # Act
+    await service.prepare_host_policy(_make_executor())
+
+    # Assert
+    assert await redis.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") == " ".join(HOST_KEY.split()[:2])
+
+
 async def test_g5_ratcheted_executor_omitting_quote_fails_closed(monkeypatch):
     # Arrange — executor previously attested, now no quote
     monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
