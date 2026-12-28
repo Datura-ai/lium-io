@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -426,6 +426,14 @@ class DriverVolumeMount:
 
 
 @dataclass(slots=True)
+class VolumeFileMount:
+    """One file of a named volume, read-only; dockerd resolves it inside the volume (Docker 26 or newer)."""
+    source: str
+    target: str
+    subpath: str
+
+
+@dataclass(slots=True)
 class DeviceMount:
     path_on_host: str
     path_in_container: str | None = None
@@ -461,6 +469,7 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    cached_model: list[VolumeFileMount] = field(default_factory=list)
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
@@ -2476,7 +2485,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _mounts(spec.driver_volumes, spec.cached_model),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2591,14 +2600,17 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
+def _mounts(volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]) -> list | None:
+    if not volumes and not files:
         return None
     from docker.types import DriverConfig, Mount
 
     return [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
         for volume in volumes
+    ] + [
+        Mount(target=file.target, source=file.source, read_only=True, no_copy=True, subpath=file.subpath)
+        for file in files
     ]
 
 

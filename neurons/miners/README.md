@@ -87,10 +87,17 @@ cd neurons/miners && docker compose up -d
 
 The miner updates itself. The stack runs `miner-runner` and `watchtower`. Every 60 seconds `watchtower` checks for a new runner image and recreates the runner, and the runner pulls the current miner image and recreates the miner. A stack started from an older compose file may still run `containrrr/watchtower`, which stops on Docker Engine 29 and later; the runner replaces it with the `nickfedor/watchtower` release that `docker-compose.yml` pins by digest when it starts.
 
-A miner run without this stack (from source or from your own compose file) does not update itself. If yours is behind, run this once in the checkout:
+If the standard stack is behind, run this once in the checkout:
 
 ```
 cd neurons/miners && git pull && docker compose pull && docker compose up -d
+```
+
+A miner run from source or from your own compose file (also `docker-compose.app.yml` started by hand) does not update itself. Do not run the command above there: it starts a second stack next to yours. For a run from source, pull the code and restart the miner and the connector. For your own compose file, `docker compose ls` shows the project name and the file. Update only the miner and the connector, with your own names:
+
+```
+docker compose -p <project> -f <compose file> pull miner connector
+docker compose -p <project> -f <compose file> up -d --no-deps miner connector
 ```
 
 ## Managing Ethereum Address

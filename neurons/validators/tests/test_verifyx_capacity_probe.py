@@ -25,10 +25,13 @@ from unittest.mock import patch
 
 import pytest
 
+from neurons.validators.src.services.task.checks import verifyx as verifyx_check
 from neurons.validators.src.services.task.checks.network_ema import compute_ema
 from neurons.validators.src.services.task.checks.verifyx import (
     MAX_KEPT_UPLOAD_PROBES,
+    MAX_PACKAGE_FALLBACK_PROBES,
     MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
+    VerifyXCheck,
 )
 from neurons.validators.src.services.task.messages import VerifyXMessages as Msg
 from neurons.validators.src.services.verifyx_validation_service import (
@@ -40,7 +43,6 @@ from neurons.validators.src.services.verifyx_validation_service import (
 )
 from tests.helpers import build_context_config, build_services, build_state
 from tests.test_verifyx_check import DummyVerifyXService, _rented_data_with_ema
-from tests.test_verifyx_cold_sample_retry import _run as _verifyx_then_cold_retry
 
 SERVICE = "neurons.validators.src.services.verifyx_validation_service"
 
@@ -154,7 +156,7 @@ async def _run_check(
         rented_data=_rented_data_with_ema("executor-123", download=prev_ema, upload=prev_upload),
     )
     ctx = context_factory(services=services, config=config, state=state, miner_hotkey=miner_hotkey)
-    return await _verifyx_then_cold_retry(ctx)
+    return await VerifyXCheck().run(ctx)
 
 
 # 1. capacity, not the single-stream figure ---------------------------------------------------
@@ -233,6 +235,41 @@ async def test_capacity_under_the_gate_fails_the_host_even_when_one_stream_reads
     assert result.passed is False
     assert result.event.reason_code == Msg.VERIFY_FAILED_NETWORK_SPEED_TOO_SLOW.reason
     assert result.event.what_we_saw["ema_verifyx_download_speed"] == 80.0
+
+
+@pytest.mark.asyncio
+async def test_the_partial_download_reading_is_logged_and_changes_nothing(context_factory, caplog):
+    payload = _probe_payload(capacity_mbps=80.0, single_stream_mbps=900.0)
+    without = await _run_check(context_factory, _judge(payload), prev_ema=None)
+    assert "VerifyX partial download" not in caplog.text
+
+    payload["speedtest"]["partial_download_mbps"] = 70.0
+    with caplog.at_level("INFO", logger=verifyx_check.__name__):
+        judged = await _run_check(context_factory, _judge(payload), prev_ema=None)
+
+    assert (judged.passed, judged.event.reason_code) == (without.passed, without.event.reason_code)
+    assert judged.event.what_we_saw == without.event.what_we_saw
+    assert judged.updates["state"].specs == without.updates["state"].specs
+    [logged] = [r.msg.extra for r in caplog.records if r.getMessage() == "VerifyX partial download"]
+    assert (logged["result"], logged["result_with_partial"]) == ("too_slow", "pass")
+
+
+@pytest.mark.asyncio
+async def test_the_partial_log_leaves_out_a_package_reading_that_is_no_longer_accepted(
+    context_factory, caplog
+):
+    payload = _cloudflare_unreachable_payload(900.0)
+    payload["speedtest"]["partial_download_mbps"] = 70.0
+    with caplog.at_level("INFO", logger=verifyx_check.__name__):
+        for _ in range(MAX_PACKAGE_FALLBACK_PROBES + 1):
+            await _run_check(
+                context_factory, _judge(payload), prev_ema=None, miner_hotkey="partial-log-hotkey"
+            )
+
+    logged = [r.msg.extra for r in caplog.records if r.getMessage() == "VerifyX partial download"]
+    assert [(line["package_accepted"], line["result_with_partial"]) for line in logged] == [
+        (True, "pass")
+    ] * MAX_PACKAGE_FALLBACK_PROBES + [(False, "too_slow")]
 
 
 def test_package_floor_reads_the_single_stream_figure_only():

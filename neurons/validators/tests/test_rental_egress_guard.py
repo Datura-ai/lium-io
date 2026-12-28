@@ -138,7 +138,7 @@ def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
     # only link-local DROP rules: private ranges stay reachable
     # each drop in both guards; FORWARD's chain never jumps to DOCKER-USER
     assert script.count(" -d ") == 8 and script.count(f"-d {LINK_LOCAL_CIDR} ") == 8
-    assert "-A $FNEW" not in script.replace("-A $FNEW -i ", "")
+    assert "-A $FNEW" not in script.replace("-A $FNEW -i ", "").replace(f"-A $FNEW -j {rental_egress.COUNT_CHAIN} ", "")
 
 
 def test_an_ended_legacy_pod_or_a_recreated_network_leaves_no_rule():
@@ -1789,7 +1789,8 @@ def test_an_older_release_flushing_docker_users_chains_leaves_forwards_own_guard
     assert rental_egress.miss_reasons(read.stdout, bridges) == {}
     ours = (state / "FORWARD").read_text().splitlines()[0]
     assert ours in rental_egress.FORWARD_CHAINS
-    assert all(line.endswith("-j DROP") for line in (state / ours).read_text().splitlines())
+    *drops, count = (state / ours).read_text().splitlines()
+    assert all(line.endswith("-j DROP") for line in drops) and count == f"-j {rental_egress.COUNT_CHAIN}"
 
 
 def _verdict(state, bridge: str, chain: str = "FORWARD") -> str | None:
@@ -2839,7 +2840,7 @@ def test_forward_always_jumps_to_our_chain_whoever_made_docker_user(tmp_path, do
     [(_, rules)] = _jumps_and_rules(state)
     [ours, docker_user] = (state / "FORWARD").read_text().split()  # stand 2678-04: DOCKER-USER's own rules see traffic
     assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
-    assert (state / ours).read_text().splitlines() == rules
+    assert (state / ours).read_text().splitlines() == [*rules, f"-j {rental_egress.COUNT_CHAIN}"]
     assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
 
 
@@ -2908,7 +2909,7 @@ def test_the_rules_are_back_before_dockerd_starts_a_container_after_a_reboot(tmp
     [(_, rules)] = _jumps_and_rules(state)
     [ours, docker_user] = (state / "FORWARD").read_text().split()
     assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
-    assert (state / ours).read_text().splitlines() == rules
+    assert (state / ours).read_text().splitlines() == [*rules, f"-j {rental_egress.COUNT_CHAIN}"]
     assert rules == [
         f"-i {i} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for i in ("br-0123456789ab", "docker0") for p in ("tcp", "udp")
     ]
@@ -2942,7 +2943,7 @@ def test_a_release_without_the_forward_guard_rewriting_the_boot_copy_never_takes
     [ours, docker_user] = (state / "FORWARD").read_text().split()
     assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
     drops = [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
-    assert (state / ours).read_text().splitlines() == drops
+    assert (state / ours).read_text().splitlines() == [*drops, f"-j {rental_egress.COUNT_CHAIN}"]
 
 
 def test_a_stale_forward_copy_never_replaces_newer_rules_the_first_copy_put_back(tmp_path):

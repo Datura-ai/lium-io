@@ -508,7 +508,8 @@
         "volume_encryption_status": "DISABLED",
         "container_id": "4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d",
         "image_layers": 42,
-        "image_size_bytes": 25769803776
+        "image_size_bytes": 25769803776,
+        "cached_model_mounted": true
       }
     },
     {
