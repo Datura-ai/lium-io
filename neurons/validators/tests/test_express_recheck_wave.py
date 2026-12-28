@@ -21,7 +21,15 @@ from services.task.availability import RunningOutageTally
 from services.task.checks import rental_probe
 from services.task.models import JobResult
 from services.task.service import HeldReset, TaskService
-from test_express_lane import _cycle_inputs, _Harness, _job_result, _Neuron, _portal_executor, _rented_executor
+from test_express_lane import (  # noqa: F401  (job_files_root is autouse)
+    _cycle_inputs,
+    _Harness,
+    _job_result,
+    _Neuron,
+    _portal_executor,
+    _rented_executor,
+    job_files_root,
+)
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
 
@@ -38,10 +46,16 @@ class _RunningCheck:
     deadline_monotonic: float | None
     result: asyncio.Future[JobResult]
 
-    def finish(self, *, passed: bool, failure_reason_code: str | None = None) -> None:
+    def finish(
+        self,
+        *,
+        passed: bool,
+        failure_reason_code: str | None = None,
+        failure_findings: tuple[str, ...] = ("EXECUTOR_UNREACHABLE",),
+    ) -> None:
         job_result = _job_result(self.executor_id, score=1.0 if passed else 0.0, job_batch_id=self.job_batch_id)
         job_result.failure_reason_code = failure_reason_code
-        job_result.availability_errors = [] if passed else [{"reason_code": "EXECUTOR_UNREACHABLE"}]
+        job_result.availability_errors = [] if passed else [{"reason_code": code} for code in failure_findings]
         self.result.set_result(job_result)
 
 
@@ -224,6 +238,28 @@ async def test_a_failure_the_wave_may_not_report_early_waits_for_the_cycles_repo
         assert recheck.service.outage_tally.published_early == set()
     assert await recheck.harness.redis_service.get_executor_recheck_requests() == {node}  # its retry still runs
     assert recheck.harness.lane._recheck_pending[node].failed_runs == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_inside_rollout_window", [True, False])
+async def test_a_failure_with_no_availability_finding_is_published_at_once(stand, is_inside_rollout_window: bool) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    await recheck.request_recheck(node)
+    await recheck.until_checks_started(1)
+    recheck.start_wave()
+    await recheck.let_the_wave_reach_the_lock()
+    # too few readings to trust the outage share, or no share at all
+    recheck.service.outage_tally = None if is_inside_rollout_window else RunningOutageTally(WAVE_BATCH)
+
+    recheck.checks[0].finish(passed=False, failure_findings=())
+    await recheck.settle_express()
+    published_before_wave_end = recheck.published()
+    await recheck.end_wave()
+
+    assert published_before_wave_end == [(WAVE_BATCH, 0.0)]
+    if recheck.service.outage_tally is not None:
+        assert recheck.service.outage_tally.published_early == {NodeOfMiner.of("miner-a", node)}
 
 
 @pytest.mark.asyncio

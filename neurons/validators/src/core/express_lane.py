@@ -854,13 +854,18 @@ class ExpressLane:
         return counted
 
     async def _may_publish_failure_early(self, node: NodeOfMiner, failed: JobResult) -> bool:
-        # by the rule of the wave's own early failures; one held here is in the wave's results, for the cycle's report
+        # an availability finding goes by the rule of the wave's own early failures, any other failure at once;
+        # one held here is in the wave's results, for the cycle's report
         tally = self.miner_service.outage_tally
-        if tally is None or not tally.add([failed], node.miner_hotkey):
+        is_trusted = tally is not None and bool(tally.add([failed], node.miner_hotkey))
+        if failed.availability_errors and (
+            not is_trusted
+            or await self.miner_service.rollout_window_may_open(tally)
+            or not self.miner_service.wave_results.is_open
+        ):
             return False
-        if await self.miner_service.rollout_window_may_open(tally) or not self.miner_service.wave_results.is_open:
-            return False
-        tally.published_early.add(node)
+        if tally is not None:
+            tally.published_early.add(node)
         return True
 
     async def _leave_to_wave(self, pending: _Pending, result: JobResult, miner_hotkey: str) -> None:

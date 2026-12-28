@@ -458,6 +458,7 @@ class RunningOutageTally:
         self.rented_executor_ids = rented_executor_ids
         # each node's newest reading, so an express check of a node the wave has counted replaces it
         self._is_unreachable_by_node: dict[NodeOfMiner, bool] = {}
+        self._newest_run_id_by_node: dict[NodeOfMiner, int] = {}
         # nodes published early this cycle
         self.published_early: set[NodeOfMiner] = set()
 
@@ -472,11 +473,18 @@ class RunningOutageTally:
     def add(self, job_results: list[JobResult], miner_hotkey: str) -> list[JobResult]:
         """Count one miner's results; return those that may be published now (none while the share is untrusted)."""
         checked, unreachable = _checked_and_unreachable(
-            [result for result in job_results if result.job_batch_id == self.job_batch_id]
+            [
+                result
+                for result in job_results
+                if result.job_batch_id == self.job_batch_id and not self._is_older_than_counted(result, miner_hotkey)
+            ]
         )
         for is_unreachable, results in ((False, checked), (True, unreachable)):
             for result in results:
-                self._is_unreachable_by_node[NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)] = is_unreachable
+                node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+                self._is_unreachable_by_node[node] = is_unreachable
+                if result.run_id is not None:
+                    self._newest_run_id_by_node[node] = result.run_id
         if self.checked_count < SMALLEST_FLEET_THAT_CAN_SHOW_AN_OUTAGE or is_our_own_outage(
             self.unreachable_count, self.checked_count
         ):
@@ -490,6 +498,10 @@ class RunningOutageTally:
             and not result.is_rented
             and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
         ]
+
+    def _is_older_than_counted(self, result: JobResult, miner_hotkey: str) -> bool:
+        node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+        return result.run_id is not None and result.run_id < self._newest_run_id_by_node.get(node, 0)
 
     def restore_published_early(
         self, job_results: list[JobResult], published_before: dict[str, list[dict]], miner_hotkey: str

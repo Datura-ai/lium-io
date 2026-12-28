@@ -431,3 +431,20 @@ def test_dah8541_a_list_holding_only_a_hold_taken_once_free_is_not_published_ear
     published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)], "miner-hotkey")
 
     assert published == [failing]
+
+
+@pytest.mark.parametrize("is_newer_unreachable", [True, False])
+def test_dah8886_an_older_reading_of_a_node_never_replaces_a_newer_one(is_newer_unreachable):
+    tally = RunningOutageTally(BATCH)
+    tally.add(_healthy(9), "miner-hotkey")
+    newer = _result([SSH] if is_newer_unreachable else [], passed=not is_newer_unreachable)
+    older = _result([] if is_newer_unreachable else [SSH], passed=is_newer_unreachable)
+    older.executor_info = newer.executor_info
+    older.run_id, newer.run_id = 1, 2
+
+    tally.add([newer], "miner-hotkey")
+    published = tally.add([older], "miner-hotkey")
+
+    assert published == []
+    assert tally.unreachable_count == int(is_newer_unreachable)
+    assert tally.checked_count == 10
