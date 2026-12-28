@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
@@ -215,6 +216,31 @@ async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_st
         assert "systemctl restart sysbox" in result.event.remediation
         assert Msg.SYSBOX_MISSING.remediation not in result.event.remediation
         assert "off the listing" in result.event.impact
+
+
+@pytest.mark.asyncio
+async def test_a_sysbox_start_that_never_answers_keeps_the_verdict_and_its_reset(
+    context_factory, mock_ssh_client, monkeypatch
+):
+    monkeypatch.setattr("neurons.validators.src.services.task.checks.sysbox_required.START_SYSBOX_SECONDS", 0.05)
+
+    async def never_answers(*args, **kwargs):  # the node keeps the connection and never opens the channel
+        await asyncio.Event().wait()
+
+    mock_ssh_client.run.side_effect = never_answers
+    error = "failed to get sysbox-fs mountpoint: dial unix /run/sysbox/sysfs.sock: connect: connection refused"
+    state = build_state(
+        sysbox_runtime=False,
+        specs={"sysbox_runtime_scrape_error": error},
+        rented_data=RentedExecutorsResponse(executors={}),
+    )
+
+    async with asyncio.timeout(5):
+        result = await SysboxRequiredCheck().run(context_factory(state=state, ssh=mock_ssh_client))
+
+    mock_ssh_client.run.assert_awaited_once()
+    assert result.passed is False
+    assert result.updates == {"clear_verified_job_info": True, "clear_verified_job_unrented_only": True}
 
 
 def test_the_dry_run_starts_no_sysbox():

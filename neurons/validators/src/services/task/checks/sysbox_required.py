@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -131,7 +132,9 @@ class SysboxRequiredCheck:
     async def _start_sysbox(ctx: Context) -> None:
         """`start`, not `restart`: it leaves a daemon that still runs alone. The next cycle's scrape shows the result."""
         try:
-            res = await ctx.ssh.run(START_SYSBOX_COMMAND, timeout=START_SYSBOX_SECONDS, check=False)
+            # asyncssh's own `timeout=` starts only once the channel is open
+            async with asyncio.timeout(START_SYSBOX_SECONDS):
+                res = await ctx.ssh.run(START_SYSBOX_COMMAND, check=False)
             outcome = f"exit {res.exit_status} {res.stderr or ''}".strip()[:200]
         except Exception as exc:  # noqa: BLE001
             outcome = repr(exc)[:200]
