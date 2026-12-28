@@ -24,7 +24,7 @@ import logging
 import os
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Container, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -37,7 +37,7 @@ from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha2
 from services.executor_rollout import REASONS_THE_CYCLE_END_MAY_WITHHOLD, RolloutWindow, rollout_grace_reason
 from services.miner_service import MinerService
 from services.node_check_locks import CheckOwner, NodeCheckLease, NodeOfMiner
-from services.redis_service import EXPRESS_REDIS_SLOT
+from services.redis_service import EXPRESS_REDIS_SLOT, GPU_HOLDER_RELEASE_SECONDS
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from services.task_service import JobResult
@@ -239,6 +239,10 @@ class ExpressLane:
         self._maintenance_end_rechecks: set[tuple[str, datetime]] = set()
         # Recheck-only runs kept between ticks, so a deferral and the lost-session count outlive one tick.
         self._recheck_pending: dict[str, _Pending] = {}
+        # (miner hotkey, executor id) of the last snapshot, central miner only (None before the first tick), and since
+        # when a node of an earlier one is missing (monotonic).
+        self._listed: set[tuple[str, str]] | None = None
+        self._missing_since: dict[tuple[str, str], float] = {}
 
     def directories_in_use(self) -> set[str]:
         """Job-files directories a running express verification still reads."""
@@ -287,6 +291,7 @@ class ExpressLane:
         snapshot = await self.portal_api.get_all_executors()
         if snapshot is None:
             return 0
+        await self._release_removed_nodes(snapshot)
         snapshot = self._with_self_hosted(snapshot)
 
         validated = await self.redis_service.get_validated_executors()
@@ -305,6 +310,42 @@ class ExpressLane:
             return 0
         # after a restart each run's upload waits for the first owner read (first_owner_hotkeys_read), in every lane
         return await self._launch(chosen)
+
+    async def _registered_nodes(self) -> Container[str] | None:
+        """Every registered node's id; empty or None without an answer or from an older backend that sends no list."""
+        rented_data = await self.backend_client.get_rented_executors_now()
+        return rented_data.executor_owner_hotkeys if rented_data else None
+
+    async def _release_removed_nodes(self, snapshot: dict[str, list[PortalExecutor]]) -> None:
+        """A node its provider removed lets its GPUs go. The snapshot also leaves out nodes that are still registered, so
+        the backend's list of every registered node decides. Repeated for as long as a hold could last: a check that was
+        running at the removal can take the GPUs again. Only for miners routed through the central miner: of the others
+        the portal lists new nodes only, and each of theirs would cost a backend read an hour after its registration."""
+        now = time.monotonic()
+        listed = {(hotkey, e.id) for hotkey, executors in snapshot.items() for e in executors}
+        if self._listed is None:  # a node removed before this process started is in no snapshot it reads
+            holding = await self.redis_service.nodes_holding_gpus() - listed
+            registered = await self._registered_nodes() if holding else None
+            if holding and not registered:
+                return  # asked again at the next tick
+            self._listed = {node for node in holding if node[1] not in registered}
+        self._missing_since = {
+            node: since
+            for node, since in {**dict.fromkeys(self._listed - listed, now), **self._missing_since}.items()
+            if node not in listed and now - since <= GPU_HOLDER_RELEASE_SECONDS
+        }
+        # as it was last seen: with its only node removed, the hotkey leaves the central list too
+        central = self.subtensor_client.hotkeys_routed_via_central_miner
+        self._listed = {node for node in listed if node[0] in central}
+        holding = [node for node in self._missing_since if await self.redis_service.node_holds_its_gpus(*node)]
+        if not holding:
+            return
+        registered = await self._registered_nodes()
+        if not registered:
+            return
+        for miner_hotkey, executor_id in holding:
+            if executor_id not in registered:
+                await self.redis_service.release_gpus_of_removed_node(miner_hotkey, executor_id)
 
     async def _restore_first_seen(self) -> None:
         """Newly queued executors take their first sighting from Redis (written now when there is none),

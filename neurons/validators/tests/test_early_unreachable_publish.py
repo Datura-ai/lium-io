@@ -396,8 +396,11 @@ def test_the_early_publish_holds_only_when_a_push_can_open_a_window(opened_job_b
 
 
 @pytest.mark.asyncio
-async def test_the_early_publish_runs_off_the_miner_jobs_path():
-    """DAH-6951: a wave job returns its results without waiting for its early publish (and its registry read); the
+@pytest.mark.parametrize(
+    "slow", ["publish_gpu_set_changes", "publish_new_executors_at_pass", "publish_unreachable_early"]
+)
+async def test_the_early_publish_runs_off_the_miner_jobs_path(slow):
+    """DAH-6951: a wave job returns its results without waiting for its early publishes (Redis, the registry); the
     cycle end stops one still running, since it publishes every node itself. The wave asks for held resets."""
     blocked = asyncio.Event()
 
@@ -407,16 +410,19 @@ async def test_the_early_publish_runs_off_the_miner_jobs_path():
     job = _job([_result([SSH])])
     miner_service = SimpleNamespace(
         request_job_to_miner=AsyncMock(return_value=job),
+        publish_gpu_set_changes=AsyncMock(),
         publish_new_executors_at_pass=AsyncMock(),
-        publish_unreachable_early=publish,
+        publish_unreachable_early=AsyncMock(),
         wave_results=WaveNodeResults({}),
     )
+    setattr(miner_service, slow, publish)
 
     wave = MinerWave(miner_service, {})
 
     assert await asyncio.wait_for(wave.request_wave_job(payload="p"), timeout=1) is job
     miner_service.request_job_to_miner.assert_awaited_once_with(payload="p", hold_rollout_resets=True)
     [running] = wave.early_publishes
+    await asyncio.sleep(0)
     await wave.collect_results({}, SimpleNamespace(inputs=SimpleNamespace(job_batch_id=BATCH), miners=[]))
     assert running.cancelled() and not wave.early_publishes
 
