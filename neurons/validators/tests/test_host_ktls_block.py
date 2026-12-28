@@ -71,6 +71,18 @@ def hide_bpffs(root):
     (root / "proc/1/mountinfo").write_text("25 1 0:23 / / rw - ext4 /dev/sda1 rw\n")
 
 
+def fake_modprobe(root, monkeypatch, body, builtin=""):
+    if builtin is not None:
+        lib = root / "lib/modules" / os.uname().release
+        lib.mkdir(parents=True)
+        (lib / "modules.builtin").write_text(builtin)
+    chroot = root / "bin/chroot"
+    chroot.parent.mkdir()
+    chroot.write_text(f"#!/bin/sh\n[ \"$*\" = '. modprobe --show-depends algif_aead' ] || exit 1\n{body}\n")
+    chroot.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{chroot.parent}:{os.environ['PATH']}")
+
+
 def load_tls(root, *holders):
     (root / "proc/modules").write_text(LOADED)
     for name in ("", *holders):
@@ -165,6 +177,7 @@ async def test_log_reports_whether_tls_is_loaded_and_which_modules_hold_it(host,
     [
         ("", "", "install /bin/false", "blocked"),
         ("", "", "insmod /lib/modules/6.8.0/kernel/crypto/algif_aead.ko.zst", "not_blocked"),
+        ("", "", "install /bin/false\ninsmod /lib/modules/6.8.0/kernel/crypto/algif_aead.ko", "not_blocked"),
         ("", "", "", "unknown"),
         ("algif_aead 12288 1 - Live 0x0\n", "", "install /bin/false", "loaded"),
         ("", "kernel/crypto/algif_aead.ko\n", "install /bin/false", "builtin"),
@@ -175,24 +188,23 @@ async def test_algif_aead_is_read_also_where_the_filter_is_refused(
     host, tmp_path, monkeypatch, modules, builtin, answer, state
 ):
     (tmp_path / "proc/modules").write_text(modules)
-    if builtin is not None:
-        lib = tmp_path / "lib/modules" / os.uname().release
-        lib.mkdir(parents=True)
-        (lib / "modules.builtin").write_text(builtin)
-    chroot = tmp_path / "bin/chroot"
-    chroot.parent.mkdir()
-    chroot.write_text(
-        "#!/bin/sh\n[ \"$*\" = '. modprobe --show-depends algif_aead' ] || exit 1\n"
-        f"[ -n '{answer}' ] && echo '{answer}'\n"
-    )
-    chroot.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{chroot.parent}:{os.environ['PATH']}")
+    fake_modprobe(tmp_path, monkeypatch, f"[ -n '{answer}' ] && echo '{answer}'", builtin)
 
     taken = (await host("log")).event.what_we_saw
     refused = (await host("log", arch="riscv64")).event.what_we_saw
 
     assert (taken["algif_aead"], taken["state"]) == (state, "not_filtered")
     assert (refused["algif_aead"], refused["state"]) == (state, "unknown")
+
+
+@pytest.mark.parametrize("modprobe", ["exec sleep 30", "kill -9 $PPID"])  # hangs; the time limit ends the command
+async def test_a_slow_module_read_never_holds_up_the_filter(host, tmp_path, monkeypatch, modprobe):
+    fake_modprobe(tmp_path, monkeypatch, modprobe)
+
+    for mode, state in (("all", "filtered"), ("remove", "not_filtered")):
+        what = (await host(mode)).event.what_we_saw
+        assert (what["state"], what["algif_aead"]) == (state, "unknown")
+        assert (tmp_path / PIN).exists() == (mode == "all")
 
 
 async def test_filter_changes_with_unknown_module_state(host, tmp_path):

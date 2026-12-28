@@ -18,7 +18,7 @@ COMMAND_TIMEOUT_SECONDS = 5
 # security hook refuses every TCP upper-layer protocol (tls, smc, espintcp); kernel modules and drivers are left alone.
 # The link is pinned in the host's bpffs, so it outlives this command and is gone after a reboot.
 HOST = r"""
-import ctypes, os, platform, struct, subprocess, sys
+import atexit, ctypes, os, platform, struct, subprocess, sys
 
 mode = sys.argv[1]
 root = "/proc/1/root"
@@ -34,13 +34,14 @@ def algif_aead():
         if "/algif_aead.ko" in open(root + "/lib/modules/%s/modules.builtin" % os.uname().release).read():
             return "builtin"
         ask = ["chroot", root, "modprobe", "--show-depends", "algif_aead"]
-        rule = subprocess.run(ask, capture_output=True, text=True, timeout=2, check=True).stdout
-        return "blocked" if "install /bin/false" in rule else "not_blocked"
-    except (OSError, subprocess.SubprocessError):
+        rule = subprocess.run(ask, capture_output=True, text=True, timeout=0.5, check=True).stdout
+        return "blocked" if rule.rstrip().endswith("install /bin/false") else "not_blocked"  # its own line is the last
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return "unknown"
 
 
-print(algif_aead(), flush=True)  # first, so that a host that refuses the filter reports it too
+# last, so that a slow host has its filter by then; at exit, so that a host that refuses the filter reports it too
+atexit.register(lambda: print(algif_aead()))
 number = {"x86_64": 321, "aarch64": 280}.get(platform.machine()) or sys.exit("unsupported arch")
 
 
@@ -102,9 +103,9 @@ try:
 except FileNotFoundError:
     holders = []
 state = "filtered" if os.path.exists(pin) else "not_filtered"
-print(state, int(loaded), ",".join(holders))
+print(state, int(loaded), ",".join(holders), flush=True)
 """
-ALGIF_AEAD = ("blocked", "not_blocked", "loaded", "builtin")
+ALGIF_AEAD = ("blocked", "not_blocked", "loaded", "builtin", "unknown")
 ANSWER = re.compile(r"(filtered|not_filtered) ([01])(?: ([\w,-]{1,150}))?")
 
 
@@ -150,11 +151,11 @@ class HostKtlsBlockCheck:
                     f"python3 -c {shlex.quote(HOST)} {mode}",
                     COMMAND_TIMEOUT_SECONDS,
                 )
-                algif_aead, _, stdout = (res.stdout or "").strip().partition("\n")
-                if algif_aead in ALGIF_AEAD:
-                    what["algif_aead"] = algif_aead
-                answer = ANSWER.fullmatch(stdout)
-                if res.exit_status != 0:
+                lines = (res.stdout or "").strip().splitlines()
+                if lines and lines[-1] in ALGIF_AEAD:
+                    what["algif_aead"] = lines.pop()
+                answer = ANSWER.fullmatch("\n".join(lines).strip())
+                if res.exit_status != 0 and not answer:  # an answer counts, also when the module read ran out of time
                     reason = (res.stderr or "").strip() or "host command failed"
                     what["reason"] = _printable(reason, 200)
                 elif answer:
