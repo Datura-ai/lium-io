@@ -1,4 +1,5 @@
 import logging
+import os
 import shlex
 import struct
 import subprocess
@@ -159,6 +160,37 @@ async def test_log_reports_whether_tls_is_loaded_and_which_modules_hold_it(host,
     )
 
 
+@pytest.mark.parametrize(
+    "modules,builtin,answer,state",
+    [
+        ("", "", "install /bin/false", "blocked"),
+        ("", "", "insmod /lib/modules/6.8.0/kernel/crypto/algif_aead.ko.zst", "not_blocked"),
+        ("algif_aead 12288 1 - Live 0x0\n", "", "install /bin/false", "loaded"),
+        ("", "kernel/crypto/algif_aead.ko\n", "install /bin/false", "builtin"),
+        ("", None, "install /bin/false", "unknown"),
+    ],
+)
+async def test_algif_aead_is_read_also_where_the_filter_is_refused(
+    host, tmp_path, monkeypatch, modules, builtin, answer, state
+):
+    (tmp_path / "proc/modules").write_text(modules)
+    if builtin is not None:
+        lib = tmp_path / "lib/modules" / os.uname().release
+        lib.mkdir(parents=True)
+        (lib / "modules.builtin").write_text(builtin)
+    chroot = tmp_path / "bin/chroot"
+    chroot.parent.mkdir()
+    chroot.write_text(f"#!/bin/sh\n[ \"$*\" = '. modprobe --show-depends algif_aead' ] && echo '{answer}'\n")
+    chroot.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{chroot.parent}:{os.environ['PATH']}")
+
+    taken = (await host("log")).event.what_we_saw
+    refused = (await host("log", arch="riscv64")).event.what_we_saw
+
+    assert (taken["algif_aead"], taken["state"]) == (state, "not_filtered")
+    assert (refused["algif_aead"], refused["state"]) == (state, "unknown")
+
+
 async def test_module_unloaded_while_reading_is_reported_without_holders(host, tmp_path):
     (tmp_path / "proc/modules").write_text(LOADED)
 
@@ -295,6 +327,7 @@ async def test_each_cycle_logs_one_state_at_info(host, caplog, second_batch, lin
     expected = {
         "mode": "log",
         "state": "not_filtered",
+        "algif_aead": "unknown",
         "tls_loaded": False,
         "held_by": "",
         "executor_uuid": "executor-123",

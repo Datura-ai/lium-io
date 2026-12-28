@@ -18,12 +18,29 @@ COMMAND_TIMEOUT_SECONDS = 5
 # security hook refuses every TCP upper-layer protocol (tls, smc, espintcp); kernel modules and drivers are left alone.
 # The link is pinned in the host's bpffs, so it outlives this command and is gone after a reboot.
 HOST = r"""
-import ctypes, os, platform, struct, sys
+import ctypes, os, platform, struct, subprocess, sys
 
 mode = sys.argv[1]
 root = "/proc/1/root"
 pin = root + "/sys/fs/bpf/lium_no_ktls"
 libc = ctypes.CDLL(None, use_errno=True)
+
+
+# What the executor's setup_algif_aead.sh left. Reads only: a test socket would load the module where no rule is.
+def algif_aead():
+    if any(line.startswith("algif_aead ") for line in open("/proc/modules")):
+        return "loaded"
+    try:
+        if "/algif_aead.ko" in open(root + "/lib/modules/%s/modules.builtin" % os.uname().release).read():
+            return "builtin"
+        ask = ["chroot", root, "modprobe", "--show-depends", "algif_aead"]
+        rule = subprocess.run(ask, capture_output=True, text=True, timeout=2).stdout
+        return "blocked" if "install /bin/false" in rule else "not_blocked"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+print(algif_aead(), flush=True)  # first, so that a host that refuses the filter reports it too
 number = {"x86_64": 321, "aarch64": 280}.get(platform.machine()) or sys.exit("unsupported arch")
 
 
@@ -87,6 +104,7 @@ except FileNotFoundError:
 state = "filtered" if os.path.exists(pin) else "not_filtered"
 print(state, int(loaded), ",".join(holders))
 """
+ALGIF_AEAD = ("blocked", "not_blocked", "loaded", "builtin")
 ANSWER = re.compile(r"(filtered|not_filtered) ([01])(?: ([\w,-]{1,150}))?")
 
 
@@ -131,7 +149,9 @@ class HostKtlsBlockCheck:
                     f"python3 -c {shlex.quote(HOST)} {mode}",
                     COMMAND_TIMEOUT_SECONDS,
                 )
-                answer = ANSWER.fullmatch((res.stdout or "").strip())
+                algif_aead, _, stdout = (res.stdout or "").strip().partition("\n")
+                what["algif_aead"] = algif_aead if algif_aead in ALGIF_AEAD else "unknown"
+                answer = ANSWER.fullmatch(stdout)
                 if res.exit_status != 0:
                     reason = (res.stderr or "").strip() or "host command failed"
                     what["reason"] = _printable(reason, 200)
