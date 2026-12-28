@@ -84,14 +84,14 @@ ECC = _report("flagged", flags=ECC_FLAGS)  # the other pod's card, still listed
 MEMORY_UNREAD = _report("error", flags=[])
 
 
-async def _split_cycle(context_factory, services, ssh: FakeSSH, memory, status="RUNNING") -> list[dict]:
+async def _split_cycle(context_factory, services, ssh: FakeSSH, memory, status="RUNNING", listed=UUIDS) -> list[dict]:
     """One cycle of a node split between two renters; what it posted for the first one."""
     pods = [
         rented_gpu_drop.RentedPod(pod_id=POD_ID, container_name="container_pod1", gpu_count=2, status=status),
         rented_gpu_drop.RentedPod(pod_id="other", container_name="container_pod2", gpu_count=6, status="RUNNING"),
     ]
     services.backend.report_rented_gpu_drop.reset_mock()
-    ctx = _ctx(context_factory, services, listed=UUIDS, pods=pods)
+    ctx = _ctx(context_factory, services, listed=listed, count=len(listed), pods=pods)
     await RentedGpuDropCheck().run(ctx.model_copy(update={"ssh": ssh, "runner": FakeRunner(memory)}))
     return [c.kwargs for c in services.backend.report_rented_gpu_drop.await_args_list if c.args[0] == POD_ID]
 
@@ -100,18 +100,20 @@ async def _split_cycle(context_factory, services, ssh: FakeSSH, memory, status="
 @pytest.mark.parametrize("second_memory_read", [ECC, MEMORY_UNREAD])
 async def test_a_pod_short_of_its_own_gpus_is_reported_before_a_listed_card_fault(context_factory, second_memory_read):
     services = _services()
-    posts = []
+    posts, times = [], []
     for ssh, memory in (
         (FakeSSH(SHORT), ECC),
         (FakeSSH(SHORT), second_memory_read),
-        (FakeSSH(error=OSError("ssh gone")), ECC),  # unread devices: the report above stands
+        (FakeSSH(error=OSError("ssh gone")), ECC),  # unread devices: sent as older than the loss, which stands
         (FakeSSH(FULL), second_memory_read),  # the card's fault is reported again, also while its memory is unread
     ):
         calls = await _split_cycle(context_factory, services, ssh, memory)
         posts.append([(c["faults"], c["missing_uuids"]) for c in calls])
+        times.append(calls[0]["observed_at"])
 
     listed_fault = [([FAULT_ECC_UNCORRECTED], [UUIDS[3]])]
-    assert posts == [listed_fault, [([FAULT_BELOW_RENTED], [UUIDS[0]])], [], listed_fault]
+    assert posts == [listed_fault, [([FAULT_BELOW_RENTED], [UUIDS[0]])], listed_fault, listed_fault]
+    assert times[2] < times[1] < times[3]
 
 
 @pytest.mark.asyncio
@@ -131,7 +133,8 @@ async def test_a_container_loss_counts_from_its_first_short_read_not_from_the_li
         [post] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
         assert post["faults"] == [FAULT_BELOW_RENTED]
         times += [post["first_seen_at"], post["observed_at"]]
-        assert await _split_cycle(context_factory, services, FakeSSH(), ECC) == []
+        [unread] = await _split_cycle(context_factory, services, FakeSSH(), ECC)
+        assert unread["faults"] == [FAULT_ECC_UNCORRECTED] and unread["observed_at"] < post["observed_at"]
     assert len(set(times)) == 1 and before <= times[0] <= after
 
     # a second card lost later counts from its own scrape
@@ -159,7 +162,19 @@ async def test_one_short_read_does_not_hide_a_new_fault_while_devices_are_unread
     # the loss still counts from the first short read: the fault sent in between carries no later time
     [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
     assert loss["faults"] == [FAULT_BELOW_RENTED] and before <= loss["first_seen_at"] <= after
-    assert loss["observed_at"] == fault["observed_at"] == loss["first_seen_at"]
+    assert fault["observed_at"] < loss["observed_at"] == loss["first_seen_at"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_fault_after_a_host_loss_is_sent_and_ends_its_credit_only_when_the_devices_are_back(context_factory):
+    services = _services()
+    [host] = await _split_cycle(context_factory, services, FakeSSH(SHORT), MEMORY_UNREAD, listed=UUIDS[:-1])
+    [unread] = await _split_cycle(context_factory, services, FakeSSH(), ECC)
+    assert unread["faults"] == [FAULT_ECC_UNCORRECTED] and unread["observed_at"] < host["observed_at"]
+    assert await _split_cycle(context_factory, services, FakeSSH(), ECC) == []
+    [back] = await _split_cycle(context_factory, services, FakeSSH(FULL), ECC)
+    assert back["faults"] == [FAULT_ECC_UNCORRECTED] and back["observed_at"] > host["observed_at"]
+    assert await _split_cycle(context_factory, services, FakeSSH(FULL), ECC) == []
 
 
 @pytest.mark.asyncio
@@ -168,7 +183,7 @@ async def test_an_unread_cycle_between_two_short_reads_does_not_move_the_start_o
     [first] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
     services.backend.report_rented_gpu_drop.return_value = NOTIFIED
     [retry] = await _split_cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")), ECC)
-    assert retry["faults"] == first["faults"] and retry["observed_at"] == first["observed_at"]
+    assert retry["faults"] == first["faults"] and retry["observed_at"] < first["observed_at"]
     unread = await _split_cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")), ECC)
     [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
 
