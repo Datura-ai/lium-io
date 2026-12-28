@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Container
+from collections.abc import Container, Coroutine
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -84,6 +84,10 @@ REST_EXECUTOR_LIST_TIMEOUT = 5  # the miner's POST /executors is a DB read
 POD_GPUS_GONE_RERUN_DELAY_SECONDS = 60
 # A rerun starts only with at least this much of the miner's job budget left.
 POD_GPUS_GONE_RERUN_MIN_SECONDS = 240
+# How long a check stopped at its limit may clean up before its miner's results go on without it.
+CANCELLED_CHECK_GRACE_SECONDS = 10
+# How long the early publish of a rerun may hold its miner's results; part of PROBE_TAIL_MARGIN_SECONDS.
+RERUN_PUBLISH_SECONDS = 5
 
 
 def _pod_left_on_old_gpus(result) -> bool:
@@ -119,6 +123,8 @@ class MinerService:
         # DAH-8886: one check of a node at a time, the wave's or the express lane's
         self.node_locks = NodeCheckLocks()
         self.wave_results = WaveNodeResults(self.spec_publisher.published_gpu_uuids)
+        # the checks stopped at their limit that still clean up (release_node_check)
+        self.cleaning_up: dict[NodeOfMiner, asyncio.Task] = {}
         # miner hotkey -> job_batch_id of the wave that has not received that miner's executor
         # list yet. The express lane publishes under the cycle's job_batch_id; it waits for the
         # wave's list of the node's miner, or the wave could verify and publish the node again
@@ -208,6 +214,23 @@ class MinerService:
             )
         return self._first_entry_per_uuid(requested, default_extra)
 
+    async def _run_node_check(self, node: NodeOfMiner, check: Coroutine, ends_at: float):
+        """asyncio.wait_for, except that a check past its limit gets CANCELLED_CHECK_GRACE_SECONDS to clean up:
+        wait_for waits for as long as the cleanup takes, and one dead SSH session then cost every node of the miner
+        its result. The node's lock is held until its cleanup ends (release_node_check)."""
+        task = asyncio.create_task(check)
+        try:
+            await asyncio.wait({task}, timeout=ends_at - time.monotonic())
+        finally:
+            if not task.done():
+                self.cleaning_up[node] = task
+                task.add_done_callback(lambda _: self.cleaning_up.pop(node, None))
+                task.cancel()
+                await asyncio.wait({task}, timeout=CANCELLED_CHECK_GRACE_SECONDS)
+        if not task.done() or task.cancelled():
+            raise TimeoutError
+        return task.result()
+
     async def _rerun_pods_left_on_old_gpus(
         self,
         payload: MinerJobRequestPayload,
@@ -265,20 +288,22 @@ class MinerService:
         if not passed or not publish_early:
             return
         try:
-            await self.spec_publisher.publish_machine_specs(
-                passed, payload.miner_hotkey, payload.miner_coldkey, is_whole_miner_batch=False
-            )
+            async with asyncio.timeout(RERUN_PUBLISH_SECONDS):
+                await self.spec_publisher.publish_machine_specs(
+                    passed, payload.miner_hotkey, payload.miner_coldkey, is_whole_miner_batch=False
+                )
         except Exception as exc:
             # never costs the miner its wave: the cycle still publishes the node
-            rerun_log.error("Pod left on old GPUs: early publish failed", error=str(exc))
+            rerun_log.error("Pod left on old GPUs: early publish failed", error=str(exc) or type(exc).__name__)
 
     def release_node_check(self, lease: NodeCheckLease) -> None:
-        # a passed rental probe still removes its container after the verdict: the node's next check starts after it
-        teardown = running_teardown_of_node(lease.node)
-        if teardown is None:
-            self.node_locks.release(lease)
-        else:
-            teardown.add_done_callback(lambda _: self.node_locks.release(lease))
+        # the node's next check starts after what this one still runs: the cleanup of a check stopped at its limit
+        # (it releases the node's ports), and a passed rental probe's removal of its container after the verdict
+        for task in (self.cleaning_up.get(lease.node), running_teardown_of_node(lease.node)):
+            if task is not None and not task.done():
+                task.add_done_callback(lambda _: self.release_node_check(lease))
+                return
+        self.node_locks.release(lease)
 
     async def publish_new_executors_at_pass(self, job: dict | None) -> None:
         """A wave result that passed, for an executor no cycle has published yet, is published as
@@ -344,7 +369,6 @@ class MinerService:
             )
             if executor_id is None and job:
                 job["results"] = self.wave_results.with_newer_express_results(payload.miner_hotkey, job["results"])
-                await self.publish_gpu_set_changes(job)
             return job
         finally:
             if executor_id is None:
@@ -628,11 +652,23 @@ class MinerService:
                         if executor_id is not None or not self.node_locks.is_held_by_express(executor.uuid)
                     ],
                 )
-                async def check_node(executor_info, timeout: float, deadline_monotonic: float | None):
+                # a wave's checks and the cleanup of a stopped one end inside the wave's wait, however long the miner
+                # took to answer; an express recheck's end with the caller's wait (DAH-5933 review)
+                deadline = job_started_at + (
+                    job_timeout
+                    if job_timeout is not None
+                    else settings.JOB_TIME_OUT
+                    - CYCLE_JOB_WAIT_SECONDS
+                    - PROBE_TAIL_MARGIN_SECONDS
+                    - CANCELLED_CHECK_GRACE_SECONDS
+                )
+
+                async def check_node(executor_info, ends_at: float):
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
-                    result = await asyncio.wait_for(
+                    result = await self._run_node_check(
+                        NodeOfMiner.of(payload.miner_hotkey, executor_info.uuid),
                         self.task_service.create_task(
                             miner_info=payload,
                             executor_info=executor_info,
@@ -646,32 +682,30 @@ class MinerService:
                             attestation_nonce=attestation_nonce,
                             first_pass=first_pass,
                             hold_rollout_resets=hold_rollout_resets,
-                            # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
-                            deadline_monotonic=deadline_monotonic,
+                            deadline_monotonic=ends_at,
                             check_started_at=answered_wall_at,
                         ),
-                        timeout=timeout,
+                        ends_at,
                     )
                     if isinstance(result, JobResult):
                         result.check_started_at = check_started_at
+                        result.check_finished_at = datetime.now(UTC)
                     return result
 
                 async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
                     # the wave holds each node's lock for its own check only; an express run came with the lock held
-                    deadline = None if job_timeout is None else job_started_at + job_timeout
+                    ends_at = min(time.monotonic() + timeout, deadline)
                     if executor_id is not None:
-                        return await check_node(executor_info, timeout, deadline)
+                        return await check_node(executor_info, ends_at)
                     node = NodeOfMiner.of(payload.miner_hotkey, executor_info.uuid)
-                    ends_at = time.monotonic() + timeout
                     while blocking_lease := self.node_locks.lease_blocking_wave(node):
-                        # an express check, or the last check's container teardown: this check gets what time is left
+                        # an express check, or what the last check still cleans up: this check gets what time is left
                         await asyncio.wait_for(blocking_lease.released.wait(), ends_at - time.monotonic())
-                        deadline = ends_at
                     if (express_result := self.wave_results.express_result(node)) is not None:
                         return express_result
                     lease = self.node_locks.take(node, CheckOwner.WAVE)
                     try:
-                        result = await check_node(executor_info, ends_at - time.monotonic(), deadline)
+                        result = await check_node(executor_info, ends_at)
                         if isinstance(result, JobResult):
                             result.run_id = lease.run_id
                             self.wave_results.record_wave_check(node, payload.miner_coldkey, result)

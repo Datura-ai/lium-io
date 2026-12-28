@@ -1,4 +1,5 @@
 import base64
+import dataclasses
 import json
 import os
 import shutil
@@ -33,6 +34,7 @@ from services.rental_docker_sdk import (
     created_container_id,
     RentalDockerSdkClientFactory,
     UncoveredImageVolumes,
+    VolumeFileMount,
     VolumeMount,
     build_authorized_keys_exec_spec,
     build_environment_exec_spec,
@@ -746,30 +748,44 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
 @pytest.mark.asyncio
 async def test_a_capped_pod_never_starts_with_an_image_volume_outside_its_own_volumes():
     api_client = FakeApiClient()
+    api_client.api_version = "1.45"
     api_client.container_states = [
         {
             "Mounts": [
                 {"Type": "volume", "Name": "ws", "Destination": "/root"},
                 {"Type": "volume", "Name": "0" * 64, "Destination": "/data"},
+                {"Type": "volume", "Name": "dphn_cache_hf_x", "Destination": "/lium/model/a"},
                 {"Type": "bind", "Source": "/run/x", "Destination": "/run/x"},
             ]
         }
     ]
     client = RentalDockerSdkClient(api_client)
     workspace = VolumeMount(source="ws", target="/root/")
+    spec = ContainerRunSpec(
+        image="img",
+        name="pod_a",
+        volumes=(workspace,),
+        storage_limit_gb=20,
+        cached_model=[VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a")],
+    )
 
     with pytest.raises(UncoveredImageVolumes) as refused:
-        await client.run_container(ContainerRunSpec(image="img", name="pod_a", volumes=(workspace,), storage_limit_gb=20))
+        await client.run_container(spec)
     assert refused.value.targets == ["/data"]
     assert created_container_id(refused.value) == "container-id"
     assert api_client.started == []
 
-    folder = VolumeMount(source="ws", target="/data", subpath=".lium-image-volumes/%2Fdata")
-    await client.run_container(ContainerRunSpec(image="img", name="pod_a", volumes=(workspace, folder), storage_limit_gb=20))
+    # Docker 25 would drop the folder and mount the whole workspace there: the image keeps its own volume
+    api_client.api_version = "1.44"
+    await client.run_container(spec)
     assert api_client.started == ["container-id"]
+
+    folder = VolumeMount(source="ws", target="/data", subpath=".lium-image-volumes/%2Fdata")
+    await client.run_container(dataclasses.replace(spec, volumes=(workspace, folder)))
+    assert api_client.started == ["container-id"] * 2
     assert api_client.created_container["volumes"] == ["/root/"]
     assert api_client.host_config_kwargs["binds"] == ["ws:/root/:rw"]
-    (mount,) = api_client.host_config_kwargs["mounts"]
+    mount, _model_file = api_client.host_config_kwargs["mounts"]
     assert (mount["Type"], mount["Source"], mount["Target"]) == ("volume", "ws", "/data")
     assert mount["VolumeOptions"] == {"Subpath": ".lium-image-volumes/%2Fdata"}
 

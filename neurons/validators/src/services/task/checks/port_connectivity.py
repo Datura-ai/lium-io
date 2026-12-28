@@ -165,11 +165,13 @@ class PortsMeasurement(Measurement):
     verified_port_pairs: tuple[tuple[int, int], ...]
     probed_port_count: int | None
     declared_port_count: int | None
-    sysbox_runtime: bool
+    # only a pass with Sysbox is saved; a miss an older build left in Redis fails to read back, so the check runs live
+    sysbox_runtime: Literal[True]
 
     @classmethod
     def of_clean_pass(cls, state: ContextState, held_pairs: list[tuple[int, int]]) -> PortsMeasurement | None:
-        # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish
+        # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish;
+        # without Sysbox an unrented node fails, so a saved miss would repeat that failure for the whole window
         if (
             not state.verified_port_pairs
             or state.dind_probe_error
@@ -186,7 +188,7 @@ class PortsMeasurement(Measurement):
             tuple(state.verified_port_pairs + held_pairs),
             state.probed_port_count,
             state.declared_port_count,
-            state.sysbox_runtime,
+            True,
         )
 
 

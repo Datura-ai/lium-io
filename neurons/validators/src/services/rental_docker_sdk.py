@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -437,6 +437,14 @@ class DriverVolumeMount:
 
 
 @dataclass(slots=True)
+class VolumeFileMount:
+    """One file of a named volume, read-only; dockerd resolves it inside the volume (Docker 26 or newer)."""
+    source: str
+    target: str
+    subpath: str
+
+
+@dataclass(slots=True)
 class DeviceMount:
     path_on_host: str
     path_in_container: str | None = None
@@ -472,6 +480,7 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    cached_model: list[VolumeFileMount] = field(default_factory=list)
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
@@ -1438,11 +1447,19 @@ class RentalDockerSdkClient:
         # failure carries the ID (created_container_id), so its cleanup removes this container, never the successor.
         try:
             if spec.storage_limit_gb:
-                covered = {posixpath.normpath(volume.target) for volume in (*spec.volumes, *spec.driver_volumes)}
+                covered = {
+                    posixpath.normpath(mount.target)
+                    for mount in (*spec.volumes, *spec.driver_volumes, *spec.cached_model)
+                }
                 mounts = self._api_client.inspect_container(container_id or spec.name).get("Mounts") or ()
                 volumes = {mount["Destination"] for mount in mounts if mount.get("Type") == "volume"}
                 if uncovered := sorted(volumes - covered):
-                    raise UncoveredImageVolumes(uncovered)
+                    from docker.utils import version_gte
+
+                    if version_gte(self._api_client.api_version, "1.45"):
+                        raise UncoveredImageVolumes(uncovered)
+                    # Docker 25 and older drops the folder and mounts the whole workspace there
+                    logger.warning("Docker is older than 26: the image of %s keeps its own volumes", spec.name)
             if spec.before_start is not None:
                 spec.before_start(
                     [
@@ -2365,7 +2382,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": [*_subpath_mounts(spec.volumes), *_driver_mounts(spec.driver_volumes)] or None,
+        "mounts": _mounts([volume for volume in spec.volumes if volume.subpath], spec.driver_volumes, spec.cached_model),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2480,24 +2497,19 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     ]
 
 
-def _subpath_mounts(volumes: tuple[VolumeMount, ...]) -> list:
-    from docker.types import Mount
-
-    mounts = []
-    for volume in volumes:
-        if volume.subpath:
-            mount = Mount(target=volume.target, source=volume.source)
-            mount["VolumeOptions"] = {"Subpath": volume.subpath}  # docker-py has no argument for it
-            mounts.append(mount)
-    return mounts
-
-
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list:
+def _mounts(
+    folders: Sequence[VolumeMount], volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]
+) -> list | None:
+    if not folders and not volumes and not files:
+        return None
     from docker.types import DriverConfig, Mount
 
-    return [
+    return [Mount(target=folder.target, source=folder.source, subpath=folder.subpath) for folder in folders] + [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
         for volume in volumes
+    ] + [
+        Mount(target=file.target, source=file.source, read_only=True, no_copy=True, subpath=file.subpath)
+        for file in files
     ]
 
 
