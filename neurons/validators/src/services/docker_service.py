@@ -10723,7 +10723,7 @@ class DockerService:
         turn = uuid4().hex
         lock = S3FS_DRIVER_LOCK.format(plugin_alias)
         enabled = await ssh_client.run(
-            f"{{ flock -E 75 -w {S3FS_SETUP_SIZING_LOCK_SECONDS} 9 && echo {turn} >&9; }} 9<>{lock}; "
+            f"{{ flock -s -E 75 -w {S3FS_SETUP_SIZING_LOCK_SECONDS} 9 && echo {turn} >&9; }} 9<>{lock}; "
             "[ $? -ne 75 ] || exit 75; "  # without the lock (no flock, /run not writable) the driver stays as it is
             f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}"
         )
@@ -10762,6 +10762,7 @@ class DockerService:
                         r"""refs=$(printf '%s\n' "$error" | sed -n 's/.*volume is in use - \[\([0-9a-f, ]*\)\]$/\1/p' | tr , ' '); """
                         'set -- $refs; [ "$#" -gt 0 ] || exit 1; '
                         'for id do case "$ids " in *" $id "*) ;; *) exit 1 ;; esac; done; '
+                        # start_with_volume holds this lock shared before Docker can take another reference.
                         f'/usr/bin/docker plugin disable {plugin_alias} -f; exit $?; fi'
                     )
                 release = (
@@ -14749,17 +14750,33 @@ class DockerService:
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
                 if external_volume_name:
-                    loop = asyncio.get_running_loop()
                     lock = S3FS_DRIVER_LOCK.format(_s3fs_plugin_alias(external_volume_name))
                     timeout = S3FS_SETUP_SIZING_LOCK_SECONDS
+                    hold = None
 
-                    def start_with_volume() -> None:
-                        command = f"{{ flock -E 75 -w {timeout} 9 && echo attached >&9; }} 9<>{lock}; [ $? -ne 75 ]"
-                        claim = asyncio.wait_for(ssh_client.run(command, check=True), timeout)
-                        asyncio.run_coroutine_threadsafe(claim, loop).result()
+                    @contextlib.asynccontextmanager
+                    async def start_with_volume():
+                        nonlocal hold
+                        command = (
+                            f"if touch {lock} 2>/dev/null; then exec 9<>{lock}; "
+                            f"flock -s -E 75 -w {timeout} 9 && echo attached >&9; [ $? -ne 75 ] || exit 75; fi; "
+                            "echo ready; exec cat >/dev/null"
+                        )
+                        async with AsyncExitStack() as attachment:
+                            async with asyncio.timeout(timeout):
+                                hold = await ssh_client.create_process(command)
+                                attachment.push_async_callback(_close_channel_within, hold, timeout)
+                                if (await hold.stdout.readline()).strip() != "ready":
+                                    raise RuntimeError("Could not take the Volume's driver lock")
+                            yield
+
+                    def before_start():
+                        if hold.stdout.at_eof():
+                            raise RuntimeError("Lost the Volume's driver lock")
                         _refuse_start_after_delete(payload)
 
-                    run_spec.before_start_call = start_with_volume
+                    run_spec.attach_volume = start_with_volume
+                    run_spec.before_start_call = before_start
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token
                     run_spec.keep_layer = KeptLayer(edit_swap.layer, edit_swap.park_again)

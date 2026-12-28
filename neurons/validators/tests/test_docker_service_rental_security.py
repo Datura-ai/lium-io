@@ -1390,9 +1390,15 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
         _patch_create_harness(monkeypatch, docker_service, other)
         payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
         await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
-        await asyncio.to_thread(docker_service.rental_docker_client_factory.client.run_specs[0].before_start_call)
+        hold = Mock(stdout=Mock(readline=AsyncMock(return_value="ready\n")), wait_closed=AsyncMock())
+        hold.stdout.at_eof.return_value = False
+        other.create_process = AsyncMock(return_value=hold)
+        client = docker_service_module.RentalDockerSdkClient(Mock())
+        client._run_container_sync = lambda spec, **kwargs: spec.before_start_call()
+        await client.run_container(docker_service.rental_docker_client_factory.client.run_specs[0])
+        hold.close.assert_called_once()
+        attach = other.create_process.await_args.args[0].replace("/proc/1/root/run/", "./")
         inspect = next(c for c in ssh_client.commands if "{{.Enabled}}" in c)
-        attach = next(c for c in other.commands if "echo attached" in c)
         script = (
             f'{inspect}\nheld="exited:pod_own__prev:aa exited:kept_unmounted_own_123:bb"\n'
             f'users="aa, bb"\n({changes[0]}) || exit 2\n'
@@ -1400,11 +1406,11 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
             # Docker create already holds the Volume while ps still shows only the parked copies.
             f'(users="$users, cc"; {changes[0]}) && exit 4\n'
             # The last parked copy disappears before the locked read. A sibling takes the Volume just after removal.
-            f"(held=; {changes[0]}) && exit 3\n{attach}\n({changes[0]})"
+            f"(held=; {changes[0]}) && exit 3\n({attach}) </dev/null >/dev/null\n({changes[0]})"
         )
         script = script.replace("/proc/1/root/run/", "./").replace("/usr/bin/docker", "docker")
         stubs = (
-            'flock() { :; }; docker() { case "$2" in -a) echo "$held";; '
+            'docker() { case "$2" in -a) echo "$held";; '
             f'inspect) [ "$1" != volume ] || echo {alias};; '
             'rm) if [ -n "$held" ]; then echo "volume is in use - [$users]" >&2; return 1; fi; '
             'echo removed; held=running:pod_next;; '
@@ -1412,6 +1418,12 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
         )
         result = subprocess.run(["sh", "-c", stubs + script], cwd=tmp_path, capture_output=True)
         assert result.stdout == b"disabled\nremoved\nin use by running:pod_next\n" and result.returncode == 1
+
+        # Even a fresh inspection during Docker create sees only our parked copies. The sibling holds the lock.
+        with subprocess.Popen(["sh", "-c", attach], cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as pod:
+            assert pod.stdout.readline() == b"ready\n"
+            result = subprocess.run(["sh", "-c", stubs + script], cwd=tmp_path, capture_output=True, timeout=5)
+            assert result.returncode == 2 and not result.stdout
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -504,6 +504,7 @@ class ContainerRunSpec:
     keep_layer: Any = field(default=None, repr=False, compare=False)
     # stamped on this spec's create as RENTAL_CREATE_TOKEN_LABEL: a transport retry adopts only the container it made
     create_token: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False, compare=False)
+    attach_volume: Callable[[], AbstractAsyncContextManager[None]] = field(default=nullcontext, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # DAH-6302: Docker reads nano_cpus 0 as no limit, so a share that rounded down to 0 gets one core
@@ -792,11 +793,12 @@ class RentalDockerSdkClient:
         # The retry adopts a container of this name and image if the first attempt's
         # `containers/create` reached the daemon before the channel dropped: `create` is the one
         # call here that must not run twice, `start` on a running container is a no-op.
-        return await self._retry_once_on_transport_drop(
-            operation="run container",
-            attempt=lambda: self._run_container_once(spec, adopt_existing=False),
-            resume=lambda: self._resume_run_container(spec),
-        )
+        async with spec.attach_volume():
+            return await self._retry_once_on_transport_drop(
+                operation="run container",
+                attempt=lambda: self._run_container_once(spec, adopt_existing=False),
+                resume=lambda: self._resume_run_container(spec),
+            )
 
     async def _resume_run_container(self, spec: ContainerRunSpec) -> str | None:
         """The retry after the first `containers/create` lost its answer: adopt that create's container.
