@@ -284,6 +284,18 @@ def test_an_image_sshd_whose_config_is_gone_starts_with_a_key_only_one(harness):
     assert "\nPasswordAuthentication no\n" in config
 
 
+def test_no_config_is_written_while_the_image_still_installs_its_sshd(harness):
+    harness.sshd_config.unlink()
+    harness.install_sshd_bin(SSHD_NEVER_SERVES)
+    pgrep = PGREP_SHIM.replace("#!/bin/sh\n", '#!/bin/sh\ncase "$*" in *dpkg*) exit 0 ;; esac\n', 1)
+    harness._write_executable(harness.shims / "pgrep", pgrep)
+
+    harness.run("--grace", "0")
+
+    assert harness.sshd_start_attempts() == ["failed"]
+    assert not harness.sshd_config.exists()
+
+
 def test_no_grace_wait_when_image_ships_no_sshd_binary(harness):
     # LIUM_SSHD_BIN does not exist yet; the apt-get shim "installs" it.
     harness.stage_sshd_payload(SSHD_STARTS)

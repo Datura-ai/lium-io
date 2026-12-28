@@ -466,8 +466,11 @@ prepare_sshd_runtime() {
         return 0
     fi
     ssh-keygen -A
-    # sshd does not start without its config: in a pod that lost the file no reboot would bring SSH back
-    [ -f "$SSHD_CONFIG" ] || printf 'Subsystem sftp internal-sftp\n' > "$SSHD_CONFIG" || true
+    # sshd does not start without its config: in a pod that lost the file no reboot would bring SSH back. Not while
+    # the image installs openssh-server: that writes the config last and would keep ours.
+    if [ ! -f "$SSHD_CONFIG" ] && ! pgrep -x 'apt|apt-get|dpkg' >/dev/null 2>&1; then
+        printf 'Subsystem sftp internal-sftp\n' > "$SSHD_CONFIG" || true
+    fi
     harden_sshd_config
 }
 
