@@ -1683,9 +1683,23 @@ def test_ssh_stays_closed_until_an_encrypted_volume_is_mounted(tmp_path, mounts,
     script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", str(tmp_path / "mounts"))
     script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
 
-    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={"LIUM_RUN_DIR": str(tmp_path)})
+    env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": "/dev/null"}
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env)
 
     assert (result.returncode, result.stdout) == (0, "started\n" if runs else "")
+
+
+def test_reopening_ssh_leaves_a_listening_sshd_alone(tmp_path):
+    (tmp_path / "bootstrap.sh").write_text("echo started\n")
+    (tmp_path / "tcp6").write_text(f"  0: {'0' * 32}:0016 {'0' * 32}:0000 0A 00000000:00000000\n")
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": str(tmp_path / "tcp6"),
+           "LIUM_SSHD_CONFIG": str(tmp_path / "sshd_config"), "LIUM_SSHD_BIN": "/bin/true", "LIUM_PROC_DIR": str(tmp_path)}
+
+    result = subprocess.run(["sh", "-c", script], check=True, capture_output=True, text=True, env=env)
+
+    assert (result.stdout, (tmp_path / "sshd_config").exists()) == ("", False)
 
 
 @pytest.mark.parametrize("process, starts", [("sleep", True), ("dpkg", False)])
@@ -1696,6 +1710,7 @@ def test_reopening_ssh_restores_a_lost_config_for_an_older_bootstrap(tmp_path, p
     script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
     script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
     env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_SSHD_CONFIG": str(tmp_path / "sshd_config"),
+           "LIUM_PROC_TCP_FILES": "/dev/null",
            "LIUM_SSHD_BIN": "/bin/true", "LIUM_PROC_DIR": str(tmp_path), "LIUM_PAM_SSHD": str(tmp_path / "bootstrap.sh")}
     result = subprocess.run(["sh", "-c", script], capture_output=True, env=env)
     assert (result.returncode == 0, (tmp_path / "sshd_config").exists()) == (starts, starts)
@@ -1710,7 +1725,8 @@ def test_reopening_ssh_forgets_a_watchdog_pid_another_process_took(tmp_path, arg
     script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
     with subprocess.Popen(["sh", "-c", "read x", "sh", *args], stdin=subprocess.PIPE) as process:
         (tmp_path / "sshd-watchdog.pid").write_text(f"{process.pid}\n")
-        subprocess.run(["sh", "-c", script], check=True, env={"LIUM_RUN_DIR": str(tmp_path)})
+        env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": "/dev/null"}
+        subprocess.run(["sh", "-c", script], check=True, env=env)
 
     assert (tmp_path / "sshd-watchdog.pid").exists() is kept
 

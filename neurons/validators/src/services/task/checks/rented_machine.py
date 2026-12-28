@@ -1499,6 +1499,8 @@ _REOPEN_SSH_SCRIPT = (
     f"[ -f {IN_CONTAINER_SSH_BOOTSTRAP_PATH} ] || exit 0; "
     "if grep -q ' /lium-cipher ' /proc/mounts; then "
     "grep -q '^/lium-cipher .* fuse.gocryptfs ' /proc/mounts || exit 0; fi; "
+    # A live sshd can fail the outside probe; a rerun reloads its config and can drop the renter's login.
+    "grep -qsE ':0016 0+:0+ 0A ' ${LIUM_PROC_TCP_FILES:-/proc/net/tcp*} && exit 0; "
     # Older pods' bootstrap takes any live PID for its watchdog; [w] keeps this shell from matching itself.
     'pidfile="${LIUM_RUN_DIR:-/run}/sshd-watchdog.pid"; '
     'grep -qs -e "--[w]atchdog-loop" "/proc/$(cat "$pidfile" 2>/dev/null)/cmdline" || rm -f "$pidfile"; '
