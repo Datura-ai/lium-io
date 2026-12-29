@@ -2462,7 +2462,9 @@ if [ "$SKIP_INSTALL" = false ]; then
         SYSBOX_DEB=$(mktemp /tmp/sysbox-ce.XXXXXX.deb)
         DOWNLOADED_DEB="$SYSBOX_DEB"
         ok "Downloading sysbox v${SYSBOX_VERSION}..."
-        wget -q -O "$SYSBOX_DEB" "$SYSBOX_DEB_URL"
+        # wget's own limits are 20 tries without a connect timeout: a blocked address would wait 20 minutes in silence
+        wget -nv --timeout=30 --tries=3 -O "$SYSBOX_DEB" "$SYSBOX_DEB_URL" \
+            || { fail "Could not download Sysbox: $SYSBOX_DEB_URL (GitHub sends the file from release-assets.githubusercontent.com). Open outgoing port 443 to both, then run this again."; exit 1; }
         actual=$(sha256sum "$SYSBOX_DEB" | cut -d' ' -f1)
         [ "$actual" = "$SYSBOX_SHA" ] || { fail "Checksum mismatch!"; exit 1; }
     fi
