@@ -211,6 +211,30 @@ async def test_a_mount_only_check_publishes_nothing_and_is_asked_once_per_window
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_running", [False, True])
+async def test_a_mount_only_request_adds_no_run_to_a_publishing_one(stand, is_running: bool) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    redis_service = recheck.harness.redis_service
+    await redis_service.mark_executors_validated([node])
+    await redis_service.request_executor_recheck(node)
+    if is_running:
+        assert await recheck.harness.lane.tick() == 1
+        await recheck.until_checks_started(1)
+    assert await redis_service.request_executor_recheck_once(node, 1800, mount_only=True)
+    assert await redis_service.get_executor_recheck_generation(node) == 1
+    if not is_running:
+        assert await recheck.harness.lane.tick() == 1
+        await recheck.until_checks_started(1)
+    recheck.checks[0].finish(passed=True)
+    await recheck.settle_express()
+
+    assert await redis_service.get_executor_recheck_requests() == set()
+    assert await recheck.harness.lane.tick() == 0
+    assert recheck.published() == [(EARLIER_BATCH, 1.0)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("passed", [True, False])
 async def test_a_recheck_that_crosses_the_wave_start_is_the_waves_check_of_the_node(stand, passed: bool) -> None:
     node = str(uuid4())

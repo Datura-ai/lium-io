@@ -983,7 +983,9 @@ class RedisService:
             # a request that wants its result published wins over a mount-only one, whichever came first
             if not mount_only:
                 await self.redis.srem(EXPRESS_LANE_MOUNT_ONLY_RECHECKS_SET, executor_id)
-            elif not await self.redis.sismember(EXPRESS_LANE_RECHECK_REQUESTS_SET, executor_id):
+            elif await self.redis.sismember(EXPRESS_LANE_RECHECK_REQUESTS_SET, executor_id):
+                return  # a new generation would run the queued check a second time, and publish it
+            else:
                 await self.redis.sadd(EXPRESS_LANE_MOUNT_ONLY_RECHECKS_SET, executor_id)
                 await self.redis.expire(EXPRESS_LANE_MOUNT_ONLY_RECHECKS_SET, EXPRESS_LANE_RECHECK_REQUESTS_TTL_SECONDS)
             await self.redis.hincrby(EXPRESS_LANE_RECHECK_GENERATIONS_HASH, executor_id, 1)
@@ -996,13 +998,16 @@ class RedisService:
 
     async def request_executor_recheck_once(self, executor_id: str, ttl_seconds: int, *, mount_only: bool = False) -> bool:
         """Queue a recheck unless this one already queued one in the last ttl_seconds; True when queued."""
+        # mount-only requests have their own window, so they never use up another caller's
+        key = f"{EXPRESS_LANE_RECHECK_ONCE_PREFIX}:{'mount:' if mount_only else ''}{executor_id}"
         async with self.lock:
-            # mount-only requests have their own window, so they never use up another caller's
-            key = f"{EXPRESS_LANE_RECHECK_ONCE_PREFIX}:{'mount:' if mount_only else ''}{executor_id}"
-            fresh = await self.redis.set(key, "1", ex=ttl_seconds, nx=True)
-        if fresh:
-            await self.request_executor_recheck(executor_id, mount_only=mount_only)
-        return bool(fresh)
+            if await self.redis.exists(key):
+                return False
+        await self.request_executor_recheck(executor_id, mount_only=mount_only)
+        async with self.lock:
+            # only once queued: a request that failed or was cut off leaves no window and can be asked again
+            await self.redis.set(key, "1", ex=ttl_seconds)
+        return True
 
     async def get_executor_recheck_requests(self) -> set[str]:
         members = await self.smembers(EXPRESS_LANE_RECHECK_REQUESTS_SET)

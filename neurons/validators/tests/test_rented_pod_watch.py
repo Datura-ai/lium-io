@@ -22,6 +22,7 @@ from protocol.vc_protocol.compute_requests import (
 from protocol.vc_protocol.validator_requests import PodSshObservation, PodSshResult
 from services.check_requests import background_writes
 from services.rented_pod_watch import RentedPodWatch
+from test_express_lane import _redis_service
 
 from core.config import settings
 
@@ -106,13 +107,10 @@ class FakeProbe:
 
 class FakeRedis:
     def __init__(self):
-        self.down = False
         self.rechecks: list[str] = []
         self.records: list[dict] = []
 
     async def request_executor_recheck_once(self, executor_id, ttl_seconds, *, mount_only):
-        if self.down:
-            raise ConnectionError("redis is down")
         assert mount_only and ttl_seconds == 30 * 60
         if executor_id in self.rechecks:  # its window outlasts the test
             return False
@@ -128,6 +126,14 @@ class FakeRedis:
 
 async def _no_answer():
     return None
+
+
+async def _refused(*_):
+    raise ConnectionError("redis is down")
+
+
+async def _hangs(*_):
+    await asyncio.Event().wait()
 
 
 def _watch(backend, probe) -> RentedPodWatch:
@@ -702,8 +708,8 @@ async def test_a_single_miss_and_a_reboot_from_lium_queue_no_check():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("broken", ["redis", "full list"])
-async def test_a_check_that_could_not_be_queued_goes_again_next_tick(broken):
+@pytest.mark.parametrize("broken", ["redis", "deadline", "full list"])
+async def test_a_check_that_could_not_be_queued_goes_again_next_tick(broken, monkeypatch):
     backend, probe = FakeBackend(_rented(p1="RUNNING")), FakeProbe()
     watch = await _answered(backend, probe, "p1")
     probe.results = {"p1": PodSshResult.TIMEOUT}
@@ -711,20 +717,21 @@ async def test_a_check_that_could_not_be_queued_goes_again_next_tick(broken):
     await watch.tick()
 
     probe.results = {"p1": PodSshResult.BANNER}
-    if broken == "redis":
-        watch.redis_service.down = True
+    records = watch.redis_service.records
+    redis_service = watch.redis_service = _redis_service()  # the real queue, on fakeredis
+    with monkeypatch.context() as patch:
+        if broken == "full list":
+            patch.setattr(backend, "get_rented_executors_now", _no_answer)
+        else:  # the commands before this one went through
+            patch.setattr(redis_service.redis, "hincrby", _refused if broken == "redis" else _hangs)
+            patch.setattr(watch_module, "RECHECK_REQUESTS_DEADLINE_SECONDS", 0.2)
         await watch.tick()
-        watch.redis_service.down = False
-    else:
-        read, backend.get_rented_executors_now = backend.get_rented_executors_now, _no_answer
-        await watch.tick()
-        backend.get_rented_executors_now = read
     assert _states(backend) == ["unreachable", "reachable"]  # the report does not wait for the queue
-    assert watch.redis_service.rechecks == []
+    assert await redis_service.get_executor_recheck_requests() == set()
 
     await watch.tick()
     await watch.tick()
     await asyncio.gather(*background_writes)
 
-    assert watch.redis_service.rechecks == [UUID]
-    assert len(watch.redis_service.records) == 1
+    assert await redis_service.get_executor_recheck_requests() == {UUID}
+    assert len(records) == 1
