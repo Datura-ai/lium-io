@@ -101,8 +101,7 @@ USER_ADDED_TO_DOCKER_GROUP=0
 
 install_docker() {
   if command -v docker >/dev/null 2>&1; then
-    # /snap/bin/docker is a link to snap itself
-    [[ "$(readlink -f "$(command -v docker)")" != */snap ]] \
+    [[ "$(command -v docker)" != */snap/bin/docker ]] \
       || die "Docker is installed as a snap package, and rented GPU pods cannot run on that. Remove it with 'sudo snap remove docker' (its containers and images go with it), then run the same command again: it installs Docker from docker.com."
     ok "Docker already installed: $(docker --version 2>/dev/null | head -n1)"
     return

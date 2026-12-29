@@ -50,9 +50,9 @@ def _run(
         path.write_text(f"#!/usr/bin/env bash\n{body}\n")
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
     if snap:
-        (bin_dir / "docker").rename(bin_dir / "snap")
-        (bin_dir / "docker").symlink_to(bin_dir / "snap")
-    system_path = "/usr/bin:/bin"
+        (tmp_path / "snap/bin").mkdir(parents=True)
+        (bin_dir / "docker").rename(tmp_path / "snap/bin/docker")
+    system_path = f"{tmp_path}/snap/bin:/usr/bin:/bin"
     if not sg:
         (bin_dir / "sg").rename(state / "sg")
         tools = tmp_path / "tools"  # the host's own commands, without its sg
