@@ -201,13 +201,15 @@ _NOT_PUBLISHED_TTL_SECONDS = 600
 
 async def executor_build_published(digest: str | None) -> bool | None:
     """Whether `digest` is a build in EXECUTOR_IMAGE_REF's repository. False: no digest, or the registry
-    has no such manifest (404). None: the registry gave no answer this time (the caller fails open)."""
+    has no such manifest (404), now or at its last answer. None: no answer now and none known from before
+    (the caller fails open)."""
     if not digest:
         return False
     cached = _executor_build_cache.get(digest)
     now = asyncio.get_running_loop().time()
     if cached is not None and (cached[0] or now - cached[1] < _NOT_PUBLISHED_TTL_SECONDS):
         return cached[0]
+    last_answer = False if cached else None  # the last answer holds until the registry gives a new one
     repository = _executor_image_ref().partition(":")[0]
     try:
         async with trusted_session(timeout=aiohttp.ClientTimeout(total=15)) as session:
@@ -227,9 +229,9 @@ async def executor_build_published(digest: str | None) -> bool | None:
                     published = True
                 else:
                     logger.warning("Executor build lookup for %s got HTTP %s", digest, response.status)
-                    return None
+                    return last_answer
     except Exception as exc:
         logger.warning("Executor build lookup for %s failed: %s", digest, exc)
-        return None
+        return last_answer
     _executor_build_cache[digest] = (published, now)
     return published

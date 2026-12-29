@@ -2,6 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from core.config import settings
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
     RentedExecutorsResponse,
@@ -12,6 +13,7 @@ from services.executor_image_policy import (
     ExpectedImageSnapshot,
     ImageVerdict,
 )
+from services import default_docker_image_digest_service as digest_service
 from services.default_docker_image_digest_service import executor_build_published as real_executor_build_published
 from services.task.availability import run_availability_errors
 from services.task.checks.executor_image import ExecutorImageCheck
@@ -389,6 +391,68 @@ async def test_a_build_the_registry_says_we_never_published_keeps_the_unofficial
 
     assert result.event.event == Msg.UNOFFICIAL.event
     assert "not running the current" in result.event.remediation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rented", [False, True])
+@pytest.mark.parametrize(
+    "whitelist, published, digest, passes, scores",
+    [
+        pytest.param(False, True, STALE_DIGEST, True, True, id="older-official-build"),
+        pytest.param(False, None, STALE_DIGEST, True, True, id="registry-gave-no-answer"),
+        pytest.param(False, False, STALE_DIGEST, None, False, id="not-our-build"),
+        pytest.param(False, False, "", None, False, id="no-digest-read"),
+        pytest.param(True, False, STALE_DIGEST, True, True, id="whitelist-on"),
+    ],
+)
+async def test_image_check_and_score_on_an_attested_node(
+    monkeypatch, no_registry_lookup_for_executor_build, whitelist, published, digest, passes, scores, rented
+):
+    monkeypatch.setattr(settings, "ENABLE_ATTESTATION_WHITELIST", whitelist)
+    no_registry_lookup_for_executor_build.return_value = published
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(
+            gpu_model="NVIDIA H200",
+            specs=specs(executor_digest=digest),
+            rented_data=rented_data() if rented else SimpleNamespace(executors={}),
+        ),
+        collateral_deposited=True,
+        tdx_attestation_passed=True,
+    )
+
+    result = await ExecutorImageCheck().run(context)
+    scored = context.model_copy(update=result.updates)
+
+    # as on any other node: a free one fails, a rented one keeps its rental and earns no incentive
+    assert result.passed is (rented if passes is None else passes)
+    # verifyx_ema_required: this context has no speed on record, which zeroes a free node whatever its image
+    assert (calculate_scores(scored, rented, verifyx_ema_required=False)[0] > 0) is scores
+
+
+@pytest.mark.asyncio
+async def test_an_unread_digest_on_an_attested_node_is_unverified_until_the_next_reading(
+    monkeypatch, no_registry_lookup_for_executor_build
+):
+    monkeypatch.setattr(settings, "ENABLE_ATTESTATION_WHITELIST", False)
+    monkeypatch.setattr(digest_service, "_executor_build_cache", {})
+    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
+
+    async def check(read: dict):
+        context = make_context(
+            config=build_context_config(executor_image_snapshot=policy()),
+            state=build_state(specs=read, rented_data=SimpleNamespace(executors={})),
+            tdx_attestation_passed=True,
+        )
+        return await ExecutorImageCheck().run(context)
+
+    unread = await check({"docker": {"containers": []}})
+    assert unread.passed is False
+    assert unread.event.event == Msg.UNVERIFIED.event
+    assert unread.event.remediation == Msg.UNVERIFIED.remediation
+    assert digest_service._executor_build_cache == {}
+
+    assert (await check(specs())).passed is True
 
 
 @pytest.mark.asyncio
