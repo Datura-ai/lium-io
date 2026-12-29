@@ -151,6 +151,9 @@ apt_install() {
     log=$(mktemp)
     if ! apt-get "$@" > "$log" 2>&1; then
         fail "apt-get $* failed:"
+        # one line for the outcome file: the first error and the line above it (a .deb's own script says why there),
+        # without the login a private mirror's address can hold
+        LAST_FAIL="apt-get $1: $(awk '/^(dpkg: error|E:)/ {print $0, "|", prev; exit} NF {prev = $0}' "$log" | sed 's#://[^/@ ]*@#://#g')"
         tail -n 20 "$log" | sed 's/^/      /'
         rm -f "$log"
         return 1
@@ -1384,25 +1387,38 @@ daemon_feature_off() {
 
 # The sysbox .deb's config script exits 1 when dockerd runs, daemon.json lacks bip / default-address-pools
 # (matched line by line, so the file must be indented) and any container exists, before its postinst runs.
-# Write the .deb's own subnets ($1 bip, $2 pool base) first, so the provider's containers stay; same overlap
-# rule as its postinst (Docker is restarted in step 5).
+# Write them first, so the provider's containers stay (Docker is restarted in step 5): the .deb's own subnets
+# ($1 bip, $2 pool base), or a free one where the host already has that network. Docker gives its networks
+# 172.18, 172.19, 172.20 … in turn, so a few compose projects are enough to take the .deb's.
+free_docker_subnet() {
+    # $1, or the same address in the highest free 172.x /16. $2: a subnet whose /16 is taken already
+    local gw subnet
+    gw=$(ip route | awk '/default/ {print $3; exit}')
+    for subnet in "$1" $(seq -f "172.%g.${1#*.*.}" 31 -1 16); do
+        [ "${subnet%.*.*}" != "${2%.*.*}" ] || continue
+        # the first address can leave by the default route while part of the /16 is local (AWS: 172.31.16.0/20)
+        if ip route get "${subnet%/*}" | grep -q "via $gw" && [ -z "$(ip route show root "${subnet%.*.*}.0.0/16")" ]; then
+            echo "$subnet"
+            return 0
+        fi
+    done
+    return 1
+}
+
 seed_sysbox_network_config() {
-    local file gw subnet
+    local file bip pool
     file=$(host_path /etc/docker/daemon.json)
     docker ps -a --format '{{.ID}}' 2>/dev/null | grep -q . || return 0
     [ -n "$1" ] && [ -n "$2" ] || { fail "Could not read sysbox's Docker subnets from its package."; return 1; }
     mkdir -p "$(dirname "$file")"
     [ -s "$file" ] || echo '{}' > "$file"
     if ! jq -e '(.bip // "") != "" and ((."default-address-pools" // []) | length) > 0' "$file" > /dev/null 2>&1; then
-        gw=$(ip route | awk '/default/ {print $3; exit}')
-        for subnet in "${1%/*}" "${2%/*}"; do
-            if ! ip route get "$subnet" | grep -q "via $gw"; then
-                fail "$subnet overlaps a local network: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
-                return 1
-            fi
-        done
+        if ! bip=$(free_docker_subnet "$1" "$2") || ! pool=$(free_docker_subnet "$2" "$bip"); then
+            fail "No free subnet for Docker: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
+            return 1
+        fi
     fi
-    jq --indent 4 --arg bip "$1" --arg pool "$2" 'if (.bip // "") == "" then .bip = $bip else . end
+    jq --indent 4 --arg bip "${bip:-}" --arg pool "${pool:-}" 'if (.bip // "") == "" then .bip = $bip else . end
         | if ((."default-address-pools" // []) | length) == 0 then ."default-address-pools" = [{"base": $pool, "size": 24}] else . end' \
         "$file" > "$file.tmp" && mv "$file.tmp" "$file" || { fail "Failed to update $file (invalid JSON?)."; return 1; }
     ok "Docker network settings for sysbox are in daemon.json (applied at the Docker restart below)."
