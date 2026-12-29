@@ -829,7 +829,7 @@ def _stopped_for_a_renters_create(held: JobResult) -> bool:
     return held.failure_reason_code == TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason
 
 
-def rental_state_unchanged(
+def kept_result_stands_in(
     held: JobResult,
     previous: JobResult | None,
     rental_at_start: RentedExecutor | None,
@@ -841,16 +841,16 @@ def rental_state_unchanged(
     after its start (RENTED_AFTER_START_REASONS: found during the check, or a renter's create it stopped for) saw a
     change. Anything else is withheld: never scored or paid.
     DAH-7343, the one exception: a run stopped for a renter's create on a node the snapshot has idle is scored as the
-    snapshot scores every other node, idle for the whole cycle, so the idle pass of the cycle before stands in. Not
-    for a rental the cycle-end read has as the provider's own: he can start a create on his own node.
+    snapshot scores every other node, idle for the whole cycle, so the idle pass of the cycle before stands in. Only
+    when the cycle-end read lists the rental and does not have it as the provider's own; else the run is withheld.
     `rental_at_start` / `rental_at_end` are the node's own rentals (rental_owned_by), None for none."""
     if previous is None or previous.rental_pod_ids is None:
         return False
     if _stopped_for_a_renters_create(held):
-        rented_by_the_provider = rental_at_end is not None and rental_at_end.self_rent
+        rented_by_another_party = rental_at_end is not None and not rental_at_end.self_rent
         return (
             rental_at_start is None
-            and not rented_by_the_provider
+            and rented_by_another_party
             and not previous.is_rented
             and not previous.rental_pod_ids
         )
@@ -881,9 +881,9 @@ async def carry_renter_gpu_reset_results(
 ) -> None:
     """DAH-4658: a held scrape (the renter's own GPU reset, an unconfirmed power tier, no task time) takes the node's
     last scored result, in place, scored as in the cycle it came from with this cycle's pay flags and a fresh ban
-    lookup. It carries only by `rental_state_unchanged`, on the cycle-start snapshot `rented_data` and the cycle-end
+    lookup. It carries only by `kept_result_stands_in`, on the cycle-start snapshot `rented_data` and the cycle-end
     read `rented_at_end`. With no end read (None: the backend gave none) a GPU-reset or power-tier hold still carries,
-    on the start snapshot: its own scrape ran inside that rental, and so does a create stop; a no-task-time or rented-during-check one does not. A kept result that fails the rule is
+    on the start snapshot: its own scrape ran inside that rental; a no-task-time or rented-during-check one does not. A kept result that fails the rule is
     dropped, and so is one a cycle saw rented after its start even when a read is missing: the rental state it was
     scored with is gone. A held result not carried is taken out by
     `withhold_renter_gpu_reset_verdicts`. The GPU-reset and power-tier holds carry a rented node only; a no-task-time
@@ -907,10 +907,8 @@ async def carry_renter_gpu_reset_results(
             if previous is None:
                 continue
             # a GPU-reset or power-tier hold carries a rented node only, on its start snapshot as before this change:
-            # its own scrape ran inside that rental. A no-task-time or rented-during-check cycle needs the end read;
-            # a create stop is scored on the start snapshot, so it does not
-            idle_for_the_cycle = _stopped_for_a_renters_create(held)
-            needs_end_read = held.failure_reason_code in CYCLE_END_READ_REASONS and not idle_for_the_cycle
+            # its own scrape ran inside that rental. A no-task-time or rented-during-check cycle needs the end read
+            needs_end_read = held.failure_reason_code in CYCLE_END_READ_REASONS
             if rentals_at_start is None or (rentals_at_end is None and needs_end_read):
                 # a rental state that cannot be read carries nothing; one the cycle saw change still drops the kept result
                 seen_rented = held.failure_reason_code in RENTED_AFTER_START_REASONS
@@ -927,11 +925,12 @@ async def carry_renter_gpu_reset_results(
                 if rentals_at_end is None
                 else rental_owned_by(rentals_at_end.get(uuid), miner_hotkey, info.address, info.port)
             )
-            if not rental_state_unchanged(held, previous, rental_at_start, rental_at_end):
+            if not kept_result_stands_in(held, previous, rental_at_start, rental_at_end):
                 if in_redis:
                     await _spend_kept_result(redis_service, miner_hotkey, held)
                 continue
             no_task_time = held.failure_reason_code in NO_TASK_TIME_REASONS
+            idle_for_the_cycle = _stopped_for_a_renters_create(held)
             carried_as_rented = rental_at_end is not None and not idle_for_the_cycle
             if not no_task_time and not idle_for_the_cycle and not carried_as_rented:
                 continue
@@ -944,6 +943,9 @@ async def carry_renter_gpu_reset_results(
                     "executor_info": held.executor_info,
                     "job_batch_id": held.job_batch_id,
                     "carried_for_renter_gpu_reset": True,
+                    # a create stop does not keep the miner active, carried or withheld
+                    "carried_for_rental_change": idle_for_the_cycle,
+                    "nvidia_driver_version": held.nvidia_driver_version or previous.nvidia_driver_version,
                     **{field: getattr(held, field) for field in _FRESH_PAY_FIELDS},
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held

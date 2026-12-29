@@ -61,7 +61,7 @@ class RentedMidCycleCheck:
     its own.
 
     The pod is still starting, so it is not judged here: the run takes the node's idle pass of the cycle before, or
-    is withheld when there is none (`executor_rollout.rental_state_unchanged`).
+    is withheld (`executor_rollout.kept_result_stands_in`).
     A test already running is not stopped: it is read again only before the next one starts.
     """
 

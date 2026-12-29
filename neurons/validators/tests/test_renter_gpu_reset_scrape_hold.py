@@ -750,17 +750,16 @@ def _stopped_for_a_renters_create(uuid: str):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rented_at_end", [{"pod-new": 8}, {}])
-async def test_a_run_stopped_for_a_renters_create_on_an_idle_node_keeps_its_idle_pass_once(rented_at_end):
-    """DAH-7343: idle in the cycle-start snapshot counts as idle for the cycle, whether the new rental still runs at
-    the cycle end or not. Once: the next stop with no pass between is withheld."""
+async def test_a_run_stopped_for_a_renters_create_on_an_idle_node_keeps_its_idle_pass_once():
+    """DAH-7343: idle in the cycle-start snapshot counts as idle for the cycle. Once: the next stop with no pass
+    between is withheld."""
     service = _redis_service()
     await remember_rented_scored_results({"5Miner": [_idle_scored("node-1")]}, service, job_block=PREV_BLOCK)
     held = _stopped_for_a_renters_create("node-1")
     job_results = {"5Miner": [held]}
 
     await carry_renter_gpu_reset_results(
-        job_results, service, set(), _listed(), {}, _listed(**rented_at_end), job_block=JOB_BLOCK
+        job_results, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK
     )
 
     [carried] = job_results["5Miner"]
@@ -768,28 +767,47 @@ async def test_a_run_stopped_for_a_renters_create_on_an_idle_node_keeps_its_idle
     assert carried.carried_for_renter_gpu_reset is True and carried.is_successful and carried.score == 1.0
     assert not carried.is_rented and not carried.rented_gpu_count
     assert carried.job_batch_id == held.job_batch_id
+    assert carried.carried_for_rental_change is True
     # the backend row is left as it is, as for every carried result
     assert specs_to_publish(job_results["5Miner"]) == []
     await remember_rented_scored_results(job_results, service, job_block=JOB_BLOCK)
     second = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
     await carry_renter_gpu_reset_results(
-        second, service, set(), _listed(), {}, _listed(**rented_at_end), job_block=JOB_BLOCK + settings.BLOCKS_FOR_JOB
+        second, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK + settings.BLOCKS_FOR_JOB
     )
     assert second["5Miner"][0].carried_for_renter_gpu_reset is False
 
 
 @pytest.mark.asyncio
-async def test_a_create_stop_keeps_its_idle_pass_when_the_cycle_end_read_gave_no_answer():
-    """The create stop is scored on the cycle-start snapshot, so a backend that does not answer at the cycle end
-    costs the node nothing."""
+@pytest.mark.parametrize("rented_at_end", [None, {}])
+async def test_a_create_stop_is_withheld_when_the_cycle_end_read_does_not_list_the_rental(rented_at_end):
     service = _redis_service()
     await remember_rented_scored_results({"5Miner": [_idle_scored("node-1")]}, service, job_block=PREV_BLOCK)
     job_results = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
 
-    await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, None, job_block=JOB_BLOCK)
+    at_end = None if rented_at_end is None else _listed(**rented_at_end)
+    await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, at_end, job_block=JOB_BLOCK)
 
-    [carried] = job_results["5Miner"]
-    assert carried.carried_for_renter_gpu_reset is True and not carried.is_rented
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("held_driver", "expected_driver"), [("590.1", "590.1"), ("", "580.1")])
+async def test_a_carried_create_stop_takes_the_driver_version_this_run_read(held_driver, expected_driver):
+    service = _redis_service()
+    idle_pass = _idle_scored("node-1")
+    idle_pass.nvidia_driver_version = "580.1"
+    await remember_rented_scored_results({"5Miner": [idle_pass]}, service, job_block=PREV_BLOCK)
+    held = _stopped_for_a_renters_create("node-1")
+    held.nvidia_driver_version = held_driver
+    job_results = {"5Miner": [held]}
+
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK
+    )
+
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is True
+    assert job_results["5Miner"][0].nvidia_driver_version == expected_driver
 
 
 @pytest.mark.asyncio
