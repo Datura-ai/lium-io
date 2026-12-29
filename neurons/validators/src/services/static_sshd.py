@@ -122,8 +122,8 @@ ENVIRONMENT_SCRIPT = (
     r"""printf '%s\n' 'export PATH="$(' "lium_path=$q$quoted$rest$q" """
     f"""'{MERGE_PATH_SCRIPT}; printf %s: "$PATH")"; PATH="${{PATH%:}}"' > "$f" || rm -f "$f"; }} 2>/dev/null; """
     'for new in "$new" "$image" "$old" /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; do '
-    """new="${new%"\n"}"; case "$new" in ""|*"\n"*|*"#"*) continue;; esac; [ "${#new}" -gt 1000 ] || break; done; """
-    r"""case "$new" in *\\|*\\[[:blank:]]) new="$new/";; esac; """  # the same folder, and no open backslash
+    """new="${new%"\n"}"; case "$new" in ""|*"\n"*|*"#"*) continue;; """
+    r"""*\\|*\\[[:blank:]]) new="$new/";; esac; [ "${#new}" -gt 1000 ] || break; done; """  # "/": no open backslash
     r"""if [ -n "$end$entry" ]; then { printf "$end"; [ -z "$entry" ] || printf 'x\n%s\n' "$entry"; } >> /etc/environment; fi; """
     r"""printf 'PATH=%s\n' "$new" >> /etc/environment; """
     f"if [ -f {IN_CONTAINER_DIR}/SHA256SUMS ]; then "

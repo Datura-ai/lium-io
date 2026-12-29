@@ -227,6 +227,9 @@ SYSTEM_FOLDERS = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     (f"PATH=/opt/{'l' * 1000}:/bin\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin"),
     (f"PATH=/opt/{'l' * 600}:/bin\n", f"/opt/{'m' * 600}:/bin", f"/opt/{'m' * 600}:/bin"),
     (f"PATH=/opt/{'l' * 1000}:/bin\n", f"/opt/{'m' * 1000}:/bin", SYSTEM_FOLDERS),
+    # the "/" behind a backslash counts too: 1,000 characters with it fit, 1,001 do not
+    ("", f"/bin:/opt/{'l' * 988}\\", f"/bin:/opt/{'l' * 988}\\/"),
+    ("", f"/bin:/opt/{'l' * 989}\\", SYSTEM_FOLDERS),
 ])
 def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, merged):
     etc = tmp_path / "etc"
