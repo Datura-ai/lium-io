@@ -191,6 +191,32 @@ def test_restore_missing_repository_never_initializes_it(
     assert all("init" not in command for command in commands)
 
 
+@pytest.mark.parametrize(("needed", "refused"), [(20 * 1024**3, True), (15 * 1024**3, False), (None, False)])
+def test_a_restore_outside_the_volume_is_refused_before_it_fills_the_targets_disk(
+    monkeypatch: pytest.MonkeyPatch, needed: int | None, refused: bool
+) -> None:
+    operation = StorageOperationSpec.from_mapping(
+        _operation_payload(action="restore", mode="container", requested_path="/data/new")
+    )
+    # this process stands in for the pod: /data/new is missing here, so the nearest folder that exists is measured
+    workspace = NamespaceWorkspace(os.getpid(), CONTAINER_ID, PurePosixPath("/data/new"))
+    runner = ResticStorageRunner(operation, workspace)
+    snapshot = {"id": SNAPSHOT_ID, **({"summary": {"total_bytes_processed": needed}} if needed else {})}
+    probe = SimpleNamespace(returncode=0, stdout=json.dumps([snapshot]), stderr="")
+    monkeypatch.setattr(runner, "_run_repository_command", lambda arguments: probe)
+    measured: list[Path] = []
+    space = SimpleNamespace(f_bavail=15 * 1024**2, f_frsize=1024)
+    monkeypatch.setattr("storage.restic.os.statvfs", lambda path: measured.append(path) or space)
+
+    if refused:
+        with pytest.raises(ResticOperationError, match="needs 20.0 GB, but /data/new has only 15.0 GB free"):
+            runner._require_repository_for_restore()
+    else:
+        runner._require_repository_for_restore()
+
+    assert measured[0].is_dir()
+
+
 class _RetryClock:
     def __init__(self) -> None:
         self.now: float = 0.0
