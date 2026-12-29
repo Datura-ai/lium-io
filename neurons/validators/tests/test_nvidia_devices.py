@@ -154,27 +154,17 @@ def _shared_nodes_on_fake_host(
     return [line.removeprefix(str(tmp_path)) for line in output.splitlines()]
 
 
-@pytest.mark.parametrize(
-    ("rates", "expected"),
-    [
-        (["200 Gb/sec (4X HDR)"], ["rdma_cm", "uverbs0"]),
-        (["2.5 Gb/sec (1X SDR)", "100 Gb/sec (4X EDR)"], ["rdma_cm", "uverbs0", "uverbs1"]),  # one link down
-        (["10 Gb/sec (1X FDR10)"], []),  # a plain network port
-        ([], []),
-    ],
-)
-def test_a_whole_host_gets_the_verbs_nodes_its_kernel_lists_and_none_of_a_slow_card(tmp_path, rates, expected):
+@pytest.mark.parametrize("verbs", [["uverbs0", "uverbs2"], []])
+def test_a_whole_host_gets_only_the_verbs_nodes_its_kernel_lists(tmp_path, verbs):
     (tmp_path / "dev" / "infiniband").mkdir(parents=True)
     for node in ("rdma_cm", "uverbs0", "uverbs1", "uverbs2"):  # copied into the executor when it started
         (tmp_path / "dev" / "infiniband" / node).touch()
-    for number, rate in enumerate(rates):
-        port = tmp_path / "sys/class/infiniband" / f"mlx5_{number}" / "ports/1"
-        port.mkdir(parents=True)
-        (port / "rate").write_text(f"{rate}\n")
-        (tmp_path / "sys/class/infiniband_verbs" / f"uverbs{number}").mkdir(parents=True)
+    for node in verbs:
+        (tmp_path / "sys/class/infiniband_verbs" / node).mkdir(parents=True)
 
     nodes = _shared_nodes_on_fake_host(tmp_path, switch_pci_addresses=[])
 
+    expected = ["rdma_cm", *verbs] if verbs else []
     assert [node for node in nodes if "infiniband" in node] == [f"/dev/infiniband/{name}" for name in expected]
 
 

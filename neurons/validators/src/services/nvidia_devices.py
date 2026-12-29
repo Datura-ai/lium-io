@@ -223,6 +223,7 @@ async def build_gpu_docker_config_for_executor(
     default_extra: dict | None = None,
     host_probe: PrerunHostProbe | None = None,
     whole_host: bool | None = None,
+    rdma: bool = True,
 ) -> GpuDockerConfig:
     """Resolve structured GPU Docker options for SDK container creation.
 
@@ -253,6 +254,8 @@ async def build_gpu_docker_config_for_executor(
         shared = await _query_shared_nodes(
             ssh_client, is_whole_host_rental=not is_partial_rental, host_probe=host_probe
         )
+        if not rdma:
+            shared = tuple(node for node in shared if not node.startswith("/dev/infiniband/"))
         return build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
     except Exception as exc:
         # 1a: the kernel-truth verdict (a rented UUID absent from procfs) otherwise dies as a bare
@@ -729,15 +732,10 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         'nvswitch_globs="/dev/nvidia-nvswitchctl /dev/nvidia-nvswitch[0-9]*"; '
     )
     # The verbs devices come from /sys, the host kernel's list: /dev here is a copy from when the executor started, and
-    # a node gone since then fails the create. A host whose fastest port is below 25 Gb/s gets none: that is its plain
-    # network card, no use for GPU traffic, and its uverbs number can change at a reboot, after which Docker could not
-    # start the container again.
+    # a node gone since then fails the create.
     rdma_prefix = (
-        'rdma_globs=""; '
-        'for r in /sys/class/infiniband/*/ports/*/rate; do n=$(cut -d" " -f1 "$r" 2>/dev/null); '
-        '[ "${n%%.*}" -ge 25 ] 2>/dev/null && rdma_globs="/dev/infiniband/rdma_cm"; done; '
-        '[ -n "$rdma_globs" ] && for v in /sys/class/infiniband_verbs/uverbs[0-9]*; do '
-        'rdma_globs="$rdma_globs /dev/infiniband/${v##*/}"; done; '
+        'rdma_globs=""; for v in /sys/class/infiniband_verbs/uverbs[0-9]*; do '
+        '[ -e "$v" ] && rdma_globs="${rdma_globs:-/dev/infiniband/rdma_cm} /dev/infiniband/${v##*/}"; done; '
     )
     cmd = (
         f"{nvswitch_prefix + rdma_prefix if is_whole_host_rental else ''}for p in {globs}; do "
@@ -764,7 +762,7 @@ async def _query_shared_nodes(
     all of them belong to the host as a whole, and forwarding them would hand a tenant
     control nodes of a GPU or a card another tenant is renting on the same box.
 
-    A whole-host rental gets the verbs devices of every host with a port of 25 Gb/s or more. It rode a separate
+    A whole-host rental gets the verbs devices unconditionally. It rode a separate
     ENABLE_RDMA_DEVICE_PASSTHROUGH switch while RDMA from inside a container was unproven; that
     switch has been on in prod since DAH-2571 and a multi-node cluster rental (DAH-2620) cannot
     work without the devices at all, so the second rubber-stamp is gone and the only gate left is

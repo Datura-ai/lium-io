@@ -350,6 +350,8 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
     ]
     assert [d.path_on_host for d in by_uuid.device_mounts] == expected
     assert [d.path_on_host for d in whole_node.device_mounts] == expected
+    default_job = await build_gpu_docker_config_for_executor(ssh, None, host_probe=probe, rdma=False)
+    assert [d.path_on_host for d in default_job.device_mounts] == [n for n in expected if "infiniband" not in n]
     assert _cmds(ssh) == []
 
 
@@ -386,6 +388,16 @@ async def test_create_container_without_an_encrypted_volume_probes_without_the_l
     svc.probe_prerun_host.assert_awaited_once()
     assert svc.probe_prerun_host.await_args.kwargs["with_label"] is False
     svc._image_has_encrypted_volume_label.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
+async def test_create_container_asks_for_rdma_devices_for_a_rental_only(svc_fixture, monkeypatch, kind):
+    from services import docker_service as ds
+
+    _wire(svc_fixture, monkeypatch, _deploy_ssh_client(), probe_result=_probe())
+    await _run_create_container(svc_fixture, _deploy_payload(workload_kind=kind))
+    assert ds.build_gpu_docker_config_for_executor.await_args.kwargs["rdma"] is (kind == WorkloadKind.CUSTOMER_RENTAL)
 
 
 def _wire(svc, monkeypatch, ssh_client, *, probe_result):
