@@ -235,17 +235,20 @@ async def test_the_same_cards_under_another_model_name_are_reset_once_then_verif
 @pytest.mark.asyncio
 async def test_cards_added_to_an_idle_node_are_reset_once_then_verified_under_the_same_node(context_factory):
     """Regression: an idle node with GPUs added failed every cycle until its provider added it again as a new node."""
+    from tests.test_rented_gpu_drop_check import _attest_ssh
+
     service = _redis_service()
     service.publish = AsyncMock()
     handler = ResultHandler(redis_service=service, dry_run=False)
     await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002")
     grown = "gpu-001,gpu-002,gpu-003,gpu-004"
+    ssh = _attest_ssh([{"uuid": u, "cert_rc": 3} for u in grown.split(",")])
 
-    ok, _, record = await _cycle(service, handler, context_factory, uuids=grown)
+    ok, _, record = await _cycle(service, handler, context_factory, uuids=grown, ssh=ssh)
     assert ok is False and record["uuids"] == "gpu-001,gpu-002" and record["spec"].endswith(":4")
 
     for count in (1, 2):
-        ok, _, record = await _cycle(service, handler, context_factory, uuids=grown)
+        ok, _, record = await _cycle(service, handler, context_factory, uuids=grown, ssh=ssh)
         assert ok is True and record["uuids"] == grown and record["count"] == count
     assert service.publish.await_count == 1  # one reset for the whole change
 

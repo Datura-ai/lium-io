@@ -268,6 +268,31 @@ async def test_only_a_clean_live_scrape_binds_the_gpu_removal_confirmation(conte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cycles",
+    [
+        pytest.param([(4, 3), (4, 4)], id="back-before-the-re-anchor"),
+        pytest.param([(4, 3), (3, 3), (3, 4)], id="back-after-the-re-anchor"),
+        pytest.param([(4, 4)], id="back-before-any-cycle-saw-them-gone"),
+        pytest.param([(4, 2), (4, 3)], id="one-of-two-back"),
+    ],
+)
+async def test_a_gpu_removal_confirmation_ends_once_cards_are_back(context_factory, cycles):
+    """Regression: the provider's word for one removal excused the same cards dropping out again for six hours."""
+    redis = FakeRedis()
+    key = f"gpu_set:taken_out:{default_executor().uuid}"
+    redis.store[key] = "1"
+    for anchored, listed in cycles:  # how many cards the node is anchored with, and how many it lists
+        await _cycle(context_factory, redis, pods=(), anchor=UUIDS[:anchored], listed=UUIDS[:listed], count=listed)
+    assert key not in redis.store
+
+    again = min(listed for _, listed in cycles) if len(cycles) > 1 else 3
+    dropped = _ctx(context_factory, redis, pods=(), listed=UUIDS[:again], count=again)
+    assert _hidden(await GpuLossHoldCheck().run(dropped))
+    assert not (await GpuFingerprintCheck().run(dropped)).passed
+
+
+@pytest.mark.asyncio
 async def test_a_dropout_keeps_the_node_hidden_while_cards_are_missing_with_no_timer(context_factory):
     """Regression: a node hidden for a fixed window, or listed again because a window ran out while a card was
     still missing."""

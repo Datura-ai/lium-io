@@ -36,31 +36,40 @@ def cards_added(anchor: list[str], current: list[str]) -> bool:
 
 async def cards_taken_out(ctx: Context, anchor: list[str], current: list[str]) -> bool:
     """An idle node lists only some of its anchored cards and its provider said in the portal that the rest were taken
-    out. Without that word a missing card is a dropout. A card put back later is an added one (`cards_added`)."""
-    if not current or not set(current) < set(anchor) or has_live_rental(ctx):
+    out. Without that word a missing card is a dropout. A card put back later is an added one (`cards_added`).
+    One word covers one removal: it ends once a card it covered, or the whole anchored set, is listed."""
+    if not anchor or not current:
         return False
     from .rented_gpu_drop import judge_rented_gpus
 
     # the loss hold's own judgement of the scrape: a set it rejects never takes the provider's word
-    if judge_rented_gpus(
+    is_removal = set(current) < set(anchor) and not has_live_rental(ctx) and not judge_rented_gpus(
         rented_gpu_count=None,
         anchor_uuids=[],
         nvml_count=ctx.state.gpu_count or 0,
         listed_uuids=current,
         listed_count=len(current),
         scrape_error=(ctx.state.specs or {}).get("gpu_scrape_error"),
-    ):
-        return False
+    )
     key = f"{GPUS_TAKEN_OUT_PREFIX}:{ctx.executor.uuid}"
     left = ",".join(current)
     try:
         approval = await ctx.services.redis.get(key)
-        if approval in ("1", b"1"):
+        approval = approval.decode() if isinstance(approval, bytes) else approval
+        if not approval:
+            return False
+        if set(anchor) <= set(current) or (approval != "1" and set(current) - set(approval.split(","))):
+            if not settings.DRY_RUN:
+                await ctx.services.redis.delete(key)
+            return False
+        if not is_removal:
+            return False
+        if approval == "1":
             # the provider's word covers the first clean smaller set seen live, through the reset and re-anchor
             if not settings.DRY_RUN:
                 await ctx.services.redis.write_atomically(RedisWrites().set(key, left, keepttl=True))
             return True
-        return approval in (left, left.encode())
+        return approval == left
     except (RedisError, OSError):
         logger.warning("Redis unavailable: missing GPUs judged as a dropout", exc_info=True, extra=ctx.default_extra)
         return False
@@ -168,7 +177,12 @@ class GpuFingerprintCheck:
 
         if (
             full_set_changed(anchor, current)
-            or (cards_added(anchor, current) and not has_live_rental(ctx) and _same_model(ctx))
+            or (
+                cards_added(anchor, current)
+                and not has_live_rental(ctx)
+                and _same_model(ctx)
+                and not await new_cards_withheld(ctx)
+            )
             or await cards_taken_out(ctx, anchor, current)
         ):
             prev_spec = verified.get("spec") or ""

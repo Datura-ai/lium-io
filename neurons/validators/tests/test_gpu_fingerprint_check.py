@@ -35,6 +35,8 @@ def _live_rental() -> RentedExecutorsResponse:
 
 
 def _ctx(context_factory, *, prev_uuids: str, current_uuids: str, anchor_broken: bool = False, rented=None):
+    from tests.test_rented_gpu_drop_check import _attest_ssh
+
     verified = {"uuids": prev_uuids} if prev_uuids else {}
     if anchor_broken:
         verified["anchor_broken"] = True
@@ -43,6 +45,7 @@ def _ctx(context_factory, *, prev_uuids: str, current_uuids: str, anchor_broken:
         config=build_context_config(),
         state=build_state(gpu_uuids=current_uuids, rented_data=rented),
         verified=verified,
+        ssh=_attest_ssh([{"uuid": u, "cert_rc": 3} for u in current_uuids.split(",") if u]),
     )
 
 
@@ -214,13 +217,14 @@ ADDED = "GPU-7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b"
 SECOND = "GPU-8f9a0b1c-2d3e-4f4a-8b5c-6d7e8f9a0b1c"
 
 
-async def _partial_swap(context_factory, added, redis=None, enforce=False, prev=f"{KEPT},{GONE}", current=None):
+async def _partial_swap(
+    context_factory, added, redis=None, enforce=False, prev=f"{KEPT},{GONE}", current=None, is_rented=True
+):
     # by default one anchored card kept, one gone, and one more card than anchored: not a full set change
     current = current or f"{KEPT},{added},{SECOND}"
-    from tests.test_rented_gpu_drop_check import _attest_ssh
-
-    ctx = _ctx(context_factory, prev_uuids=prev, current_uuids=current, rented=_live_rental())
-    ctx = ctx.model_copy(update={"ssh": _attest_ssh([{"uuid": u, "cert_rc": 3} for u in current.split(",")])})
+    ctx = _ctx(
+        context_factory, prev_uuids=prev, current_uuids=current, rented=_live_rental() if is_rented else None
+    )
     if redis is not None:
         ctx = ctx.model_copy(update={"services": build_services(redis=redis)})
     with patch("neurons.validators.src.services.task.checks.gpu_attestation_identity.settings") as s:
@@ -283,15 +287,16 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
 @pytest.mark.parametrize("also_added", [None, SECOND], ids=["only-the-held-card", "and-a-card-not-held"])
+@pytest.mark.parametrize("is_rented", [False, True], ids=["idle", "rented"])
 async def test_an_added_card_another_nodes_anchor_holds_fails_the_node_in_every_mode(
-    context_factory, enforce, also_added
+    context_factory, enforce, also_added, is_rented
 ):
     from tests.helpers import FakeRedis
 
     redis = FakeRedis()
     await _hold(redis, "miner-hotkey:executor-999", ADDED)
     current = ",".join([KEPT, GONE, ADDED, *([also_added] if also_added else [])])
-    result = await _partial_swap(context_factory, ADDED, redis, enforce, current=current)
+    result = await _partial_swap(context_factory, ADDED, redis, enforce, current=current, is_rented=is_rented)
     seen = result.event.what_we_saw
     # never named to the backend and never anchored, in any mode
     assert ADDED not in seen["current"] and not result.updates.get("gpu_reanchor")
