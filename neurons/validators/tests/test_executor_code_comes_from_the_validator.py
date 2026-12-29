@@ -55,6 +55,7 @@ def node(tmp_path, monkeypatch):
     (payloads / "gpus_utility.py").write_text(_marker_script(tmp_path / "VALIDATOR_MONITOR", sleep=True))
     (payloads / "services" / "disk_space.py").write_text("")
     (payloads / "services" / "pull_lock.py").write_text("")
+    (payloads / "services" / "dial.py").write_text("")
     (payloads / "inspector_executor.py").write_text(_marker_script(tmp_path / "VALIDATOR_INSPECTOR"))
     (payloads / "verifyx_executor.py").write_text(_marker_script(tmp_path / "VALIDATOR_VERIFYX"))
     (payloads / "decrypt_challenge.py").write_text(_marker_script(tmp_path / "VALIDATOR_MATRIX"))
@@ -269,9 +270,42 @@ async def test_two_overlapping_checks_start_one_monitor(node):
 
 
 async def test_a_monitor_that_does_not_stay_up_is_not_reported_started(node):
-    (executor_payload.PAYLOAD_DIR / "gpus_utility.py").write_text("import sys; sys.exit(1)\n")
+    (executor_payload.PAYLOAD_DIR / "gpus_utility.py").write_text("import sys; sys.exit('no module named x')\n")
     result = await StartGPUMonitorCheck().run(_ctx(node, LocalRunner(node.tmp)))
     assert not result.passed and result.event.reason_code == "MONITOR_START_FAILED"
+    # the child's own error and the step it failed at reach the event, not a bare exit 1
+    stderr = result.event.what_we_saw["stderr"]
+    assert "no module named x" in stderr and "monitor start failed at: monitor exited at start" in stderr
+
+
+async def test_a_lock_that_cannot_be_taken_fails_naming_the_lock_step(node, monkeypatch):
+    monkeypatch.setattr(executor_payload, "SERVICE_DIR_PARENT", str(node.tmp / "missing-dir"))
+    result = await StartGPUMonitorCheck().run(_ctx(node, LocalRunner(node.tmp)))
+    assert not result.passed and "monitor start failed at: lock" in result.event.what_we_saw["stderr"]
+
+
+def _local_imports(path: Path) -> set[str]:
+    """The executor-source files `path` imports (an `import x.y` / `from x.y import z` naming a file under
+    EXECUTOR_SOURCES), relative to it."""
+    found = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        modules = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            modules = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
+        for module in modules:
+            rel = module.replace(".", "/") + ".py"
+            if (EXECUTOR_SOURCES / rel).is_file():
+                found.add(rel)
+    return found
+
+
+@pytest.mark.parametrize("files", [executor_payload.GPU_MONITOR, executor_payload.INSPECTOR, executor_payload.VERIFYX,
+                                   executor_payload.MATRIX, executor_payload.STORAGE])
+def test_every_payload_ships_the_executor_modules_it_imports(files):
+    # DAH-8506: gpus_utility.py imported services.dial (DAH-7133) the payload did not ship; the monitor died on import
+    # on every executor while the start check reported a bare exit 1
+    for name in files:
+        assert _local_imports(EXECUTOR_SOURCES / name) <= set(files), name
 
 
 async def test_a_failed_or_timed_out_check_is_not_taken_for_no_monitor(node):

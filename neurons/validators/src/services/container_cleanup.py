@@ -287,13 +287,17 @@ def _bound_pod_id_label(container_name: str, label: str) -> str:
     return label if label == container_name else ""
 
 
-# The machine scrape's two capability checks (machine_scrape.run_capability_check), named since DAH-5192.
-# Only the exact name it gives counts: a provider's lookalike name, or an unnamed executor-image
-# diagnostic of theirs, is never removed. Only never-started (Created) ones go: a running one is a check
-# in progress.
-CAPABILITY_CHECK_NAME = re.compile(r"^lium_capability_check_[0-9]+_[0-9a-f]{6}$")
+# The checks of machine_scrape (6 hex digits at the end) and of liumd (the time in nanoseconds: 16 hex or 19
+# decimal digits). A slow Docker can leave one behind that never started.
+# Only the exact name counts: a provider's lookalike name, or an unnamed executor-image diagnostic of
+# theirs, is never removed. Only never-started (Created) ones go: a running one is a check in progress.
+CHECK_NAME = re.compile(
+    r"^lium_(capability_check|storage_check|egress_probe)_[0-9]+_([0-9a-f]{6}|[0-9a-f]{16}|[0-9]{19})$"
+)
+# Docker's own age text, "About an hour ago" and older: a younger one may be a check about to start.
+CHECK_IS_OLD = re.compile(r"\b(hour|day|week|month|year)s? ago$")
 FULL_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
-LIST_CREATED_CONTAINERS = "/usr/bin/docker ps -a --no-trunc --filter status=created --format '{{.ID}} {{.Names}}'"
+LIST_CREATED_CONTAINERS = "/usr/bin/docker ps -a --no-trunc --filter status=created --format '{{.ID}} {{.Names}} {{.RunningFor}}'"
 # by the name helper_container_name gives as well: a renter's image can carry the label, and its container is not ours
 FINISHED_HELPER_FILTERS = (
     f"--filter label={WRAPPER_LABEL} --filter 'name=^/?lium-storage-[0-9a-f]{{8}}-[0-9a-f]{{3}}$' --filter status=exited"
@@ -331,7 +335,7 @@ _SNAPSHOT_SECTIONS = {
     ),
     "CREATED": (
         LIST_CREATED_CONTAINERS,
-        "/usr/bin/docker ps -a --no-trunc --filter status=created --format 'CREATED\\t{{.ID}} {{.Names}}'",
+        "/usr/bin/docker ps -a --no-trunc --filter status=created --format 'CREATED\\t{{.ID}} {{.Names}} {{.RunningFor}}'",
     ),
     "VOL": (LIST_VOLUME_NAMES, "/usr/bin/docker volume ls --format 'VOL\\t{{.Name}}'"),
     "FILLER": (
@@ -422,9 +426,12 @@ def _age_minutes(now: Optional[int], created_at) -> Optional[float]:
 def never_started_check_containers(listing: str) -> list[str]:
     return [
         fields[0]
-        for fields in (line.split() for line in listing.splitlines())
+        for fields in (line.split(maxsplit=2) for line in listing.splitlines())
         # the id is node output that goes into `docker rm`: only a full container id is accepted
-        if len(fields) == 2 and CAPABILITY_CHECK_NAME.match(fields[1]) and FULL_CONTAINER_ID.fullmatch(fields[0])
+        if len(fields) == 3
+        and CHECK_NAME.match(fields[1])
+        and CHECK_IS_OLD.search(fields[2])
+        and FULL_CONTAINER_ID.fullmatch(fields[0])
     ]
 
 
@@ -644,7 +651,7 @@ class ContainerCleanup:
             if not ids or self.dry_run:
                 return 0
             await ssh_client.run(f"/usr/bin/docker rm -f {' '.join(ids)} >/dev/null 2>&1 || true")
-            logger.info(_m(f"Removed {len(ids)} never-started capability check container(s)", extra=extra))
+            logger.info(_m(f"Removed {len(ids)} never-started check container(s)", extra=extra))
             return len(ids)
         except Exception as e:
             logger.warning(_m("Never-started check container removal failed", extra=extra | {"error": str(e)}))

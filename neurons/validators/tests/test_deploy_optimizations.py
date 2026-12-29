@@ -27,6 +27,8 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import (
     ContainerCreated,
     ContainerCreateRequest,
+    CustomOptions,
+    FailedContainerRequest,
     PayloadPortMapping,
 )
 from services.docker_service import DockerService
@@ -739,3 +741,39 @@ async def test_an_engy_filler_keeps_the_keys_and_sshd_bootstrap_while_the_flag_i
     assert _wrote_authorized_keys(svc)
     svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
     svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys, ssh_started, startup_commands, kept",
+    [
+        (["ssh-ed25519 test-key"], True, None, True),
+        (["ssh-ed25519 test-key"], False, None, False),
+        (["ssh-ed25519 test-key"], False, "vllm serve some/model", True),
+        ([], True, "vllm serve some/model", True),
+        ([], True, None, False),
+    ],
+    ids=["reached over SSH", "SSH failed too", "SSH failed, serves by itself", "serves by itself", "no key"],
+)
+async def test_a_failed_jupyter_install_ends_only_a_pod_nobody_can_reach(
+    svc, monkeypatch, keys, ssh_started, startup_commands, kept
+):
+    _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.return_value = ssh_started
+    monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
+    monkeypatch.setattr(
+        svc, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001), (8888, 20002, 20002)], (8888, 20002)))
+    )
+    svc.run_jupyter.side_effect = Exception("Could not install packages: pypi.org read timed out")
+
+    result = await _run(
+        svc,
+        _payload(
+            user_public_keys=keys, enable_jupyter=True, custom_options=CustomOptions(startup_commands=startup_commands)
+        ),
+    )
+
+    if kept:
+        assert isinstance(result, ContainerCreated) and result.jupyter_url is None
+    else:
+        assert isinstance(result, FailedContainerRequest) and result.failure_step == "jupyter_setup"
