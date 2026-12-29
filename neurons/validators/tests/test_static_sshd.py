@@ -230,11 +230,16 @@ SYSTEM_FOLDERS = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     # the "/" behind a backslash counts too: 1,000 characters with it fit, 1,001 do not
     ("", f"/bin:/opt/{'l' * 988}\\", f"/bin:/opt/{'l' * 988}\\/"),
     ("", f"/bin:/opt/{'l' * 989}\\", SYSTEM_FOLDERS),
+    # an open last line is ended first, so it does not swallow the PATH; behind the "|": what the script adds for that
+    ("PATH=/bin:/opt/tool/bin\nFOO=bar|\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    # pam_env joins the x to the open line; the whole one after it wins
+    ("PATH=/bin:/opt/tool/bin\nFOO=bar\\\n|x\nFOO=bar\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    ("PATH=/bin:/opt/tool/bin\nFOO=bar\\|\nx\nFOO=bar\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
 ])
 def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, merged):
     etc = tmp_path / "etc"
     etc.mkdir()
-    (etc / "environment").write_text(lines)
+    (etc / "environment").write_text(lines.split("|")[0])
     script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
               .replace("/etc/", f"{etc}/"))
 
@@ -242,60 +247,22 @@ def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, 
                             env={"PATH": image})
 
     assert (result.returncode, result.stderr) == (0, b"")
-    assert (etc / "environment").read_text() == f"{lines}PATH={merged}\nHF_TOKEN=x\n"
+    assert (etc / "environment").read_text() == f"{lines.replace('|', '')}PATH={merged}\nHF_TOKEN=x\n"
     login = subprocess.run(["sh", "-c", f'PATH=":/bin"; . {etc}/profile.d/00-lium-path.sh; printf "%s" "$PATH"'],
                            capture_output=True, text=True, timeout=30)
     assert (login.stdout, login.stderr) == (f"{image}:", "")
 
 
-@pytest.mark.parametrize("last, ended", [
-    ("FOO=bar", "\n"),
-    ("FOO=bar\\\n", "x\nFOO=bar\n"),  # pam_env joins the x to the open line; the whole one after it wins
-    ("FOO=bar\\", "\nx\nFOO=bar\n"),
-])
-def test_an_open_last_line_does_not_swallow_the_path(tmp_path, last, ended):
-    etc = tmp_path / "etc"
-    etc.mkdir()
-    (etc / "environment").write_text(f"PATH=/bin:/opt/tool/bin\n{last}")
-    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
-              .replace("/etc/", f"{etc}/"))
-
-    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
-                            env={"PATH": "/opt/conda/bin:/bin"})
-
-    assert (result.returncode, result.stderr) == (0, b"")
-    assert (etc / "environment").read_text() == (
-        f"PATH=/bin:/opt/tool/bin\n{last}{ended}PATH=/opt/conda/bin:/bin:/opt/tool/bin\nHF_TOKEN=x\n"
-    )
-
-
-@pytest.mark.parametrize("image, path", [("/opt/new/bin:/bin", "/opt/new/bin:/bin"), ("/opt/new\n:/bin", SYSTEM_FOLDERS)])
-def test_the_volume_never_keeps_an_earlier_images_path(tmp_path, image, path):
-    stamp_dir, etc, root_ssh = tmp_path / "opt", tmp_path / "etc", tmp_path / "root" / ".ssh"
-    for folder in (stamp_dir, etc, root_ssh):
-        folder.mkdir(parents=True)
-    (stamp_dir / "SHA256SUMS").write_text("sums\n")
-    earlier = "PATH=/opt/old/bin:/bin\nMINE=1"  # the renter's own line, without its newline
-    (root_ssh / "environment").write_text(earlier)
-    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
-              .replace("/etc/", f"{etc}/").replace("/root/.ssh", str(root_ssh)))
-
-    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
-                            env={"PATH": image})
-
-    assert (result.returncode, result.stderr) == (0, b"")
-    assert (root_ssh / "environment").read_text() == f"{earlier}\nPATH={path}\nHF_TOKEN=x\n"  # sshd takes the last
-
-
-@pytest.mark.parametrize("image", ["/bin", "/bin:/opt/nl\n"])
-@pytest.mark.parametrize("lines, last, path_line", [(998, "V=x\n", True), (998, "V=x", True),
+@pytest.mark.parametrize("image, path", [("/opt/new/bin:/bin", "/opt/new/bin:/bin"),
+                                         ("/opt/new\n:/bin", SYSTEM_FOLDERS), ("/bin:/opt/nl\n", "/bin:/opt/nl")])
+@pytest.mark.parametrize("lines, last, path_line", [(2, "V=x", True), (998, "V=x\n", True), (998, "V=x", True),
                                                     (999, "V=x\n", False), (999, "V=x", False)])
-def test_the_path_line_never_takes_the_volumes_file_over_sshds_1000_lines(tmp_path, lines, last, path_line, image):
+def test_the_volume_gets_our_path_last_and_never_over_sshds_1000_lines(tmp_path, lines, last, path_line, image, path):
     stamp_dir, etc, root_ssh = tmp_path / "opt", tmp_path / "etc", tmp_path / "root" / ".ssh"
     for folder in (stamp_dir, etc, root_ssh):
         folder.mkdir(parents=True)
     (stamp_dir / "SHA256SUMS").write_text("sums\n")
-    earlier = "V=x\n" * (lines - 1)
+    earlier = "PATH=/opt/old/bin:/bin\n" + "V=x\n" * (lines - 2)  # an earlier image's PATH: sshd takes the last one
     (root_ssh / "environment").write_text(f"{earlier}{last}")
     script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
               .replace("/etc/", f"{etc}/").replace("/root/.ssh", str(root_ssh)))
@@ -304,7 +271,7 @@ def test_the_path_line_never_takes_the_volumes_file_over_sshds_1000_lines(tmp_pa
                             env={"PATH": image})
 
     assert (result.returncode, result.stderr) == (0, b"")
-    path = f"PATH={image.strip()}\n"
+    path = f"PATH={path}\n"
     assert (root_ssh / "environment").read_text() == f"{earlier}V=x\n{path if path_line else ''}HF_TOKEN=x\n"
     assert (etc / "environment").read_text() == f"{path}HF_TOKEN=x\n"
 
