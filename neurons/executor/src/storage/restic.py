@@ -496,6 +496,18 @@ class ResticStorageRunner:
     def _raise_if_cancellation_requested(self) -> None:
         if self._events.cancellation_requested:
             raise StorageOperationCancelled("storage operation cancellation requested")
+        self._raise_if_pod_gone()
+
+    def _raise_if_pod_gone(self) -> None:
+        """restic would go on for 15 minutes and more in the network of a pod that is gone"""
+        if not isinstance(self._workspace, NamespaceWorkspace):
+            return
+        try:
+            cgroup = Path("/proc", str(self._workspace.pid), "cgroup").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            cgroup = ""
+        if self._workspace.container_id not in cgroup:  # the PID can belong to another process by now
+            raise ResticOperationError("the pod stopped or was removed before the operation finished")
 
     def _log_transient_repository_failure(
         self,
@@ -793,6 +805,7 @@ class ResticStorageRunner:
 
     def _cancel_if_requested(self, process: subprocess.Popen[str]) -> None:
         if not self._events.cancellation_requested:
+            self._raise_if_pod_gone()  # the caller stops restic
             return
         self._terminate_process(process)
         raise StorageOperationCancelled("storage operation cancellation requested")

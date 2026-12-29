@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -2281,6 +2282,27 @@ def test_only_a_backup_outside_the_volume_stays_on_one_file_system(
     # both paths can read /workspace: the other mode's snapshot must not be the parent
     host = commands[0][commands[0].index("--host") + 1]
     assert host == f"lium-pod-{runner._operation.pod_id}{'-container' if one_file_system else ''}"
+
+
+@pytest.mark.parametrize("step", ["_backup", "_ensure_repository_for_backup"])
+def test_an_operation_ends_soon_after_its_pod_is_gone(monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    pod = subprocess.Popen(["sleep", "60"])
+    container_id = Path(f"/proc/{pod.pid}/cgroup").read_text()  # whatever its cgroup says stands in for the ID in it
+    runner = ResticStorageRunner(
+        StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/")),
+        NamespaceWorkspace(pod.pid, container_id, PurePosixPath("/")),
+    )
+    restic_that_retries = ["sleep", "20"]
+    monkeypatch.setattr(runner, "_restic_command", lambda arguments: restic_that_retries)
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda arguments, working_directory: restic_that_retries)
+    ends = threading.Timer(1.5, lambda: (pod.kill(), pod.wait()))
+    ends.start()
+    started = time.monotonic()
+
+    with pytest.raises(ResticOperationError, match="the pod stopped or was removed"):
+        getattr(runner, step)()
+
+    assert 1.5 <= time.monotonic() - started < 10
 
 
 @pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])
