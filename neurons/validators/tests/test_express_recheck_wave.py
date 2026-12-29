@@ -187,6 +187,30 @@ async def test_a_recheck_that_ended_between_two_waves_is_published_and_the_next_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wave_is_open", [False, True])
+async def test_a_mount_only_check_publishes_nothing_and_is_asked_once_per_window(stand, wave_is_open: bool) -> None:
+    """DAH-9195: the renter's refund for the outage is the same with and without the early check."""
+    node = str(uuid4())
+    recheck = stand(node)
+    redis_service = recheck.harness.redis_service
+    await redis_service.mark_executors_validated([node])
+    if wave_is_open:
+        recheck.service.wave_results.open(WAVE_BATCH, NOTHING_RENTED)
+    assert await redis_service.request_executor_recheck_once(node, 1800, mount_only=True)
+    assert await recheck.harness.lane.tick() == 1
+    await recheck.until_checks_started(1)
+    recheck.checks[0].finish(passed=True)
+    await recheck.settle_express()
+
+    recheck.service.spec_publisher.redis_service.publish.assert_not_awaited()
+    assert not recheck.service.wave_results.has_check(NodeOfMiner.of("miner-a", node))
+    assert await redis_service.get_executor_recheck_requests() == set()
+    assert not await redis_service.request_executor_recheck_once(node, 1800, mount_only=True)
+    assert await redis_service.request_executor_recheck_once(node, 1800)  # another caller's window is its own
+    assert not await redis_service.is_mount_only_recheck(node)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("passed", [True, False])
 async def test_a_recheck_that_crosses_the_wave_start_is_the_waves_check_of_the_node(stand, passed: bool) -> None:
     node = str(uuid4())

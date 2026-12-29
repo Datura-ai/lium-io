@@ -14,7 +14,9 @@ in the tick waits for the next one.
 A tick whose fleet is not ok is our own outage and changes nothing.
 
 DAH-9195: when the banner of a pod reported ``unreachable`` comes back, its node's check is queued for
-the express lane (core/express_lane.py). After a server restart Docker starts the pod's container by
+the express lane (core/express_lane.py), at most once in POD_BACK_RECHECK_SECONDS per node. It only
+mounts: the lane publishes nothing of it, so the cycle's verdict and the renter's refund are as without it.
+After a server restart Docker starts the pod's container by
 itself, without its volume, and only the node's check mounts it: until then the renter sees an empty
 /root, and the cycle's own check can be 15 min away.
 
@@ -58,6 +60,8 @@ RETRY_REPORTS_RESERVE_SECONDS = 5
 REPORT_CONCURRENCY = 5
 # for the full rented list (2 to 8 s) and the requests; what does not fit goes again next tick
 RECHECK_REQUESTS_DEADLINE_SECONDS = 15
+# a flapping node asks for one check in this long
+POD_BACK_RECHECK_SECONDS = 30 * 60
 
 
 @dataclass
@@ -233,9 +237,8 @@ class RentedPodWatch:
         return reports, misses
 
     async def _request_rechecks(self) -> None:
-        """Queues the check of each node a pod came back on, once per node. What was not queued goes again
-        next tick. A pod back in a later tick queues its node again, also while the first check runs: that
-        check can have passed the mounts before this pod's container was up."""
+        """Queues the check of each node a pod came back on, once per node and window. What could not be queued
+        goes again next tick; a pod back inside its node's window waits for the cycle's check."""
         if not self._checks_owed:
             return
         try:
@@ -248,8 +251,10 @@ class RentedPodWatch:
                     back = self._checks_owed & {pod.pod_id for pod in executor.pods}
                     if back:
                         node, requested_at = str(uuid).lower(), datetime.now(UTC)
-                        await self.redis_service.request_executor_recheck(node)
-                        self.check_requests.open(node, CheckRequestReason.POD_BACK_ONLINE, requested_at)
+                        if await self.redis_service.request_executor_recheck_once(
+                            node, POD_BACK_RECHECK_SECONDS, mount_only=True
+                        ):
+                            self.check_requests.open(node, CheckRequestReason.POD_BACK_ONLINE, requested_at)
                         self._checks_owed -= back
                 self._checks_owed.clear()  # the rest are no longer rented
         except Exception as exc:  # the reports still go out

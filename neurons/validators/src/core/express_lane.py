@@ -182,6 +182,8 @@ class _Pending:
     requested: bool = False
     # The request generation this run started from; ending it leaves a newer request queued (review 4510532999).
     recheck_generation: int | None = None
+    # DAH-9195: the request only wants the pod's volume mounted
+    mount_only: bool = False
 
 
 class _LaneOwnedNodes:
@@ -329,6 +331,8 @@ class ExpressLane:
                 pending.recheck_generation = await self.redis_service.get_executor_recheck_generation(
                     pending.executor.id
                 )
+            # read after the generation: a publishing request landing in between then stays queued
+            pending.mount_only = pending.requested and await self.redis_service.is_mount_only_recheck(pending.executor.id)
             pending.is_first_pass = pending.executor.id not in validated and not self._is_checked_by_wave(pending)
         if not chosen:
             return 0
@@ -800,6 +804,13 @@ class ExpressLane:
         """
         executor_id = pending.executor.id
         result = results[0]
+        if pending.mount_only and not pending.is_first_pass:
+            # DAH-9195: the check has mounted the volume. Any report of it under the cycle's id, also between two
+            # waves, could change the renter's refund for the outage, so none goes out.
+            logger.info(_m("[express] Mount-only check done, nothing published", extra=get_extra_info(extra)))
+            with suppress(Exception):
+                await self._end_recheck(pending)
+            return
         if not (result.score > 0 or result.job_score > 0) or result.session_lost_in_port_check:
             # An earlier pass in this batch must not keep the fallback off (review 4558893416).
             self.miner_service.spec_publisher.express_published.pop(executor_id.lower(), None)

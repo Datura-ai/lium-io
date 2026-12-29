@@ -110,10 +110,14 @@ class FakeRedis:
         self.rechecks: list[str] = []
         self.records: list[dict] = []
 
-    async def request_executor_recheck(self, executor_id):
+    async def request_executor_recheck_once(self, executor_id, ttl_seconds, *, mount_only):
         if self.down:
             raise ConnectionError("redis is down")
+        assert mount_only and ttl_seconds == 30 * 60
+        if executor_id in self.rechecks:  # its window outlasts the test
+            return False
         self.rechecks.append(executor_id)
+        return True
 
     async def hsetnx(self, _key, _field, value):
         self.records.append(json.loads(value))
@@ -658,7 +662,7 @@ async def test_pods_back_after_an_outage_queue_one_check_of_their_node(first_ans
 
 
 @pytest.mark.asyncio
-async def test_a_pod_back_in_a_later_tick_queues_its_node_again():
+async def test_a_pod_back_later_inside_the_window_queues_no_second_check():
     backend, probe = FakeBackend(_rented(p1="RUNNING", p2="RUNNING")), FakeProbe()
     watch = await _answered(backend, probe, "p1", "p2")
     probe.results = {"p1": PodSshResult.TIMEOUT, "p2": PodSshResult.TIMEOUT}
@@ -669,9 +673,12 @@ async def test_a_pod_back_in_a_later_tick_queues_its_node_again():
     await watch.tick()
     assert watch.redis_service.rechecks == [UUID]
     probe.results = {"p1": PodSshResult.BANNER, "p2": PodSshResult.BANNER}
-    await watch.tick()  # the first check may have passed the mounts before p2's container was up
+    await watch.tick()
+    await asyncio.gather(*background_writes)
 
-    assert watch.redis_service.rechecks == [UUID, UUID]
+    assert watch.redis_service.rechecks == [UUID]
+    assert len(watch.redis_service.records) == 1
+    assert not watch._checks_owed
 
 
 @pytest.mark.asyncio
