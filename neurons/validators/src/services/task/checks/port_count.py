@@ -131,8 +131,10 @@ def port_shortfall_remediation(state: ContextState) -> str:
     if mappings or state.specs.get("port_range"):
         return Msg.INSUFFICIENT_PORTS.remediation
     # the node declares nothing: "widen the range" would send its owner to a setting that is not there
+    # a cycle probes only the lowest free ports of the default range; no count (a probe error) states none
+    tried = f", and tried {state.probed_port_count} of them" if state.probed_port_count else ""
     return (
-        f"RENTING_PORT_RANGE is not set, so Lium tried ports {DEFAULT_PORT_RANGE_TEXT}. In "
+        f"RENTING_PORT_RANGE is not set, so Lium takes ports from {DEFAULT_PORT_RANGE_TEXT}, lowest first{tried}. In "
         "neurons/executor/.env, set RENTING_PORT_RANGE to the ports your router or firewall opens for this server, or "
         "RENTING_PORT_MAPPINGS if the router changes the port numbers (two servers behind one IP address need "
         "different ports). Then run `docker compose restart executor-runner` in neurons/executor."

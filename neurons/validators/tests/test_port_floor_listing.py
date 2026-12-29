@@ -628,7 +628,7 @@ async def test_ports_held_by_our_filler_are_not_reported_as_answering(context_fa
 @pytest.mark.parametrize(
     ("declared", "advice"),
     [
-        ({"port_range": None}, "RENTING_PORT_RANGE is not set, so Lium tried ports 20000-65535."),
+        ({"port_range": None}, "RENTING_PORT_RANGE is not set, so Lium takes ports from 20000-65535, lowest first. In"),
         ({"port_range": "41000-41100"}, "Widen RENTING_PORT_RANGE"),
         ({"port_range": None, "port_mappings": "[[40001, 50001]]"}, "Widen RENTING_PORT_RANGE"),
         ({"port_range": None, "port_mappings": "[]"}, "RENTING_PORT_MAPPINGS lists no ports, so Lium tried none."),
@@ -774,6 +774,33 @@ def stale_split_ctx(context_factory, probe, last_port, filler_ports=(), rented_n
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "port_mappings, advice",
+    [
+        (None, "RENTING_PORT_RANGE is not set, so Lium takes ports from 20000-65535, lowest first, and tried 300 of them."),
+        ("[]", "RENTING_PORT_MAPPINGS lists no ports, so Lium tried none."),
+    ],
+)
+async def test_the_refusal_without_a_port_range_agrees_with_the_probe_calls(context_factory, port_mappings, advice):
+    probe = Firewalled(blocked=set(range(20000, 65536)))
+    ctx = run_context(
+        context_factory,
+        connectivity(probe, probe, probe, DindFails()),
+        backend=RentalsBackendClient(None),
+        port_range=None,
+    )
+    ctx = ctx.model_copy(update={"executor": ctx.executor.model_copy(update={"port_mappings": port_mappings})})
+
+    # a node with no answering port fails the port check too; the count check words the refusal from its state
+    _, ctx = await apply(ctx, PortConnectivityCheck())
+    result, _ = await apply(ctx, PortCountCheck())
+
+    tried = {p.external for call in probe.calls for p in call}
+    assert tried == (set() if port_mappings else set(range(20000, 20300)))
+    assert result.event.remediation.startswith(f"0 renting ports answered, {MIN_PORT_COUNT} required. {advice}")
+
+
+@pytest.mark.asyncio
 async def test_a_split_node_without_a_port_range_is_told_to_set_one(context_factory):
     probe = Firewalled(blocked=set(range(20023, 65536)))
     ctx = run_context(context_factory, connectivity(probe, probe, probe), port_range=None)
@@ -787,7 +814,8 @@ async def test_a_split_node_without_a_port_range_is_told_to_set_one(context_fact
     assert result.passed is False
     assert result.event.remediation.startswith(
         "23 renting ports answered, 24 required. Open at least 24 renting ports for this node's 8 GPU splits "
-        "(3 per split): RENTING_PORT_RANGE is not set, so Lium tried ports 20000-65535."
+        "(3 per split): RENTING_PORT_RANGE is not set, so Lium takes ports from 20000-65535, lowest first, "
+        f"and tried {len(probe.calls[0])} of them."
     )
     assert "RENTING_PORT_MAPPINGS" in result.event.remediation
 
