@@ -322,3 +322,45 @@ async def test_a_failed_seed_costs_only_the_seed(caplog):
 
     assert store.snapshots == {}
     assert errors(caplog) == ["Old check passes not seeded"]
+
+
+@pytest.mark.parametrize(
+    ("minutes_after_the_pass", "changed", "download_seeded"),
+    [
+        (30, {}, False),
+        (-30, {}, True),
+        (30, {"network_verdict": "pass"}, True),
+        (30, {"network_verdict": "pass", "disk_verdict": "fail"}, True),
+        (30, {"min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS + 1}, True),
+        (30, {"endpoints": [{"endpoint": "hf", "network": "bridge"}]}, True),
+        (30, None, True),
+    ],
+    ids=["later-failure", "earlier-failure", "later-pass", "disk-only", "other-minimums", "bridge", "unreadable"],
+)
+@pytest.mark.asyncio
+async def test_a_later_rented_network_failure_blocks_only_the_download_seed(
+    minutes_after_the_pass, changed, download_seeded, caplog
+):
+    measured_at = time.time() - 3600
+    failed_reading = {
+        "endpoints": [{"endpoint": "hf", "network": "lium-rentals"}],
+        "network_verdict": "fail",
+        "disk_verdict": "pass",
+        "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
+        "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
+    }
+    redis = KeyValueRedis()
+    redis.values["container_download_speed:hotkey:node"] = old_download_state(measured_at)
+    redis.values["registry_pull_probe:hotkey:node"] = old_registry_state(measured_at)
+    redis.values["rented_throughput:node"] = (
+        "not json"
+        if changed is None
+        else json.dumps({"at": measured_at + minutes_after_the_pass * 60, "reading": {**failed_reading, **changed}})
+    )
+    store = SnapshotStore()
+
+    await SnapshotBackup(redis, store).seed_passes_from_old_redis_state()
+
+    assert (f"hotkey:node:{ContainerDownloadSpeedCheck.check_id}" in store.snapshots) is download_seeded
+    assert f"hotkey:node:{RegistryPullCheck.check_id}" in store.snapshots
+    assert errors(caplog) == []

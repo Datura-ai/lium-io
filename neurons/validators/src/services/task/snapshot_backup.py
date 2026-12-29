@@ -11,6 +11,7 @@ from dataclasses import asdict, fields
 from core.log_message import StructuredLogger
 from pydantic import TypeAdapter, ValidationError
 from services.redis_service import RedisService
+from services.rental_docker_sdk import RENTAL_NETWORK_NAME
 
 from core.config import settings
 
@@ -23,6 +24,8 @@ from .checks.registry_pull import (
     RegistryPullCheck,
     RegistryPullMeasurement,
 )
+from .checks.rented_throughput import _REDIS_PREFIX as RENTED_THROUGHPUT_PREFIX
+from .checks.rented_throughput import _State as RentedThroughputState
 from .failure_streak import FailureStreaks
 from .invalidation import NodeState
 
@@ -40,6 +43,21 @@ def _is_clean_old_registry_pass(state: dict) -> bool:
     # a state without a counter for every image never pulled them all
     failures_by_image = state["failures_by_image"]
     return state["outcome"] == "ok" and all(failures_by_image.get(image) == 0 for image in REGISTRY_PULL_CONTROLS)
+
+
+def _rented_network_failed_after(rented_state_json: bytes | str | None, measured_at: float) -> bool:
+    # by the minimums in force now, on the network renters use; an unreadable state says nothing
+    rented = RentedThroughputState.from_raw(rented_state_json)
+    if rented is None or rented.at <= measured_at:
+        return False
+    reading, endpoints = rented.reading, rented.reading.get("endpoints") or []
+    return (
+        reading.get("network_verdict") == "fail"
+        and reading.get("min_mbps") == settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS
+        and reading.get("min_upload_mbps") == settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
+        and bool(endpoints)
+        and all(isinstance(e, dict) and e.get("network") == RENTAL_NETWORK_NAME for e in endpoints)
+    )
 
 
 class SnapshotBackup:
@@ -155,8 +173,11 @@ class SnapshotBackup:
         nodes = [node for key in old_keys if ":" in (node := key.removeprefix(old_prefix))]
         old_states = await self.redis_service.mget([f"{old_prefix}{node}" for node in nodes])
         streaks = await self.redis_service.mget([failure_streaks.key(node) for node in nodes])
+        rented_states = await self.redis_service.mget(
+            [f"{RENTED_THROUGHPUT_PREFIX}:{node.partition(':')[2]}" for node in nodes]
+        )
         seeded = 0
-        for node, old_state_json, streak in zip(nodes, old_states, streaks):
+        for node, old_state_json, streak, rented_state in zip(nodes, old_states, streaks, rented_states):
             snapshot_key = f"{node}:{check.check_id}"
             # a streak on record: this build has measured the node since, and that reading may have failed
             if streak is not None or self.store.last_snapshot(snapshot_key) is not None:
@@ -167,6 +188,10 @@ class SnapshotBackup:
                 is_reusable = is_clean_pass(old_state)
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue  # not a state the last release wrote: the check runs live
+            if check.schedule.invalidate_rule.rented_network_failed and _rented_network_failed_after(
+                rented_state, measured_at
+            ):
+                continue
             if is_reusable and time.time() - measured_at < check.schedule.interval.total_seconds():
                 self.store.save(snapshot_key, Snapshot(measured_at, measurement))
                 seeded += 1
