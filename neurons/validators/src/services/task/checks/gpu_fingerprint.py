@@ -4,7 +4,7 @@ import logging
 
 from redis.exceptions import RedisError
 from services.gpu_spec_table import H100_PCIE, H100_SXM, normalize_gpu_model
-from services.redis_service import GPU_ANCHOR_KEY, GPUS_TAKEN_OUT_PREFIX
+from services.redis_service import GPU_ANCHOR_KEY, GPUS_TAKEN_OUT_PREFIX, RedisWrites
 
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -37,8 +37,15 @@ async def cards_taken_out(ctx: Context, anchor: list[str], current: list[str]) -
     out. Without that word a missing card is a dropout. A card put back later is an added one (`cards_added`)."""
     if not current or not set(current) < set(anchor) or has_live_rental(ctx):
         return False
+    key = f"{GPUS_TAKEN_OUT_PREFIX}:{ctx.executor.uuid}"
+    left = ",".join(current)
     try:
-        return await ctx.services.redis.get(f"{GPUS_TAKEN_OUT_PREFIX}:{ctx.executor.uuid}") in ("1", b"1")
+        approval = await ctx.services.redis.get(key)
+        if approval in ("1", b"1"):
+            # the provider's word covers the first smaller set seen, through the reset and re-anchor, and no other
+            await ctx.services.redis.write_atomically(RedisWrites().set(key, left, keepttl=True))
+            return True
+        return approval in (left, left.encode())
     except (RedisError, OSError):
         logger.warning("Redis unavailable: missing GPUs judged as a dropout", exc_info=True, extra=ctx.default_extra)
         return False
@@ -62,6 +69,12 @@ def as_listed(spec: str) -> str:
 def listed_model(spec: str) -> str:
     # the model only: a rented dropout respecs the record's count but keeps every anchored UUID (DAH-7001)
     return as_listed(spec).rpartition(":")[0]
+
+
+def _same_model(ctx: Context) -> bool:
+    previous = (ctx.verified or {}).get("spec")
+    current = ctx.state.gpu_model_count
+    return not previous or not current or listed_model(previous) == listed_model(current)
 
 
 def split_uuids(csv: str) -> list[str]:
@@ -94,8 +107,9 @@ class GpuFingerprintCheck:
     SpecChangeCheck fails them. The same
     GPU UUIDs listed by two nodes at once is judged by DuplicateExecutorCheck, not here.
 
-    Cards added beside every anchored one (`cards_added`) on a node with no live rental take the same path, so the
-    node keeps its ID: SpecChangeCheck resets it once for the new count, the next cycle anchors and verifies the set.
+    Cards of the record's model added beside every anchored one (`cards_added`) on a node with no live rental take
+    the same path, so the node keeps its ID: SpecChangeCheck resets it once for the new count, the next cycle anchors
+    and verifies the set.
     So do fewer cards once the provider said the missing ones were taken out (`cards_taken_out`).
 
     Any other difference (cards missing, or cards added under a live rental) is fatal with a verification reset and
@@ -139,7 +153,7 @@ class GpuFingerprintCheck:
 
         if (
             full_set_changed(anchor, current)
-            or (cards_added(anchor, current) and not has_live_rental(ctx))
+            or (cards_added(anchor, current) and not has_live_rental(ctx) and _same_model(ctx))
             or await cards_taken_out(ctx, anchor, current)
         ):
             prev_spec = verified.get("spec") or ""

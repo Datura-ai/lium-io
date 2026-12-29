@@ -267,10 +267,14 @@ async def test_fewer_cards_verify_under_the_same_node_only_once_the_provider_sai
     assert ok is False and record["spec"].endswith(":2")
     ok, _, record = await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002", services=services)
     assert ok is True and record["uuids"] == "gpu-001,gpu-002"
+    # that word covered this set only: losing another card later is a dropout
+    ok, _, record = await _cycle(service, handler, context_factory, uuids="gpu-001", services=services)
+    assert ok is False and record["uuids"] == "gpu-001,gpu-002" and record["spec"] == "A100:2"
 
 
 @pytest.mark.asyncio
-async def test_other_cards_of_another_model_never_verify_under_the_node(context_factory):
+@pytest.mark.parametrize("other", ["gpu-003,gpu-004", "gpu-001,gpu-002,gpu-003"])
+async def test_other_cards_of_another_model_never_verify_under_the_node(context_factory, other):
     """Another machine behind the node (a full set of other cards, another model) fails every cycle: the record
     keeps the node's model and cards, so it is never verified, listed or billed as the other model under this id."""
     service = _redis_service()
@@ -279,7 +283,7 @@ async def test_other_cards_of_another_model_never_verify_under_the_node(context_
     await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002", model="H100")
 
     for cycle in (1, 2, 3):
-        ok, _, record = await _cycle(service, handler, context_factory, uuids="gpu-003,gpu-004", model="B300")
+        ok, _, record = await _cycle(service, handler, context_factory, uuids=other, model="B300")
         assert ok is False
         assert record["spec"] == "H100:2" and record["uuids"] == "gpu-001,gpu-002" and record["count"] == 0
         assert service.publish.await_count == cycle
