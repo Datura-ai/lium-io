@@ -371,24 +371,43 @@ def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
 # A filler must finish before removal, and S3 starts can reconfigure a shared driver: such a start runs alone.
 _EXCLUSIVE_LOCK_TOKEN_PREFIX = "exclusive-"
 
-# The lock's value names every renter start running on the node, so it is free only once the last of them ended.
+# The lock's value names every renter start running on the node, each with its own end ("<start>@<unix ms>"): it is free
+# once the last of them ended, and a start whose process died lapses on time, however many start after it.
 _JOIN_CREATE_LOCK = """
-local held = redis.call('GET', KEYS[1])
-for holder in string.gmatch(held or '', '%S+') do
-  if ARGV[4] == '1' or string.sub(holder, 1, 7) ~= 'create:' or string.sub(holder .. ':', 1, #ARGV[2]) == ARGV[2] then
-    return 0
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local lapses = now + redis.call('PTTL', KEYS[1])
+local starts = {}
+for start, ends in string.gmatch(redis.call('GET', KEYS[1]) or '', '([^%s@]+)@?(%d*)') do
+  ends = math.min(tonumber(ends) or lapses, lapses)
+  if ends > now then
+    if ARGV[4] == '1' or string.sub(start, 1, 7) ~= 'create:' or string.sub(start .. ':', 1, #ARGV[2]) == ARGV[2] then
+      return 0
+    end
+    starts[#starts + 1] = string.format('%s@%.0f', start, ends)
   end
 end
-redis.call('SET', KEYS[1], held and held .. ' ' .. ARGV[1] or ARGV[1], 'EX', ARGV[3])
+starts[#starts + 1] = string.format('%s@%.0f', ARGV[1], now + ARGV[3] * 1000)
+redis.call('SET', KEYS[1], table.concat(starts, ' '), 'EX', ARGV[3])
 return 1
 """
 _LEAVE_CREATE_LOCK = """
-local left = {}
-for holder in string.gmatch(redis.call('GET', KEYS[1]) or '', '%S+') do
-  if holder ~= ARGV[1] then left[#left + 1] = holder end
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local lapses = now + redis.call('PTTL', KEYS[1])
+local left, last, held = {}, 0, false
+for entry in string.gmatch(redis.call('GET', KEYS[1]) or '', '%S+') do
+  local start, ends = string.match(entry, '^([^@]+)@?(%d*)$')
+  if start == ARGV[1] then
+    held = true
+  else
+    left[#left + 1] = entry
+    last = math.max(last, math.min(tonumber(ends) or lapses, lapses))
+  end
 end
-if #left == 0 then return redis.call('DEL', KEYS[1]) end
-redis.call('SET', KEYS[1], table.concat(left, ' '), 'KEEPTTL')
+if not held then return 0 end
+if last <= now then return redis.call('DEL', KEYS[1]) end
+redis.call('SET', KEYS[1], table.concat(left, ' '), 'PX', string.format('%.0f', last - now))
 return 1
 """
 

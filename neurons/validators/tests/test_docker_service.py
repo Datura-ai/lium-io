@@ -14719,14 +14719,20 @@ async def test_custom_build_reserves_the_copy_without_reporting_a_shared_image_s
     assert facts.layers is None and facts.size_bytes is None
 
 
-def test_others_running_counts_only_the_other_customer_creates_on_the_executor():
+def test_others_running_counts_only_the_other_pods_customer_creates_on_the_executor():
     registry = docker_service_module._CustomerCreateRegistry()
-    own, other = (Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL) for _ in range(2))
+    own, retry, other = (
+        Mock(miner_hotkey="hk", executor_id="ex", pod_id=pod_id, workload_kind=WorkloadKind.CUSTOMER_RENTAL)
+        for pod_id in ("pod-1", "pod-1", "pod-2")
+    )
     with registry.track(own):
+        with registry.track(retry):  # queued behind `own`
+            assert not registry.others_running(own)
+            with registry.track(other):
+                assert registry.others_running(own)
         assert not registry.others_running(own)
-        with registry.track(other):
-            assert registry.others_running(own)
-        assert not registry.others_running(own)
+        assert registry.is_running("hk", "ex")
+    assert not registry.is_running("hk", "ex")
 
 
 def test_flatten_keeps_free_a_full_nodes_layer_and_sparse_volume_and_a_split_pods_layer():

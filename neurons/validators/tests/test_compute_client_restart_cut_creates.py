@@ -1694,7 +1694,7 @@ async def test_a_restart_releases_only_the_cut_off_creates_own_lock(
     holder: str, create_id: str, left: bytes | None
 ) -> None:
     redis_service = _fakeredis_service()
-    await redis_service.redis.set("lock:executor-create:exec-1", holder)
+    await redis_service.redis.set("lock:executor-create:exec-1", holder, ex=360)
 
     await redis_service.release_cut_off_create_lock("exec-1", "pod-1", create_id)
 
@@ -1708,7 +1708,7 @@ async def test_a_restart_releases_only_the_cut_off_creates_own_lock(
 @pytest.mark.asyncio
 async def test_a_create_waits_for_the_probe_an_exclusive_start_and_its_own_pod(holder: str, exclusive: bool) -> None:
     redis_service = _fakeredis_service()
-    await redis_service.redis.set("lock:executor-create:exec-1", holder)
+    await redis_service.redis.set("lock:executor-create:exec-1", holder, ex=360)
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.3):
             await redis_service.executor_create_exclusion("exec-1", "pod-1", exclusive=exclusive).__aenter__()
@@ -1741,6 +1741,39 @@ async def test_renter_starts_share_the_lock_and_an_exclusive_start_waits_for_the
     async with asyncio.timeout(1):
         assert await waits
     await with_volume.__aexit__(None, None, None)
+    assert await probe.acquire(blocking=False)
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_died_leaves_the_lock_on_time_whatever_starts_after_it() -> None:
+    redis_service = _fakeredis_service()
+
+    def start(pod_id: str):
+        return redis_service.executor_create_exclusion("exec-1", pod_id)
+
+    probe = redis_service.executor_create_lock("exec-1")
+    dead, live = start("pod-dead"), start("pod-live")
+    assert await dead.__aenter__()
+    await redis_service.redis.pexpire("lock:executor-create:exec-1", 400)  # the rest of its 6 minutes
+    async with start("pod-2"):
+        assert await redis_service.redis.ttl("lock:executor-create:exec-1") > 300
+    assert not await probe.acquire(blocking=False)
+    assert await live.__aenter__()
+    await asyncio.sleep(0.5)
+
+    async with asyncio.timeout(1), start("pod-dead") as held:  # its own retry waits no longer
+        assert held
+    assert not await probe.acquire(blocking=False)
+    await live.__aexit__(None, None, None)
+    assert await probe.acquire(blocking=False)
+
+    await probe.release()
+    dead = start("pod-dead")
+    assert await dead.__aenter__()
+    await redis_service.redis.pexpire("lock:executor-create:exec-1", 400)
+    async with start("pod-2"):
+        pass
+    await asyncio.sleep(0.5)
     assert await probe.acquire(blocking=False)
 
 

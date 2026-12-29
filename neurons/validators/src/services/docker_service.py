@@ -3717,7 +3717,8 @@ class _CustomerCreateRegistry:
     """
 
     def __init__(self) -> None:
-        self._running_by_executor: Counter[tuple[str, str]] = Counter()
+        # per executor, the pod of each running customer create
+        self._running_by_executor: dict[tuple[str, str], list[str]] = {}
         # ponytail: never shrinks, one int per executor that had a customer create since the connector
         # started (bounded by the fleet); a filler's snapshot must outlive the customer create it missed.
         self._ended_by_executor: Counter[tuple[str, str]] = Counter()
@@ -3744,16 +3745,16 @@ class _CustomerCreateRegistry:
             yield
             return
         with self._lock:
-            self._running_by_executor[executor] += 1
+            self._running_by_executor.setdefault(executor, []).append(payload.pod_id)
             self._customer_create_reached_create_container[id(payload)] = False
         try:
             yield
         finally:
             with self._lock:
-                self._running_by_executor[executor] -= 1
+                self._running_by_executor[executor].remove(payload.pod_id)
                 if self._customer_create_reached_create_container.pop(id(payload)):
                     self._ended_by_executor[executor] += 1
-                if self._running_by_executor[executor] <= 0:
+                if not self._running_by_executor[executor]:
                     del self._running_by_executor[executor]
 
     def reached_create_container(self, payload: ContainerCreateRequest) -> None:
@@ -3766,10 +3767,10 @@ class _CustomerCreateRegistry:
             return (miner_hotkey, executor_id) in self._running_by_executor
 
     def others_running(self, payload: ContainerCreateRequest) -> bool:
-        """Another customer create than `payload`'s runs on its executor now."""
+        """Another pod's customer create runs on `payload`'s executor now; a queued retry of its own pod takes no disk."""
         with self._lock:
-            running = self._running_by_executor[(payload.miner_hotkey, payload.executor_id)]
-            return running - (id(payload) in self._customer_create_reached_create_container) > 0
+            running = self._running_by_executor.get((payload.miner_hotkey, payload.executor_id), ())
+            return any(pod_id != payload.pod_id for pod_id in running)
 
     def ran_since_filler_started(self, filler: ContainerCreateRequest) -> bool:
         # a customer create on the filler's executor running now or ended since the filler's track();
