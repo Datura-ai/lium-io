@@ -3327,7 +3327,8 @@ async def test_the_rented_check_only_queues_ssh_recovery_for_after_the_result(co
     assert result.event.reason_code == Msg.ALREADY_RENTED.reason
     assert _pod_states(result) == {"first": "running", "second": "running"}
     assert guard.calls == 1
-    ssh.run.assert_not_awaited()
+    # the only commands in the check are its reads of the start command's exit code
+    assert all("lium_start_command_exit_code" in call.args[0] for call in ssh.run.await_args_list)
     assert [container_id for _, container_id in ctx.ssh_reopens] == ["first-id", "second-id"]
 
 
