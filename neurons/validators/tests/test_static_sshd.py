@@ -203,6 +203,36 @@ def test_the_image_path_keeps_what_a_session_already_finds(tmp_path):
         assert (login.returncode, login.stdout, login.stderr) == (0, f"r1 r2 r3 r4 r5 r6\n{after}", "")
 
 
+@pytest.mark.parametrize("lines, image, merged", [
+    # pam_env takes the last line, indented or not, without its quotes and its comment
+    ("PATH=/stale/bin:/bin\n \t PATH=/usr/bin:/bin:/opt/tool/bin\n", "/opt/conda/bin:/usr/bin:/bin",
+     "/opt/conda/bin:/usr/bin:/bin:/opt/tool/bin"),
+    ('  export PATH="/bin:/opt/tool/bin"  # tools\n', "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    # the working directory never comes ahead of the image's folders
+    ("PATH=:/usr/bin:/bin\n", "/opt/conda/bin:/usr/bin:/bin", "/opt/conda/bin:/usr/bin:/bin:"),
+    ("PATH=.:/mine/bin:/bin\n", "/opt/conda/bin:/bin", "/mine/bin:/opt/conda/bin:/bin:."),
+    # a newline in a folder: the login shell keeps it, no cut line for a plain command
+    ("PATH=/bin\n", "/bin:/opt/nl/bin\n", "/bin:/opt/nl/bin\n"),
+    ("PATH=/bin\n", "/opt/nl\n:/bin", None),
+])
+def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, merged):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "environment").write_text(lines)
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
+              .replace("/etc/", f"{etc}/"))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": image})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    path_line = "" if merged is None else f"PATH={merged}\n"
+    assert (etc / "environment").read_text() == f"{lines}{path_line}HF_TOKEN=x\n"
+    login = subprocess.run(["sh", "-c", f'PATH=":/bin"; . {etc}/profile.d/00-lium-path.sh; printf "%s" "$PATH"'],
+                           capture_output=True, text=True, timeout=30)
+    assert (login.stdout, login.stderr) == (f"{image}:", "")
+
+
 @pytest.mark.parametrize("broken", ["sed fails", "profile.d is a file", "the old login file stays"])
 def test_the_image_path_arrives_without_sed_or_a_login_file(tmp_path, broken):
     etc = tmp_path / "etc"
