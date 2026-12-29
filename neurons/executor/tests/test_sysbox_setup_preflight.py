@@ -957,6 +957,21 @@ def test_seed_takes_a_free_subnet_when_the_sysbox_one_is_a_local_network(tmp_pat
     assert (config["bip"], config["default-address-pools"]) == (bip, [{"base": pool, "size": 24}])
 
 
+@pytest.mark.parametrize(
+    ("local", "owner", "added"),
+    [
+        (r"192\.0", {"default-address-pools": [{"base": "172.31.0.0/16", "size": 24}]}, {"bip": "172.30.2.1/24"}),
+        (r"192\.0|198\.51", {"bip": "203.0.113.1/24"}, {"default-address-pools": [{"base": "172.31.100.0/24", "size": 24}]}),
+    ],
+)
+def test_seed_chooses_only_the_missing_subnet_outside_the_owner_ranges(tmp_path, local, owner, added):
+    env = {"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": local}
+    files = {"etc/docker/daemon.json": json.dumps(owner)}
+    result = run_check(tmp_path, SEED, env=env, files=files, with_jq=True)
+    assert result.rc == 0, result.output
+    assert json.loads(_daemon_json(tmp_path)) == {**owner, **added}
+
+
 def test_seed_stops_when_no_subnet_is_free(tmp_path):
     result = run_check(
         tmp_path,

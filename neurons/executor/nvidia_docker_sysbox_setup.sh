@@ -153,7 +153,13 @@ apt_install() {
         fail "apt-get $* failed:"
         # one line for the outcome file: the first error and the line above it (a .deb's own script says why there),
         # else the last line; without the login a private mirror's address can hold
-        LAST_FAIL="apt-get $1: $(awk '/^(dpkg: error|E:)/ {print $0, "|", prev; found = 1; exit} NF {prev = $0} END {if (!found) print prev}' "$log" | sed 's#://[^/@ ]*@#://#g')"
+        LAST_FAIL=$(awk -v action="apt-get $1:" -v failed="$LAST_FAIL" '
+            /^(dpkg: error|E:)/ {error = $0; exit}
+            NF {prev = $0}
+            END {
+                if (error) print action, error (prev != "" ? " | " prev : "")
+                else print failed (prev != "" ? " " prev : "")
+            }' "$log" | sed 's#://[^/@ ]*@#://#g')
         tail -n 20 "$log" | sed 's/^/      /'
         rm -f "$log"
         return 1
@@ -1391,11 +1397,11 @@ daemon_feature_off() {
 # ($1 bip, $2 pool base), or a free one where the host already has that network. Docker gives its networks
 # 172.18, 172.19, 172.20 … in turn, so a few compose projects are enough to take the .deb's.
 free_docker_subnet() {
-    # $1, or the same address in the highest free 172.x /16. $2: a subnet whose /16 is taken already
+    # $1, or the same address in the highest free 172.x /16. $2: CIDRs whose /16 is taken, one per line
     local gw subnet
     gw=$(ip route | awk '/default/ {print $3; exit}')
     for subnet in "$1" $(seq -f "172.%g.${1#*.*.}" 31 -1 16); do
-        [ "${subnet%.*.*}" != "${2%.*.*}" ] || continue
+        ! grep -q "^${subnet%.*.*}\." <<< "$2" || continue
         # the first address can leave by the default route while part of the /16 is local (AWS: 172.31.16.0/20)
         if ip route get "${subnet%/*}" | grep -q "via $gw" && [ -z "$(ip route show root "${subnet%.*.*}.0.0/16")" ]; then
             echo "$subnet"
@@ -1412,11 +1418,12 @@ seed_sysbox_network_config() {
     [ -n "$1" ] && [ -n "$2" ] || { fail "Could not read sysbox's Docker subnets from its package."; return 1; }
     mkdir -p "$(dirname "$file")"
     [ -s "$file" ] || echo '{}' > "$file"
-    if ! jq -e '(.bip // "") != "" and ((."default-address-pools" // []) | length) > 0' "$file" > /dev/null 2>&1; then
-        if ! bip=$(free_docker_subnet "$1" "$2") || ! pool=$(free_docker_subnet "$2" "$bip"); then
-            fail "No free subnet for Docker: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
-            return 1
-        fi
+    bip=$(jq -r '.bip // empty' "$file")
+    pool=$(jq -r '."default-address-pools"[]?.base' "$file")
+    if { [ -z "$bip" ] && ! bip=$(free_docker_subnet "$1" "${pool:-$2}"); } ||
+       { [ -z "$pool" ] && ! pool=$(free_docker_subnet "$2" "$bip"); }; then
+        fail "No free subnet for Docker: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
+        return 1
     fi
     jq --indent 4 --arg bip "${bip:-}" --arg pool "${pool:-}" 'if (.bip // "") == "" then .bip = $bip else . end
         | if ((."default-address-pools" // []) | length) == 0 then ."default-address-pools" = [{"base": $pool, "size": 24}] else . end' \

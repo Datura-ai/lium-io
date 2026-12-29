@@ -109,20 +109,25 @@ def test_an_unattended_run_leaves_one_bounded_ascii_line_saying_how_it_ended(tmp
             "dpkg: error processing package sysbox-ce (--configure):\nE: Sub-process /usr/bin/dpkg returned an error code (1)\n",
             "apt-get install: dpkg: error processing package sysbox-ce (--configure): | Docker has to be restarted first.",
         ),
-        ("Killed\n", "apt-get install: Killed"),
+        ("E: mirror unavailable\n", "apt-get install: E: mirror unavailable"),
+        ("", "apt-get install -y -qq synthetic-package failed:"),
+        ("Killed\n", "apt-get install -y -qq synthetic-package failed: Killed"),
     ],
-    ids=["apt_error", "deb_script_error", "unprefixed_error"],
+    ids=["apt_error", "deb_script_error", "first_line_error", "silent", "unprefixed_error"],
 )
-def test_a_failed_apt_run_leaves_its_reason_for_the_outcome_line(apt_output, reason):
+def test_a_failed_apt_run_leaves_its_reason_for_the_outcome_line(tmp_path, apt_output, reason):
+    outcome = tmp_path / "sysbox-upgrade.outcome"
     script = (
-        "fail() { LAST_FAIL=$1; }\napt-get() { printf '%s' \"$APT_OUTPUT\"; return 100; }\n"
-        + _function("apt_install")
-        + 'apt_install install -y pkg > /dev/null || printf "%s" "$LAST_FAIL"\n'
+        f'SYSBOX_SETUP_LIB=1 . "{SCRIPT}"\n'
+        f'UNATTENDED_UPGRADE=true UPGRADE_OUTCOME_FILE="{outcome}" LAST_STEP=3\n'
+        "apt-get() { printf '%s' \"$APT_OUTPUT\"; return 100; }\n"
+        "apt_install install -y -qq synthetic-package || exit 1\n"
     )
 
     result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={**os.environ, "APT_OUTPUT": apt_output})
 
-    assert result.stdout == reason, result.stderr
+    assert result.returncode == 1, result.stderr
+    assert outcome.read_text().endswith(f" rc=1 step=3 {reason}")
 
 
 def test_a_docker_that_did_not_come_back_gets_its_old_configuration_before_the_executor_starts(tmp_path):
