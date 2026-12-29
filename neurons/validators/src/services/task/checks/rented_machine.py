@@ -436,7 +436,7 @@ class TenantEnforcementCheck:
                 pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys
                 if pod_read.restarting:
                     restarting_pod_ids.add(pod_id)
-                # a pod whose main process has exited is never reported as running: the backend bills on that report
+                # Docker calls it running, but nothing in it works: never reported as running
                 running_state = ContainerState.UNKNOWN if pod_read.main_process_exited else ContainerState.RUNNING
             except (asyncssh.Error, OSError) as exc:
                 return with_pod_states(

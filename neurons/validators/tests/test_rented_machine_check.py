@@ -1681,7 +1681,7 @@ class NotEnteredPodSSHClient(DummySSHClient):
 async def test_a_pod_whose_main_process_exited_is_never_reported_running(
     context_factory, main_process_exited, unmounted, state
 ):
-    # DAH-9149: the backend bills again after a host outage once the pod is reported running
+    # DAH-9149: Docker went on calling it running for two hours after a host outage
     ssh = NotEnteredPodSSHClient(pod_running=True)
     ssh.main_process_exited = main_process_exited
     docker = AsyncMock()

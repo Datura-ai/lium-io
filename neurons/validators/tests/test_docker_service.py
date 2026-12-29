@@ -12457,12 +12457,13 @@ async def test_a_mount_that_cannot_be_read_is_logged_with_dockers_answer(monkeyp
     # DAH-9149: a Reboot was refused for it, and nothing said why
     logged = Mock()
     monkeypatch.setattr(docker_service_module.logger, "warning", logged)
-    ssh = SimpleNamespace(run=AsyncMock(return_value=_make_ssh_command_result(1, "", "No such container: pod_pod-1")))
-    swap = docker_service_module._EditSwap(ssh, "pod_pod-1", {})
+    swap = docker_service_module._EditSwap(Mock(), "pod_pod-1", {})
     swap.plaintext_path = "/root"
+    swap._run = AsyncMock(return_value=_make_ssh_command_result(1, "", "No such container: pod_pod-1"))
 
     assert await swap._plaintext_mounted("pod_pod-1") is None
-    assert "exit_status" in str(logged.call_args) and "No such container: pod_pod-1" in str(logged.call_args)
+    extra = logged.call_args.args[0].extra
+    assert (extra["exit_status"], extra["stderr"]) == (1, "No such container: pod_pod-1")
 
 
 @pytest.mark.asyncio
