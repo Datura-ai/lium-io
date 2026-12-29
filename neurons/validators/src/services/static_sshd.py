@@ -91,8 +91,9 @@ UNLOCK_SCRIPT = 'rmdir "$1" 2>/dev/null || true'
 # The last PATH line of /etc/environment wins, so ours takes in the image's own line, read the way pam_env reads it: a
 # line that ends in a backslash goes on in the next one that is neither empty nor a comment, and # ends it anywhere.
 # A last line without its newline or with an open backslash would swallow ours: it is ended first, and kept.
-# pam_env cannot take a newline, a # or more than 1,023 characters. sshd's own file is on the renter's volume and may
-# hold an earlier image's PATH, so there is a PATH line then too: the image's, its own line there, or the system folders.
+# pam_env cannot take a newline (one at the end is dropped), a # or more than 1,023 characters. sshd's own file is on
+# the renter's volume and may hold an earlier image's PATH, so there is a PATH line then too: the image's, its own
+# line there, or the system folders.
 # sshd ends every session when that file has more than 1,000 lines: a file that full gets no PATH line from us.
 # Shell builtins only up to the login file: an image may lack sed, and that file may not be writable.
 # The login file works in a subshell, so a renter's variable of the same name keeps its value; the ":" at the end
@@ -121,7 +122,7 @@ ENVIRONMENT_SCRIPT = (
     r"""printf '%s\n' 'export PATH="$(' "lium_path=$q$quoted$rest$q" """
     f"""'{MERGE_PATH_SCRIPT}; printf %s: "$PATH")"; PATH="${{PATH%:}}"' > "$f" || rm -f "$f"; }} 2>/dev/null; """
     'for new in "$new" "$image" "$old" /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; do '
-    """case "$new" in ""|*"\n"?*|*"#"*) continue;; esac; [ "${#new}" -gt 1000 ] || break; done; """
+    """new="${new%"\n"}"; case "$new" in ""|*"\n"*|*"#"*) continue;; esac; [ "${#new}" -gt 1000 ] || break; done; """
     r"""case "$new" in *\\|*\\[[:blank:]]) new="$new/";; esac; """  # the same folder, and no open backslash
     r"""if [ -n "$end$entry" ]; then { printf "$end"; [ -z "$entry" ] || printf 'x\n%s\n' "$entry"; } >> /etc/environment; fi; """
     r"""printf 'PATH=%s\n' "$new" >> /etc/environment; """
