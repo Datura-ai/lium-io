@@ -92,16 +92,16 @@ def test_the_jupyter_launch_is_kept_as_a_root_only_restart_script(tmp_path: Path
 
 
 def test_the_previous_jupyter_on_the_port_is_stopped_before_the_new_one_starts() -> None:
-    # Arrange: a rebooted pod's old Jupyter on our port, and one the renter runs on another port
+    # Arrange: a rebooted pod's old Jupyter on our port, and one on another port that begins with the same digits
     old, other = (
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "/opt/jupyter-env/bin/jupyter-lab", f"--port={port}"])
-        for port in (9001, 9002)
+        for port in (800, 8000)
     )
     source = (Path(__file__).parents[1] / "run_jupyter.sh").read_text()
     functions = source.split('# Parse command line arguments\nparse_arguments "$@"')[0]
     try:
         # Act
-        subprocess.run(["/bin/sh", "-c", functions + "\nJUPYTER_PORT=9001\nstop_previous_jupyter\n"], check=True, timeout=20)
+        subprocess.run(["/bin/sh", "-c", functions + "\nJUPYTER_PORT=800\nstop_previous_jupyter\n"], check=True, timeout=20)
         # Assert
         assert old.wait(timeout=5) == -signal.SIGTERM
         assert other.poll() is None

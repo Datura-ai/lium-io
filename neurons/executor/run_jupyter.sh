@@ -209,7 +209,10 @@ detect_shell() {
 # one would then move to the next port, where the pod's link does not lead
 stop_previous_jupyter() {
     for signal in TERM TERM TERM TERM TERM KILL; do
-        pids=$(grep -ls '/opt/jupyter-env/bin/[j]upyter' /proc/[0-9]*/cmdline | xargs -r grep -ls -e "--port=$JUPYTER_PORT" | cut -d/ -f3) || true
+        # the whole argument: port 800 must not match --port=8000
+        pids=$(for cmdline in $(grep -ls '/opt/jupyter-env/bin/[j]upyter' /proc/[0-9]*/cmdline); do
+            tr '\0' '\n' < "$cmdline" | grep -qxF -e "--port=$JUPYTER_PORT" && echo "$cmdline"
+        done 2>/dev/null | cut -d/ -f3) || true
         [ -n "$pids" ] || return 0
         kill -s "$signal" $pids 2>/dev/null || true
         sleep 1
