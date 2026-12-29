@@ -1565,11 +1565,10 @@ allow_sysboxfs_in_fusermount3_apparmor() {
 
 nvidia_driver_package() {
     # Blackwell (RTX 50xx, RTX PRO 6000 Blackwell, B200, B300) runs only the open kernel module, and a host already on
-    # the open module would otherwise be switched to the closed one by the FIX command
+    # the open module would otherwise be switched to the closed one by the FIX command. Its PCI ids start at 2900, here
+    # without any driver; by name lspci misses them, the lists of Ubuntu 22.04 and 24.04 are older than Blackwell
     if grep -q "Open Kernel Module" "$(host_path /proc/driver/nvidia/version)" 2>/dev/null \
-        || nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -Eq 'RTX 50[0-9]{2}|Blackwell|B200|B300' \
-        || lspci 2>/dev/null | grep -i nvidia | grep -Eq 'GB[12][0-9]{2}|RTX 50[0-9]{2}|Blackwell|B200|B300'; then
-        # lspci names the chip (GB100, GB202, ...) even before any driver is installed
+        || grep -qsE '^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])' "$(host_path /sys/bus/pci/devices)"/*/uevent; then
         echo nvidia-driver-580-server-open
     else
         echo nvidia-driver-580-server

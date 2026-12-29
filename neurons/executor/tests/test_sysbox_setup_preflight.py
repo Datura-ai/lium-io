@@ -169,7 +169,6 @@ STUBS = {
     "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.2}\\n\\tcommit:\\tabc123\\n"\n',
     "fusermount3": "#!/bin/bash\nexit 0\n",
     "dpkg-query": '#!/bin/bash\nprintf "%b" "${STUB_DPKG:-}"\n',
-    "lspci": '#!/bin/bash\necho "${STUB_LSPCI:-17:00.0 3D controller: NVIDIA Corporation GH100 [H100 SXM5 80GB] (rev a1)}"\n',
     # loads the legacy iptables modules into the fixture /proc/modules, or fails with STUB_MODPROBE_FAILS
     "modprobe": textwrap.dedent(
         """\
@@ -430,15 +429,19 @@ def test_a_driver_at_its_branch_floor_or_above_every_branch_passes(tmp_path, dri
 # ── iptables modules (ticket-0309) ───────────────────────────────────────────
 
 
+def _gpu(pci_id: str) -> dict[str, str]:
+    return {"sys/bus/pci/devices/0000:17:00.0/uevent": f"DRIVER=nvidia\nPCI_CLASS=30200\nPCI_ID=10DE:{pci_id}\n"}
+
+
 @pytest.mark.parametrize(
     ("env", "files", "package"),
     [
         ({"STUB_NV_DRIVER": "570.1.1"}, {}, "nvidia-driver-580-server &&"),
         ({"STUB_NV_DRIVER": "570.1.1"}, {"proc/driver/nvidia/version": "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  570.1.1\n"}, "nvidia-driver-580-server-open"),
-        ({"STUB_NV_DRIVER": "570.1.1", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-580-server-open"),
+        ({"STUB_NV_DRIVER": "570.1.1"}, _gpu("2B85"), "nvidia-driver-580-server-open"),   # RTX 5090
         # the package is the required version's branch, never a branch below it
         ({"STUB_NV_DRIVER": "595.84"}, {}, "nvidia-driver-595-server &&"),
-        ({"STUB_NV_DRIVER": "590.48.01", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-595-server-open &&"),
+        ({"STUB_NV_DRIVER": "590.48.01"}, _gpu("2B85"), "nvidia-driver-595-server-open &&"),   # RTX 5090
     ],
 )
 def test_driver_fix_keeps_the_open_module_where_it_is_needed(tmp_path, env, files, package):
@@ -488,11 +491,19 @@ def test_secure_boot_fix_keeps_dkms_when_an_installed_kernel_has_no_signed_modul
     assert "nvidia-dkms-580-server-" not in out
 
 
-def test_blackwell_without_a_driver_gets_the_open_module_from_pci(tmp_path):
-    env = {"STUB_LSPCI": "17:00.0 3D controller: NVIDIA Corporation GB100 [B200] (rev a1)"}
-    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env, without=("nvidia-smi",))
+@pytest.mark.parametrize(
+    ("pci_id", "package"),
+    [
+        ("2901", "nvidia-driver-580-server-open"),   # B200, the lowest Blackwell id
+        ("3182", "nvidia-driver-580-server-open"),   # B300
+        ("28B0", "nvidia-driver-580-server &&"),   # RTX 2000 Ada
+        ("1DB6", "nvidia-driver-580-server &&"),   # V100: the open module does not run on it
+    ],
+)
+def test_without_a_driver_the_pci_id_picks_the_module(tmp_path, pci_id, package):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", files=_gpu(pci_id), without=("nvidia-smi",))
     assert rc == 1
-    assert "sudo apt-get install -y nvidia-driver-580-server-open" in out
+    assert f"sudo apt-get install -y {package}" in out
 
 
 # ── disk >= 1.5x VRAM (validators' MIN_DISK_TO_VRAM_RATE) ────────────────────
