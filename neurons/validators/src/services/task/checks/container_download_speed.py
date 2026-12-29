@@ -262,7 +262,7 @@ ENSURE_RENTAL_NETWORK = (
 )
 
 
-def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT) -> str:
+def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT, *, stdin: bool = False) -> str:
     """A throwaway container on the rentals bridge, under sysbox-runc where renters get it.
 
     Pods run on a bridge made like RENTAL_NETWORK_NAME (own DNS and MTU), so that is the path to measure. Where it
@@ -271,7 +271,7 @@ def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT) -> str:
     runtime = "--runtime=sysbox-runc " if sysbox else ""
     return (
         f"net=bridge; {ENSURE_RENTAL_NETWORK} && net={RENTAL_NETWORK_NAME}; echo \"{MARKER}_net name=$net\"; "
-        f"/usr/bin/docker run --rm --network \"$net\" {runtime}--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} "
+        f"/usr/bin/docker run --rm {'-i ' if stdin else ''}--network \"$net\" {runtime}--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} "
         f"-c {shlex.quote(script)}"
     )
 

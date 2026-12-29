@@ -59,6 +59,7 @@ from .checks import (
     GpuModelValidCheck,
     GpuModelVerdictCheck,
     GpuPowerLimitCheck,
+    GpuProofCheck,
     GpuThermalThrottleCheck,
     GpuUsageCheck,
     GpuVramPrecheck,
@@ -546,6 +547,8 @@ class PipelineFactory:
                 PostRentalGpuRecheckCheck(),
                 # a sticky NVLink fault leaves every single-GPU check passing; NVLS cannot bind (23 Oct)
                 NvlinkFaultCheck(),
+                # log only, off by default: matrix work and a memory read on every card, once a day per node
+                GpuProofCheck(),
                 # DAH-2265 Plan 2: advisory, non-fatal — observes whether the executor has
                 # the recommended default image pre-pulled (DOCKER_PULL no-op). Runs here,
                 # after specs/gpu_model/driver are populated and the GPU is validated, on the
@@ -724,6 +727,7 @@ class PipelineFactory:
                 ),
                 PostRentalGpuRecheckCheck(),
                 NvlinkFaultCheck(),
+                GpuProofCheck(),
                 CachedTemplateVerificationCheck(),
                 RentedMidCycleCheck(),
                 VerifyXCheck(),

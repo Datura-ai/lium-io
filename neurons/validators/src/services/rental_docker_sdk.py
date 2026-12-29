@@ -473,6 +473,8 @@ class ContainerRunSpec:
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
+    # JSON of a seccomp profile; None keeps the daemon's default. Not in the repr: it is 12 KB
+    seccomp_profile: str | None = field(default=None, repr=False)
     sysctls: dict[str, str] = field(default_factory=dict)
     ulimits: tuple[ContainerUlimit, ...] = ()
     devices: tuple[DeviceMount, ...] = ()
@@ -2379,6 +2381,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
+        "security_opt": [f"seccomp={spec.seccomp_profile}"] if spec.seccomp_profile else None,
         "sysctls": spec.sysctls or None,
         "ulimits": _ulimits(spec.ulimits),
         "devices": _devices(spec.devices),

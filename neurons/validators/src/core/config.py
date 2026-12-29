@@ -746,6 +746,12 @@ class Settings(BaseSettings):
         env="RECLAIMABLE_SECURE_ENFORCE_FROM", default=datetime(2026, 12, 26, 12, tzinfo=UTC)
     )
 
+    # GpuProofCheck: once a day per node that is not rented, matrix work and a memory read on every card, logged as
+    # GPU_PROOF_SHADOW. Log only: no score, listing or verdict reads it.
+    GPU_PROOF_SHADOW_ENABLED: bool = Field(env="GPU_PROOF_SHADOW_ENABLED", default=False)
+    # how long a card may take to open what the validator picked; without it the check does not run. Kept out of the repo
+    GPU_PROOF_OPEN_SECONDS: float | None = Field(env="GPU_PROOF_OPEN_SECONDS", default=None)
+
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs
     # IDLE_DISK_WRITE with a shadow verdict against DISK_MIN_MB_PER_S. Logged only; ENFORCE_ENABLED is read by nothing

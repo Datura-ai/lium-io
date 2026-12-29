@@ -470,7 +470,9 @@ class RunningOutageTally:
     def unreachable_count(self) -> int:
         return sum(self._is_unreachable_by_node.values())
 
-    def add(self, job_results: list[JobResult], miner_hotkey: str) -> list[JobResult]:
+    def add(
+        self, job_results: list[JobResult], miner_hotkey: str, *, include_rented: bool = False
+    ) -> list[JobResult]:
         """Count one miner's results; return those that may be published now (none while the share is untrusted)."""
         checked, unreachable = _checked_and_unreachable(
             [
@@ -489,14 +491,16 @@ class RunningOutageTally:
             self.unreachable_count, self.checked_count
         ):
             return []
-        # DAH-5635: a rented node waits for the cycle, so its pod's reboot streak counts once
+        # DAH-5635: a rented node the wave checked waits for the cycle, so its pod's reboot streak counts once
         return [
             result
             for result in checked
             if _has_a_finding(result.availability_errors)
             and not result.is_successful
-            and not result.is_rented
-            and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
+            and (
+                include_rented
+                or not (result.is_rented or str(result.executor_info.uuid).lower() in self.rented_executor_ids)
+            )
         ]
 
     def _is_older_than_counted(self, result: JobResult, miner_hotkey: str) -> bool:

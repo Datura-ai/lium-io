@@ -700,6 +700,7 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
             volumes=(VolumeMount(source="volume_test", target="/workspace"),),
             restart_policy="unless-stopped",
             cap_add=("NET_ADMIN",),
+            seccomp_profile='{"defaultAction":"SCMP_ACT_ERRNO"}',
             sysctls={"net.ipv4.conf.all.src_valid_mark": "1"},
             devices=(
                 DeviceMount(
@@ -735,6 +736,7 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
         "Capabilities": [["gpu"]],
         "Options": {},
     }
+    assert api_client.host_config_kwargs["security_opt"] == ['seccomp={"defaultAction":"SCMP_ACT_ERRNO"}']
     assert api_client.host_config_kwargs["nano_cpus"] == 2_000_000_000
     assert api_client.host_config_kwargs["mem_limit"] == "8g"
     assert api_client.host_config_kwargs["storage_opt"] == {"size": "20g"}
