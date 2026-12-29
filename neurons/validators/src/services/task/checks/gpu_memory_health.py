@@ -461,8 +461,10 @@ class GpuMemoryHealthCheck:
             # an executor with no run, before or after, writes nothing
             if had_runs or kept:
                 await _save_reset_runs(ctx)
-        failing =[card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
+        failing = [card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
         streak = max((streaks[card] for card in failing), default=0)
+        # a card with a full run whose recovery action this read could not read keeps the run it had
+        unread = {c for c, n in reset_unread_streaks(ctx, report).items() if n >= RESET_REQUIRED_STREAK_LIMIT}
         if status == "flagged" or failing:
             flags = _cap(report.get("flags")) if status == "flagged" else [w for card in failing for w in cards[card]]
             if status != "flagged":
@@ -484,8 +486,6 @@ class GpuMemoryHealthCheck:
                 # this reads the report's full flags; "None" is a flag naming no card
                 full = report.get("flags") if status == "flagged" and isinstance(report.get("flags"), list) else []
                 named = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in full}
-                # a card whose recovery action this read could not read keeps the run it had
-                unread = {c for c, n in reset_unread_streaks(ctx, report).items() if n >= RESET_REQUIRED_STREAK_LIMIT}
                 broken = named | set(failing) | unread | set(card_fault_uuids(report) or [])
                 listed = {g.get("uuid") for g in (report.get("nvml") or {}).get("gpus") or [] if isinstance(g, dict)}
                 working = set() if "None" in broken else listed - {None} - broken
@@ -521,4 +521,5 @@ class GpuMemoryHealthCheck:
             what["stderr_tail"] = run.stderr[-OUTPUT_TAIL_CHARS:]
             message = Msg.UNKNOWN
         event = render_message(message, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=True, event=event)
+        proven = status == "ok" and not failing and not unread
+        return CheckResult(passed=True, event=event, updates={"idle_check_passed": True} if proven else {})

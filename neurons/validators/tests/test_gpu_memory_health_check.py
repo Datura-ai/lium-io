@@ -276,21 +276,24 @@ async def test_with_enforcement_off_a_broken_card_is_only_flagged(context_factor
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stdout, reason",
+    "stdout, reason, proven",
     [
-        (_report("ok", flags=[]), Msg.OK.reason),
+        (_report("ok", flags=[]), Msg.OK.reason, True),
         (
             _report("ok", flags=[], warnings=["gpu 1 (GPU-1): row remap pending"]),
             Msg.RESET_ADVISED.reason,
+            True,
         ),
-        (_report("error", flags=[], nvml={"available": False}), Msg.UNKNOWN.reason),
-        ("no marker", Msg.UNKNOWN.reason),
+        (_report("error", flags=[], nvml={"available": False}), Msg.UNKNOWN.reason, False),
+        ("no marker", Msg.UNKNOWN.reason, False),
     ],
 )
-async def test_a_healthy_or_unread_node_passes(context_factory, stdout, reason):
+async def test_a_healthy_or_unread_node_passes(context_factory, stdout, reason, proven):
     result = await GpuMemoryHealthCheck().run(make_ctx(context_factory, FakeRunner(stdout)))
 
     assert (result.passed, result.event.reason_code) == (True, reason)
+    # only a read of the cards says the check behind an earlier idle reset now passes
+    assert result.updates == ({"idle_check_passed": True} if proven else {})
 
 
 def test_the_read_runs_before_the_rented_short_circuit_in_every_pipeline():
@@ -408,8 +411,10 @@ async def test_a_card_with_a_full_reset_run_counts_as_broken_while_its_action_is
         await check.run(ctx(_report("ok", flags=[], warnings=RESET_REQUIRED)))
     nvml = {"available": True, "gpus": [BROKEN, {"index": 4, "uuid": "GPU-4", "recovery_action": None}]}
     result = await check.run(ctx(_report("flagged", flags=FLAGS, nvml=nvml)))
+    unflagged = await check.run(ctx(_report("ok", flags=[], nvml=nvml)))
 
     assert result.updates == (RENTED_RESET if reset else {})
+    assert unflagged.updates == ({} if reset else {"idle_check_passed": True})
 
 
 @pytest.mark.asyncio
