@@ -523,6 +523,45 @@ def test_free_disk_needs_room_for_the_images_before_the_first_pull(tmp_path):
     assert "Use a disk of at least 140 GB" in out
 
 
+def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images=""):
+    """data-root on a 200 GB disk, Docker 29's image store on the system disk with 46 GB free."""
+    bin_dir = _bin_dir(tmp_path, with_jq=False)
+    for name, body in {
+        "docker": f"""case "$*" in
+            *DriverStatus*) echo '[["driver-type","io.containerd.snapshotter.v1"]]' ;;
+            *DockerRootDir*) echo "$SYSBOX_SETUP_HOST_ROOT/var/lib/docker" ;;
+            "images -q") echo -n "{images}" ;;
+            "image inspect"*) exit 1 ;;
+            esac""",
+        "stat": f'case "$*" in "-f "*) echo {root_fs} ;; *containerd) echo 1 ;; *) echo {root_device} ;; esac',
+        "df": 'echo header; case "$*" in *containerd) free=46 ;; *) free=190 ;; esac; echo "/dev/x 1 1 $((free * 1048576)) 1% /"',
+    }.items():
+        (bin_dir / name).unlink(missing_ok=True)  # may be a link to the real tool
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("host", "moves"),
+    [
+        ({}, True),
+        ({"images": "abc123"}, False),       # switching would hide what Docker already has
+        ({"root_fs": "zfs"}, False),         # sysbox does not start there
+        ({"root_device": "1"}, False),       # one disk: nothing to win
+    ],
+)
+def test_the_images_go_to_the_owners_docker_disk_only_while_docker_is_empty(tmp_path, monkeypatch, host, moves):
+    # 29 Dec 2026: a 200 GB disk at /var/lib/docker stayed empty and VerifyX found 48 GB on the system disk
+    _host_with_docker_on_its_own_disk(tmp_path, **host)
+    monkeypatch.setattr(sys.modules[__name__], "_bin_dir", lambda *a, **k: tmp_path / "bin")
+    files = {"var/lib/containerd/.keep": "", "var/lib/docker/.keep": ""}
+    rc, _, _ = run_check(tmp_path, "data_root_should_hold_the_images", files=files)
+    assert (rc == 0) == moves
+    rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", files=files)
+    assert rc == 1 and "FIX  Free disk 46.0 GB on " in out and "/var/lib/containerd is below 130 GB" in out
+    assert '"containerd-snapshotter": false' in out
+
+
 def test_free_disk_needs_only_the_storage_test_once_the_images_are_pulled(tmp_path):
     rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", env={"STUB_DF_AVAIL_KB": str(120 * 1024 * 1024)})
     assert rc == 0, out

@@ -1741,11 +1741,35 @@ check_data_root_loop_dio() {
         "Keep it across reboots: https://github.com/Datura-ai/lium-io/blob/main/neurons/executor/README.md#docker-data-root-on-a-loop-image, or move the data-root to a real disk."
 }
 
+image_dir() {
+    # Docker 29's image store keeps the images and the containers' files in /var/lib/containerd, whatever data-root says
+    local store
+    store=$(host_path /var/lib/containerd)
+    if [ -d "$store" ] && docker info --format '{{json .DriverStatus}}' 2>/dev/null | grep -q io.containerd.snapshotter; then
+        echo "$store"
+    else
+        docker info --format '{{.DockerRootDir}}' 2>/dev/null
+    fi
+}
+
+data_root_should_hold_the_images() {
+    # an owner's big disk at Docker's data-root stays empty with that store: the images fill the system disk and VerifyX
+    # finds too little room. Turning the store off hides what Docker has, so only while Docker is empty; ext4 and xfs only,
+    # sysbox does not start on ZFS and some btrfs setups
+    local store root
+    store=$(image_dir); root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    [ -d "$store" ] && [ -d "$root" ] && [ "$store" != "$root" ] || return 1
+    [ -z "$(docker ps -aq 2>&1)$(docker images -q 2>&1)" ] || return 1
+    case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs) ;; *) return 1 ;; esac
+    [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
+    [ "$(df -Pk "$root" | awk 'NR == 2 {print $4}')" -gt "$(df -Pk "$store" | awk 'NR == 2 {print $4}')" ]
+}
+
 check_free_disk_for_node() {
     # VerifyX allocates MIN_FREE_STORAGE_GB on the node's filesystem; before the first `lium mine` the node's images
     # still have to come out of the same free space
-    local data_root free_kb free_gb needed_gb
-    data_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    local data_root free_kb free_gb needed_gb remedy
+    data_root=$(image_dir)
     if [ -z "$data_root" ] || [ ! -d "$data_root" ]; then data_root=/var/lib/docker; fi
     [ -d "$data_root" ] || data_root=/
     free_kb=$(df -Pk "$data_root" 2>/dev/null | awk 'NR == 2 {print $4}')
@@ -1758,8 +1782,12 @@ check_free_disk_for_node() {
         pf_pass "Free disk ${free_gb} GB on $data_root >= ${needed_gb} GB for the node's images and the validators' ${MIN_FREE_STORAGE_GB} GB storage test."
         return 0
     fi
+    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space / move Docker's data-root (\"data-root\" in /etc/docker/daemon.json, then sudo systemctl restart docker)."
+    if [ "$data_root" = "$(host_path /var/lib/containerd)" ]; then
+        remedy="$remedy Docker keeps its images in $data_root whatever data-root says, until /etc/docker/daemon.json also has \"features\": {\"containerd-snapshotter\": false} (Docker then no longer shows the images and containers it has now)."
+    fi
     pf_fix "Free disk ${free_gb} GB on $data_root is below ${needed_gb} GB — the validators' storage test needs ${MIN_FREE_STORAGE_GB} GB free after the node's images (~${NODE_IMAGES_GB} GB) are pulled, so \`lium mine\` would fail at validation." \
-        "Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space / move Docker's data-root (\"data-root\" in /etc/docker/daemon.json, then sudo systemctl restart docker)."
+        "$remedy"
 }
 
 resolve_preflight_ports() {
@@ -2520,6 +2548,11 @@ CONFIG='{"runtimes":{"sysbox-runc":{"path":"/usr/bin/sysbox-runc"},"nvidia":{"pa
 if docker_version_ge 29 5; then
     CONFIG=$(echo "$CONFIG" | jq -c '.features["time-namespaces"] = false')
     ok "Docker >= 29.5: disabling time namespaces for sysbox."
+fi
+
+if data_root_should_hold_the_images; then
+    CONFIG=$(echo "$CONFIG" | jq -c '.features["containerd-snapshotter"] = false')
+    ok "Docker's images go to its own disk, not to the system disk."
 fi
 
 mkdir -p /etc/docker
