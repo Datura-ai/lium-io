@@ -996,9 +996,7 @@ def _package_fallback_stats(
         "success": success,
         "cloudflare_fallback": package_gated,
         "execution_time_ms": network_execution.get("execution_time_ms"),
-        # the download fell back on a Cloudflare fault, so the verifier never ran the upload: its 0.0
-        # is no measurement (review 5695182456); verifyx.py caps the kept probes at MAX_KEPT_UPLOAD_PROBES
-        **({} if _is_positive_number(upload_speed) else {"cloudflare_upload_fallback": True}),
+        **_cloudflare_upload_mark(network_execution),
     }
     return stats, errors
 
@@ -1023,16 +1021,19 @@ def _verify_network_capacity_test(
         package_speed = (network_execution.get("download") or {}).get("speed_mbps")
         upload_speed = speedtest.get("upload_mbps")
         if _is_cloudflare_probe_failure(network_execution) and _is_positive_number(package_speed):
+            error = str(network_execution["error"])
+            # a download that gave a partial reading did not fail, it was only not waited for
+            if _partial_download_reading(network_execution) is not None:
+                error = ". ".join(
+                    part for part in error.split(". ") if part.startswith(("Cloudflare up", "Upload "))
+                )
             return _package_fallback_stats(
                 network_execution,
                 capacity_speed=capacity_speed,
                 package_speed=package_speed,
                 upload_speed=upload_speed,
+                errors=[f"Network execution failed: {error}"] if error else [],
                 record_tally=record_tally,
-                # a download that gave a partial reading did not fail, it was only not waited for
-                errors=[]
-                if _partial_download_reading(network_execution) is not None
-                else [f"Network execution failed: {network_execution.get('error', 'Unknown error')}"],
             )
         stats = {
             "download_speed": (
