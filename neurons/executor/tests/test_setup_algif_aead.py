@@ -35,9 +35,10 @@ def test_rule_and_unload(tmp_path, modules, before, rmmod, after, code, calls):
     chroot.chmod(0o755)
 
     env = {**os.environ, "ALGIF_SYS_ROOT": str(tmp_path), "PATH": f"{chroot.parent}:{os.environ['PATH']}"}
-    result = subprocess.run(["bash", str(SCRIPT)], env=env)
+    result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
 
     assert result.returncode == code
+    assert ("left as it is" in result.stdout) == (after != RULE)  # an owner's own file: the log says so
     assert (conf.read_text() if conf.exists() else None) == after
     assert ((tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else "") == calls
 
