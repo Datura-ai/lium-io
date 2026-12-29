@@ -18,7 +18,15 @@ then the code.
   cache was not there.
 - The exception is a cache volume that a container other than a filler mounts. The validator
   cannot remove it, so it stays used.
-- A cache volume is never mounted into a customer pod.
+- A cache volume is never mounted into a customer pod. Single files of it can be: a pod that starts a public model the
+  Dolphin weights volume holds gets that model's weights files, each on its own and read-only, under `/lium/model`.
+  The rules above stay the same for that volume: when it had to go, the pod downloads the model.
+  The mounts keep the volume on the node until the pod ends, so only a pod that has the whole node gets them, and only
+  when its volume and its container disk both fit beside it. A new rental's container disk gives way for that, by
+  half at most, and has it all when the files go before the pod starts (no start when a one-layer copy of its image
+  leaves too little for that). An edited or restarted pod keeps its limit, or
+  does without the files.
+  The code is `DockerService.find_cached_model` and `_disk_limit_beside_cached_model`.
 - The liumd scrape obeys this rule. The older Python scrape (`machine_scrape.py`) is frozen: it
   reports only the Engy cache as free.
 
@@ -49,7 +57,7 @@ The code is `DockerService.select_affordable_cache_volumes`.
 - **A rental needs the disk.** The validator removes cache volumes, the Engy cache first and then
   oldest first, until the rental fits. A rental with no ordered disk size removes nothing.
 - **The disk gets tight.** A node with no running filler that drops under the listing floor loses
-  its caches.
+  its caches, except one whose model files a pod mounts (section 1).
 - **The filler changes its model.** A start sweeps the older volumes of its own family.
 
 The code is `DockerService.reclaim_dphn_cache_for_rental`, `sweep_stale_cache_volumes` and

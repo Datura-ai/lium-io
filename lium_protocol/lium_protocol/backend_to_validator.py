@@ -133,6 +133,13 @@ class CacheVolume(pydantic.BaseModel):
     target: str
 
 
+class CachedModel(pydantic.BaseModel):
+    """A public Hugging Face model the node's DPHN weights cache holds, for a rental that starts this model."""
+
+    volume: str
+    repo: str
+
+
 class ClusterMembership(pydantic.BaseModel):
     """DAH-2620: this pod is one node of a multi-node group rental; the backend mints the WireGuard mesh."""
 
@@ -188,9 +195,15 @@ class ContainerCreateRequest(ContainerRequest):
     ships_sshd: bool | None = None
     gpu_power_limits: list[GpuPowerLimit] | None = None
     cache_volumes: list[CacheVolume] | None = None
+    # its blobs come read-only at /lium/model, each named by its hash; a node without them starts the pod without
+    cached_model: CachedModel | None = None
     # 1.18.0: False when the backend rents the pod part of its host; the validator then withholds the host-wide
     # devices whatever GPUs the host shows. None from an older backend: the validator's own count decides.
     whole_host: bool | None = None
+    # True on a recreate the platform started itself (not the renter's own reboot or edit): the replacement gets the
+    # writable layer of the pod's current container, or the recreate is refused and the pod stays as it was. Sent only
+    # to a validator that said `keeps_container_layer` at login: an older one ignores the field and starts the pod empty.
+    keep_container_layer: bool | None = None
 
 
 @BACKEND_MESSAGES.register
@@ -413,6 +426,8 @@ class RecheckExecutorRequest(BackendMessage):
 
     message_type: BackendMessageType = BackendMessageType.RecheckExecutorRequest
     executor_id: str
+    # why the check is asked for; the validator only records it, and an unknown value never refuses the request
+    reason: str | None = None
 
 
 @BACKEND_MESSAGES.register

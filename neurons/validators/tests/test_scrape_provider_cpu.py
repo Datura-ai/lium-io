@@ -182,6 +182,7 @@ def test_the_traffic_keys_are_registered_in_both_obfuscation_tables():
         "each_ssh_rx_bytes",
         "each_ssh_tx_bytes",
         "each_new_connections",
+        "each_over_limit_connections",
     }
 
     assert emitted <= original_keys
