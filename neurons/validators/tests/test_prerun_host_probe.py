@@ -458,6 +458,10 @@ async def test_create_container_probes_once_and_hands_it_to_every_consumer(
 
     assert _probe_kwarg(ds.build_gpu_docker_config_for_executor) is probe
     assert _probe_kwarg(ds.restore_tracked_gpu_power_limits) is probe
+    # the restore beside the volume step: a closed session can still count when the next one opens, and the create's
+    # own command needs its two as well (OpenSSH's default MaxSessions is 10)
+    beside_the_volume_step = ds.restore_tracked_gpu_power_limits.await_args_list[0].kwargs["concurrency"]
+    assert 2 * (beside_the_volume_step + 1) <= 10
     port_check = svc.wait_for_port_check_containers.await_args.kwargs
     assert port_check["probed_container_names"] is probe.port_check_container_names
     # the last-resort raise runs minutes after the probe and never takes it
