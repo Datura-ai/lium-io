@@ -142,6 +142,7 @@ class BootstrapHarness:
         self.nvidia_lib_dir = tmp_path / "lib"
         self.nvidia_lib_dir.mkdir()
         self.vulkan_icd_dir = tmp_path / "icd.d"
+        self.egl_vendor_dir = tmp_path / "egl_vendor.d"
         self.apt_etc = tmp_path / "apt"
         (self.apt_etc / "sources.list.d").mkdir(parents=True)
 
@@ -205,6 +206,7 @@ class BootstrapHarness:
             "LIUM_SSH_LOCK_TIMEOUT_SECS": "1",
             "LIUM_NVIDIA_LIB_DIRS": str(self.nvidia_lib_dir),
             "LIUM_VULKAN_ICD_DIR": str(self.vulkan_icd_dir),
+            "LIUM_EGL_VENDOR_DIR": str(self.egl_vendor_dir),
             "LIUM_APT_ETC": str(self.apt_etc),
             "LIUM_EXTRAS_LOG": str(self.root / "extras.log"),
             "LIUM_SSHD_MODE_FILE": str(self.root / "sshd-mode"),
@@ -438,21 +440,27 @@ def test_registers_the_egl_vulkan_driver_when_the_nvidia_egl_library_is_injected
     assert result.returncode == 0, result.stdout + result.stderr
     icd = (harness.vulkan_icd_dir / "nvidia_egl_icd.json").read_text()
     assert '"library_path":"libEGL_nvidia.so.0"' in icd
+    # sorted before Mesa's 50_mesa.json: OpenGL without a display ran on the CPU
+    assert '"library_path":"libEGL_nvidia.so.0"' in (harness.egl_vendor_dir / "10_nvidia.json").read_text()
 
 
 def test_leaves_vulkan_alone_without_the_nvidia_egl_library_or_with_an_egl_icd(harness):
     harness.mark_sshd_running()
     harness.run()
     assert not harness.vulkan_icd_dir.exists()
+    assert not harness.egl_vendor_dir.exists()
 
     (harness.nvidia_lib_dir / "libEGL_nvidia.so.0").touch()
     harness.vulkan_icd_dir.mkdir()
     (harness.vulkan_icd_dir / "image_icd.json").write_text('{"ICD":{"library_path":"libEGL_nvidia.so.0"}}')
+    harness.egl_vendor_dir.mkdir()
+    (harness.egl_vendor_dir / "image_egl.json").write_text('{"ICD":{"library_path":"libEGL_nvidia.so.0"}}')
 
     result = harness.run()
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert sorted(p.name for p in harness.vulkan_icd_dir.iterdir()) == ["image_icd.json"]
+    assert sorted(p.name for p in harness.egl_vendor_dir.iterdir()) == ["image_egl.json"]
 
 
 def test_vulkan_icd_only_registers_the_driver_and_starts_no_sshd(harness):
