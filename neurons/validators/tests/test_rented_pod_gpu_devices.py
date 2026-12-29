@@ -80,6 +80,8 @@ async def test_a_failed_device_read_does_not_recover_the_incident_and_a_full_rea
 GIVEN = f'[{{"DeviceIDs":["{UUIDS[0]}","{UUIDS[1]}"]}}]'
 SHORT = f"container_pod1|1|{UUIDS[1]}|{GIVEN}\ncontainer_pod2|6\n"
 FULL = f"container_pod1|2|{UUIDS[0]} {UUIDS[1]}|{GIVEN}\ncontainer_pod2|6\n"
+NONE_LEFT = f"container_pod1|0||{GIVEN}\ncontainer_pod2|6\n"
+OTHER_SHORT = f"container_pod1|1|{UUIDS[0]}|{GIVEN}\ncontainer_pod2|6\n"
 ECC = _report("flagged", flags=ECC_FLAGS)  # the other pod's card, still listed
 MEMORY_UNREAD = _report("error", flags=[])
 
@@ -138,9 +140,34 @@ async def test_a_container_loss_counts_from_its_first_short_read_not_from_the_li
     assert len(set(times)) == 1 and before <= times[0] <= after
 
     # a second card lost later counts from its own scrape
-    none_left = FakeSSH(f"container_pod1|0||{GIVEN}\ncontainer_pod2|6\n")
-    [post] = await _split_cycle(context_factory, services, none_left, ECC)
+    [post] = await _split_cycle(context_factory, services, FakeSSH(NONE_LEFT), ECC)
     assert post["first_seen_at"] == times[0] and post["observed_at"] > after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_answer", [None, NOTIFIED])
+@pytest.mark.parametrize("later_read, gone", [(NONE_LEFT, UUIDS[:2]), (OTHER_SHORT, UUIDS[1:2])])
+async def test_a_card_lost_later_counts_from_the_read_that_showed_it_while_reports_get_no_answer(
+    context_factory, first_answer, later_read, gone
+):
+    services = _services(first_answer)
+    await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    [first] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    assert first["missing_uuids"] == UUIDS[:1] and first["observed_at"] == first["first_seen_at"]
+
+    before = datetime.now(UTC).isoformat()
+    services.backend.report_rented_gpu_drop.return_value = None
+    [lost] = await _split_cycle(context_factory, services, FakeSSH(later_read), ECC)
+    after = datetime.now(UTC).isoformat()
+    [unread] = await _split_cycle(context_factory, services, FakeSSH(), ECC)
+    services.backend.report_rented_gpu_drop.return_value = NOTIFIED
+    [retry] = await _split_cycle(context_factory, services, FakeSSH(later_read), ECC)
+
+    assert unread["observed_at"] < first["observed_at"]
+    for post in (lost, retry):
+        assert post["missing_uuids"] == gone and post["first_seen_at"] == first["first_seen_at"]
+        assert before <= post["observed_at"] == lost["observed_at"] <= after
+    assert await _split_cycle(context_factory, services, FakeSSH(later_read), ECC) == []
 
 
 @pytest.mark.asyncio

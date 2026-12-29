@@ -319,6 +319,9 @@ class DropMark:
     devices: bool = False
     # the first of those short reads, until a report of it is acknowledged: the loss is credited from there
     short_since: str | None = None
+    # the last of them: when a card was first seen gone that the read before still had, the device nodes left, and the
+    # missing cards
+    short_read: list[Any] | None = None
     # DAH-7421: the cards NVML asked to reset; each stays reported until a read of its recovery action clears it
     reset_uuids: list[str] = field(default_factory=list)
     # the cards the incident named for uncorrected ECC and for a hardware fault: an unread read keeps them named;
@@ -807,12 +810,21 @@ class RentedGpuDropCheck:
                 mark = DropMark(now_iso, recorded=mark.recorded, unanswered=mark.unanswered)
             else:
                 mark = replace(mark, consecutive_cycles=mark.consecutive_cycles + 1)
+            short_read = mark.short_read if was_short else None
+            more_lost = False
+            if short is not None:
+                seen_at, nodes, cards = short_read or (now_iso, short.pod_devices, short.missing_uuids)
+                more_lost = short.pod_devices < nodes or bool(cards and set(short.missing_uuids) - set(cards))
+                short_read = [now_iso if more_lost else seen_at, short.pod_devices, short.missing_uuids]
+            short_since = mark.short_since if was_short else now_iso
             mark = replace(
                 mark,
                 ecc=mark.ecc or bool(drop.ecc_uuids),
                 hw=mark.hw or bool(drop.hw_uuids),
                 devices=short is not None or (devices_unread and was_short),
-                short_since=mark.short_since if was_short else now_iso,
+                # a card lost after an acknowledged report is owed a report of its own, in the same incident
+                short_since=short_since or (mark.first_seen_at if more_lost else None),
+                short_read=short_read,
                 reset_uuids=reset_cards,
                 # a cycle with no read (the renter-reset report) keeps the incident's unread ECC and hardware cards
                 ecc_uuids=sorted({*drop.ecc_uuids, *held_ecc}),
@@ -841,8 +853,9 @@ class RentedGpuDropCheck:
                         return None
                 observed_at = now_iso
                 if device_loss and mark.short_since:
-                    observed_at = mark.short_since
-                    mark = replace(mark, first_seen_at=observed_at)
+                    # not the loss's start: a card that went later, before any report got through, was still there then
+                    observed_at = mark.short_read[0]
+                    mark = replace(mark, first_seen_at=mark.short_since)
                 elif listed_only and devices_unread and was_short:
                     # no read of the pod's devices is no proof they are back. From a scrape older than the newest it has,
                     # the backend adds the card's fault and leaves the lost count, so no credit ends or starts later
