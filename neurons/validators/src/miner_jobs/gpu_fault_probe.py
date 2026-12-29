@@ -1069,8 +1069,9 @@ def xid_lines() -> dict:
     if out.returncode != 0:
         return {"available": False, "error": (out.stderr or "").strip()[:200]}
     lines = [line.strip() for line in out.stdout.splitlines() if "NVRM: Xid" in line]
-    # the next read's baseline: the last line's kernel time, 0 with no Xid yet, None when lines carry no time
-    last_ts = kernel_ts(lines[-1]) if lines else 0.0
+    # the next read's baseline: the latest kernel time, 0 with no Xid yet, None when lines carry no time
+    times = [ts for line in lines if (ts := kernel_ts(line)) is not None]
+    last_ts = max(times, default=None) if lines else 0.0
     return {"available": True, "count": len(lines), "last_ts": last_ts, "last": lines[-5:], "lines": lines}
 
 
@@ -1105,11 +1106,12 @@ def xid_faults(
     if not (before.get("available") and after.get("available")):
         return [], []
     old_lines, new_lines = before.get("lines") or [], after.get("lines") or []
-    last_ts = kernel_ts(old_lines[-1]) if old_lines else None
-    if last_ts is None:  # no line yet, or a host that logs no kernel time
+    if old_lines and kernel_ts(old_lines[-1]) is not None:
+        # kernel times make each line unique; their order in the log is not strict
+        seen = set(old_lines)
+        new_lines = [line for line in new_lines if line not in seen]
+    else:  # no line yet, or a host that logs no kernel time
         new_lines = new_lines[len(old_lines) :]
-    else:  # by kernel time, as in card_xid_faults
-        new_lines = [line for line in new_lines if (ts := kernel_ts(line)) is not None and ts > last_ts]
     faults, other = [], []
     for line in new_lines:
         pci = re.search(r"Xid \(PCI:([0-9a-fA-F:.]+)\)", line)

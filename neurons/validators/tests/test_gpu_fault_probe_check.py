@@ -766,6 +766,7 @@ def test_new_xid_lines_count_only_for_probed_cards_and_hardware_types():
     # fault must not be scored against this executor; an application Xid on our own card is not hardware either
     namespace = _probe_namespace("xid_faults", "kernel_ts", "pci_key", "SOFTWARE_XIDS")
     import re as _re
+    import types as _types
 
     namespace["re"] = _re
     xid_faults, pci_key = namespace["xid_faults"], namespace["pci_key"]
@@ -795,11 +796,19 @@ def test_new_xid_lines_count_only_for_probed_cards_and_hardware_types():
     assert xid_faults({"available": False}, after, {"0000:81:00"}) == ([], [])
     assert xid_faults(before, before, {"0000:81:00"}) == ([], [])
 
-    # with kernel times, a new line is one later than the last line of the first read
+    # with kernel times, a new line is one the first read did not have
     old = [f"[  {t}.0] NVRM: Xid (PCI:0000:81:00): 31, pid=1, old line" for t in (90, 95, 100)]
     new = "[  104.5] NVRM: Xid (PCI:0000:81:00): 79, pid=0, GPU has fallen off the bus."
     by_time = xid_faults({"available": True, "lines": old}, {"available": True, "lines": [*old[1:], new]}, {"0000:81:00"})
     assert by_time == (["new NVRM Xid on a probed GPU: " + new], [])
+
+    # the kernel can write two lines out of time order: an unchanged log has no new line, in either check
+    swapped = {"available": True, "lines": [new, old[2]]}
+    assert xid_faults(swapped, swapped, {"0000:81:00"}) == ([], [])
+    dmesg = _types.SimpleNamespace(returncode=0, stdout="\n".join(swapped["lines"]))
+    lines_ns = _probe_namespace("xid_lines", "kernel_ts", "DMESG_TIMEOUT_SECONDS")
+    lines_ns |= {"re": _re, "subprocess": _types.SimpleNamespace(run=lambda *a, **k: dmesg, TimeoutExpired=OSError)}
+    assert lines_ns["xid_lines"]()["last_ts"] == 104.5
 
 
 def test_nvml_snapshot_runs_in_a_fork_with_a_deadline():
