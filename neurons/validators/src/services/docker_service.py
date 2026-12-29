@@ -15476,11 +15476,12 @@ class DockerService:
                                     failure="Jupyter setup's docker exec failed",
                                 )
                                 # The pod works without Jupyter, and the renter can install it again on the pod page.
-                                # Only a pod that nobody could reach is not worth keeping: no SSH (no key, or the
-                                # bootstrap above failed) and no command of its own.
-                                if (not payload.user_public_keys or soft_failed_step) and not (
-                                    custom_options and (custom_options.startup_commands or "").strip()
-                                ):
+                                # Not worth keeping: a pod whose image has ended (a crash loop), and one that nobody
+                                # could reach: no SSH (no key, or the bootstrap above failed) and no command of its own.
+                                if (
+                                    (not payload.user_public_keys or soft_failed_step)
+                                    and not (custom_options and (custom_options.startup_commands or "").strip())
+                                ) or await _image_exited(jupyter_exc, docker_client, container_name=container_name):
                                     raise
                                 jupyter_token = None
                             # run_jupyter's last exec does not check its exit status: a kill mid-exec
