@@ -409,11 +409,11 @@ class BackendClient:
         )
         return response.root if response is not None else None
 
-    async def pause_default_job(self, executor_uuid: str) -> DefaultJobPauseResponse | None:
+    async def pause_default_job(self, *, miner_hotkey: str, executor_uuid: str) -> DefaultJobPauseResponse | None:
         """Ask the backend to stop Lium's Default Job on an idle node for a while; the backend decides."""
         return await self._signed_request(
             "POST",
-            f"/internal/executors/{executor_uuid}/default-job/pause",
+            f"/internal/executors/{executor_uuid}/default-job/pause?miner_hotkey={miner_hotkey}",
             DefaultJobPauseResponse,
             timeout=10,
         )

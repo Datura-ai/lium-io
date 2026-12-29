@@ -18,7 +18,7 @@ from services.task.checks.capability import CapabilityCheck
 from tests.helpers import build_services, build_state, default_executor
 
 NODE = "executor-123"
-ASKED_KEY = f"default_job_pause_asked:{NODE}"
+ASKED_KEY = f"default_job_pause_asked:miner-hotkey:{NODE}"
 PROBE_PASS_KEY = f"{RENTAL_PROBE_OK_PREFIX}:{NODE}"
 SPECS = {
     "gpu": {"count": 2, "details": [{"name": "NVIDIA GeForce RTX 4090", "uuid": f"GPU-{i}"} for i in range(2)]},
@@ -87,7 +87,7 @@ async def test_a_due_node_is_asked_once_a_day_and_its_pass_is_unchanged(context_
     first = await _pass_of(context_factory, services, rented_data=_held_by_default_job())
     second = await _pass_of(context_factory, services, rented_data=_held_by_default_job())
 
-    services.backend.pause_default_job.assert_awaited_once_with(NODE)
+    services.backend.pause_default_job.assert_awaited_once_with(miner_hotkey="miner-hotkey", executor_uuid=NODE)
     assert services.redis.ttl[ASKED_KEY] == 24 * 60 * 60
     assert first.passed and second.passed
     assert first.event.what_we_saw == second.event.what_we_saw == {"filler_container": "filler_active"}
@@ -182,7 +182,7 @@ async def test_other_cards_or_a_reboot_make_the_node_due_again(context_factory, 
 
     await _pass_of(context_factory, services, rented_data=_held_by_default_job(), **changed)
 
-    services.backend.pause_default_job.assert_awaited_once_with(NODE)
+    services.backend.pause_default_job.assert_awaited_once_with(miner_hotkey="miner-hotkey", executor_uuid=NODE)
 
 
 @pytest.mark.asyncio
@@ -200,7 +200,31 @@ async def test_the_all_cards_run_after_a_pause_changes_nothing_but_the_log(conte
     verdict = next(record.msg.extra for record in caplog.records if "All-cards verdict" in record.getMessage())
     assert (verdict["outcome"], verdict["card_refused"]) == ("failed", True)
     assert [mismatch["card_index"] for mismatch in verdict["gpu_model_mismatches"]] == [1]
-    assert verdict["default_job_pause_asked_at"] == int(services.redis.store[ASKED_KEY])
+    assert verdict["after_default_job_pause"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_pause_mark_keeps_the_run_log_only(context_factory, services):
+    services.redis.store[ASKED_KEY] = "not a time"
+    services.validation.card_reasons = ("", "no_answer")
+
+    result = await _pass_of(context_factory, services)
+
+    assert result.passed
+    assert services.redis.store[PROBE_PASS_KEY] == "1764230400"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_pause_leaves_the_next_run_as_it_was(context_factory, services):
+    services.backend.pause_default_job.return_value = DefaultJobPauseResponse(paused=False)
+    await _pass_of(context_factory, services, rented_data=_held_by_default_job())
+    await _pass_of(context_factory, services, rented_data=_held_by_default_job())
+    services.validation.card_reasons = ("", "no_answer")
+
+    await _pass_of(context_factory, services)
+
+    services.backend.pause_default_job.assert_awaited_once()
+    assert services.redis.store[PROBE_PASS_KEY] == rental_probe._PASS_REVOKED_VALUE
 
 
 @pytest.mark.asyncio

@@ -75,10 +75,10 @@ ALLCARDS_DEFERRED_KEY = "allcards_deferred:{miner_hotkey}:{executor_uuid}"
 
 # DAH-9162: on these nodes Default Job is paused once a day, so the all-cards proof runs on idle cards.
 DEFAULT_JOB_PAUSE_CANARY_PERCENT = 10
-DEFAULT_JOB_PAUSE_ASKED_KEY = "default_job_pause_asked:{executor_uuid}"
+DEFAULT_JOB_PAUSE_ASKED_KEY = "default_job_pause_asked:{miner_hotkey}:{executor_uuid}"
 DEFAULT_JOB_PAUSE_ASKED_AT_MOST_ONCE_PER_SECONDS = 24 * 60 * 60
 # The all-cards proof gave a verdict on these cards since this boot.
-ALLCARDS_JUDGED_KEY = "allcards_judged:{executor_uuid}:{cards_and_boot}"
+ALLCARDS_JUDGED_KEY = "allcards_judged:{miner_hotkey}:{executor_uuid}:{cards_and_boot}"
 ALLCARDS_JUDGED_VALID_SECONDS = 24 * 60 * 60
 
 
@@ -302,10 +302,9 @@ class CapabilityCheck:
         if allcards is not None and not allcards_enforced():
             # shadow: the verdict is logged, never acted on
             verdict_log = allcards.as_dict()
-            pause_asked_at = await _recent_default_job_pause_asked_at(ctx)
-            if pause_asked_at is not None:
+            if await _all_cards_run_follows_a_default_job_pause(ctx):
                 # the run we emptied the cards for: what it says about each card is logged too, and only logged
-                verdict_log["default_job_pause_asked_at"] = pause_asked_at
+                verdict_log["after_default_job_pause"] = True
                 verdict_log["card_refused"] = card_refused
                 verdict_log["gpu_model_mismatches"] = [
                     mismatch.as_dict() for mismatch in gpu_model_mismatches(specs, None, card_metrics)
@@ -570,27 +569,32 @@ async def _ask_to_pause_default_job_for_all_cards_proof(ctx: Context) -> None:
         return
     if not first_ask_today:
         return
-    answer = await ctx.services.backend.pause_default_job(ctx.executor.uuid)
+    answer = await ctx.services.backend.pause_default_job(
+        miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid
+    )
     paused = answer.paused if answer is not None else None
+    if paused is False:
+        # still today's ask, but no pause follows it
+        await _redis_set(ctx, DEFAULT_JOB_PAUSE_ASKED_KEY, DEFAULT_JOB_PAUSE_ASKED_AT_MOST_ONCE_PER_SECONDS, value="0")
     logger.info(_m("Default Job pause asked", extra=get_extra_info({**ctx.default_extra, "paused": paused})))
 
 
-async def _recent_default_job_pause_asked_at(ctx: Context) -> int | None:
-    # an ask within the last two cycles; Default Job is back on the node after that
+async def _all_cards_run_follows_a_default_job_pause(ctx: Context) -> bool:
+    # a canary asked within the last two cycles; Default Job is back on the node after that
+    if not _is_default_job_pause_canary(ctx):
+        return False
     try:
-        raw = await ctx.services.redis.get(_allcards_key(ctx, DEFAULT_JOB_PAUSE_ASKED_KEY))
-    except Exception as exc:  # noqa: BLE001
+        asked_at = await ctx.services.redis.get(_allcards_key(ctx, DEFAULT_JOB_PAUSE_ASKED_KEY))
+        return asked_at is not None and time.time() - int(asked_at) <= _cycle_seconds() * 2
+    except Exception as exc:  # noqa: BLE001 — unknown: the run may be ours, so it is only logged
         logger.warning(_m("Default Job pause read failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
-        return None
-    if raw is None or time.time() - int(raw) > _cycle_seconds() * 2:
-        return None
-    return int(raw)
+        return True
 
 
 def _allcards_judged_key(ctx: Context) -> str:
     cards_and_boot = [*split_uuids(ctx.state.gpu_uuids or ""), str(ctx.state.specs.get("boot_id"))]
     return ALLCARDS_JUDGED_KEY.format(
-        executor_uuid=ctx.executor.uuid, cards_and_boot=zlib.crc32(",".join(cards_and_boot).encode())
+        miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid, cards_and_boot=zlib.crc32(",".join(cards_and_boot).encode())
     )
 
 

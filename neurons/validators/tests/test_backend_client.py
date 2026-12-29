@@ -838,12 +838,14 @@ async def test_a_rented_list_read_carries_the_time_this_validator_asked_not_a_wi
 async def test_pause_default_job_posts_to_the_node_and_reads_the_answer(client):
     client._signed_request = AsyncMock(return_value=DefaultJobPauseResponse(paused=True))
 
-    answer = await client.pause_default_job("11111111-1111-1111-1111-111111111111")
+    answer = await client.pause_default_job(
+        miner_hotkey="5MinerA", executor_uuid="11111111-1111-1111-1111-111111111111"
+    )
 
     assert answer.paused is True
     client._signed_request.assert_awaited_once_with(
         "POST",
-        "/internal/executors/11111111-1111-1111-1111-111111111111/default-job/pause",
+        "/internal/executors/11111111-1111-1111-1111-111111111111/default-job/pause?miner_hotkey=5MinerA",
         DefaultJobPauseResponse,
         timeout=10,
     )
