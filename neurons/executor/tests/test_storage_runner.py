@@ -2349,12 +2349,13 @@ def test_backup_keeps_its_snapshot_during_lock_cleanup(monkeypatch: pytest.Monke
     assert (result.result_quality, result.exit_code) == (OperationResultQuality.PARTIAL, 128 + signal.SIGTERM)
 
 
-@pytest.mark.parametrize("listing", ["saved", "saved-then-stalled", "saved-then-failed", "cut-off", "not-saved", "refused", "stalled"])
+@pytest.mark.parametrize("listing", [
+    "saved", "saved-after-expiry", "saved-then-stalled", "saved-then-failed", "cut-off", "not-saved", "refused", "stalled",
+])
 def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
     monkeypatch: pytest.MonkeyPatch, listing: str
 ) -> None:
-    session = _ReporterSession()
-    monkeypatch.setattr(_ReporterResponse, "json", lambda self: {})
+    session = _RenewalSession()
     operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
     reporter = StorageEventReporter(
         OPERATION_ID,
@@ -2379,8 +2380,12 @@ def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
     saved = [{"id": SNAPSHOT_ID, "summary": {"files_new": 3, "total_files_processed": 7, "total_bytes_processed": 9}}]
     answers = {
         "saved": ["echo", json.dumps(saved)],
+        "saved-after-expiry": [
+            "sh", "-c", 'if [ "$AWS_SESSION_TOKEN" = token-1 ]; then echo "$0"; else echo "$1" >&2; exec sleep 20; fi',
+            json.dumps(saved), EXPIRED_LINE,
+        ],
         "saved-then-stalled": ["sh", "-c", 'echo "$0"; exec sleep 20', json.dumps(saved)],
-        "saved-then-failed": ["sh", "-c", 'echo "$0"; exit 1', json.dumps(saved)],
+        "saved-then-failed": ["sh", "-c", 'echo "$0"; echo "$1" >&2; exit 1', json.dumps(saved), EXPIRED_LINE],
         "cut-off": ["sh", "-c", 'printf %s "$0"; exec sleep 20', json.dumps(saved)[:-5]],
         "not-saved": ["echo", "[]"],
         "refused": ["false"],
@@ -2397,14 +2402,16 @@ def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
         assert (result.status, result.result_quality) == ("COMPLETED", OperationResultQuality.PARTIAL)
         assert result.snapshot_id == SNAPSHOT_ID
         events.result(result)
-        sent = session.requests[-1]["json"]
+        sent = session.puts[-1]["json"]
         assert (sent["snapshot_id"], sent["total_files"], sent["total_bytes"], sent["files_new"]) == (SNAPSHOT_ID, 7, 9, 3)
     else:
         with pytest.raises(ResticOperationError, match="the pod stopped or was removed") as error:
             runner._backup()
         events.diagnostic(str(error.value))
         events.result(ResticResult("FAILED", None, None, 1))
-        assert session.requests[-1]["json"]["error_message"] == str(error.value)  # not restic's shutdown error
+        assert session.puts[-1]["json"]["error_message"] == str(error.value)  # not restic's shutdown error
+    assert len(session.posts) == (1 if listing == "saved-after-expiry" else 0)
+    assert all(0 < post["timeout"] < 1.5 for post in session.posts)
     assert asked[1:] == [["snapshots", "--json", "--tag", f"lium-operation:{OPERATION_ID}"]]  # after the backup itself
 
 

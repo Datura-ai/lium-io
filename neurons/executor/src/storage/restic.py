@@ -455,7 +455,7 @@ class ResticStorageRunner:
         # runs in the helper, on the default bridge: the executor's compose-network DNS is not involved
         return self._supervised_run(self._restic_command(restic_arguments))
 
-    def _supervised_run(self, command: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    def _supervised_run(self, command: list[str]) -> subprocess.CompletedProcess[str]:
         # restic retries S3 for ~15 min on its own; heartbeat meanwhile so the backend does not mark the run stale.
         # shortcut: on cancellation the read-only restic child is left to exit by itself; use Popen if that matters.
         results: queue.Queue[subprocess.CompletedProcess[str] | BaseException] = queue.Queue()
@@ -463,7 +463,7 @@ class ResticStorageRunner:
         def run() -> None:
             try:
                 results.put(
-                    subprocess.run(command, env=self._environment, capture_output=True, text=True, timeout=timeout)
+                    subprocess.run(command, env=self._environment, capture_output=True, text=True)
                 )
             except BaseException as error:  # noqa: BLE001 - re-raised in the caller's thread
                 results.put(error)
@@ -602,10 +602,12 @@ class ResticStorageRunner:
                     raise
                 renewals += 1
                 # restic resumes from the blobs its repository already indexed
-                self._renew_credentials()
+                if not self._renew_credentials():
+                    raise ResticOperationError("storage credentials expired and could not be renewed")
+                self._events.diagnostic("storage credentials expired; renewed them, restarting the backup")
                 continue
             if self._deferred_pod_error and not _snapshot_id(summary):
-                summary = self._saved_snapshot()
+                summary = self._saved_snapshot(can_renew=renewals < CREDENTIAL_RENEWALS)
                 if summary is None:
                     self._events.rerun()  # restic's own shutdown error must not hide the reason
                     raise self._deferred_pod_error
@@ -639,36 +641,59 @@ class ResticStorageRunner:
             + (" without a snapshot ID" if not snapshot_id else "")
         )
 
-    def _saved_snapshot(self) -> Mapping[str, object] | None:
+    def _snapshot_listing(self, command: list[str], deadline: float) -> tuple[bytes | None, bool]:
+        with subprocess.Popen(command, env=self._environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as lookup:
+            try:
+                while True:
+                    try:
+                        printed, errors = lookup.communicate(timeout=min(1.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired as late:
+                        printed, errors = late.stdout, late.stderr
+                    lines = (errors or b"").splitlines() + (printed or b"").splitlines()
+                    expired = any(_lookup_expired(line) for line in lines)
+                    if lookup.returncode is not None or expired or time.monotonic() >= deadline:
+                        return printed, expired
+                    self._events.heartbeat_if_due()
+                    self._raise_if_cancellation_requested()
+            finally:
+                if lookup.poll() is None:
+                    lookup.kill()
+
+    def _saved_snapshot(self, *, can_renew: bool) -> Mapping[str, object] | None:
         """restic saves the snapshot before it prints the summary: one stopped in between is found by its tag"""
         tag = f"lium-operation:{self._operation.operation_id}"
         command = self._restic_command(["snapshots", "--json", "--tag", tag])
-        try:
-            printed = self._supervised_run(command, timeout=SAVED_SNAPSHOT_LOOKUP_SECONDS).stdout
-        except subprocess.TimeoutExpired as late:
-            printed = late.stdout
-        # a printed list counts however restic ended: removing its lock afterwards can fail or hang
-        try:
-            snapshots = json.loads(printed or "")
-        except ValueError:
-            return None
-        if not snapshots or not isinstance(snapshots, list):
-            return None
+        deadline = time.monotonic() + SAVED_SNAPSHOT_LOOKUP_SECONDS
+        while True:
+            self._raise_if_cancellation_requested()
+            printed, expired = self._snapshot_listing(command, deadline)
+            # a printed list counts however restic ended: removing its lock afterwards can fail or hang
+            try:
+                snapshots = json.loads(printed or "[]")
+            except ValueError:
+                snapshots = None
+            if snapshots and isinstance(snapshots, list):
+                break
+            if not expired or not can_renew or not self._operation.repository.session_token:
+                return None
+            if not self._renew_credentials(deadline=deadline) or time.monotonic() >= deadline:
+                return None
+            can_renew = False
         saved = snapshots[-1]
         summary = {**(saved.get("summary") or {}), "message_type": "summary", "snapshot_id": saved["id"]}
         self._events.restic_event(summary)  # the backend gets the file and byte counts too
         return summary
 
-    def _renew_credentials(self) -> None:
+    def _renew_credentials(self, *, deadline: float | None = None) -> bool:
         reporter = self._events.reporter
-        credentials = reporter.renew_credentials() if reporter else None
+        credentials = reporter.renew_credentials(deadline=deadline) if reporter else None
         if not credentials:
-            raise ResticOperationError("storage credentials expired and could not be renewed")
+            return False
         self._operation = replace(
             self._operation, repository=replace(self._operation.repository, **credentials)
         )
         self._environment = self._build_environment()
-        self._events.diagnostic("storage credentials expired; renewed them, restarting the backup")
+        return True
 
     def _restore(self) -> ResticResult:
         if self._operation.engine is StorageEngine.TAR_AWS_CLI:
@@ -1194,6 +1219,14 @@ def _credentials_expired(error_text: str) -> bool:
     # Only the last ": " component counts, so a file name like "open ExpiredToken.java: ..." never matches.
     normalized = "".join(error_text.rsplit(":", 1)[-1].casefold().split()).rstrip(".")
     return normalized in ("expiredtoken", "theprovidedtokenhasexpired")
+
+
+def _lookup_expired(line: bytes) -> bool:
+    try:
+        payload = json.loads(line)
+    except ValueError:
+        return _credentials_expired(line.decode(errors="replace"))
+    return isinstance(payload, dict) and _credentials_expired(_error_text(payload))
 
 
 def _only_vanished_files(errors: list[tuple[str, str]]) -> bool:
