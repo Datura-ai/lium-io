@@ -35,6 +35,7 @@ from ...const import (
 )
 from core.config import settings
 from services.gpu_reset import renter_gpu_reset_in_progress
+from services.nvidia_devices import is_missing_gpu_link_error, link_gpus
 from services.rental_docker_sdk import _authorized_keys_lock
 from services.redis_service import (
     EXECUTOR_CREATE_LOCK_TIMEOUT,
@@ -302,6 +303,84 @@ class HalfStartedStopRetryCheck:
             Msg.HALF_STARTED_STOPS_RETRIED, ctx=ctx, check_id=self.check_id, what={"executor_uuid": ctx.executor.uuid}
         )
         return CheckResult(passed=True, event=event)
+
+
+class MissingGpuLinkCheck:
+    """DAH-8897: a host reboot removes the links a partial rental's GPUs are attached by, so Docker refuses its start.
+    Makes the links and starts every rental and Default Job refused for that, before any pod is judged and in a
+    maintenance window too: Docker started them at boot itself while they had device numbers. A container that does not
+    start never keeps the next one down."""
+
+    check_id = "executor.recover.missing_gpu_links"
+    # starts containers on the host: never replayed after a dropped session
+    replays_after_session_drop = False
+    fatal = False
+
+    async def run(self, ctx: Context) -> CheckResult:
+        started: list[str] = []
+        try:
+            await self._start_refused(ctx, started)
+        except Exception as exc:  # noqa: BLE001 — a dead transport is judged by the checks after this one
+            _log_recovery_failed("MISSING_GPU_LINK_START_FAILED", ctx, None, None, exc)
+        event = render_message(
+            Msg.MISSING_GPU_LINKS_CHECKED, ctx=ctx, check_id=self.check_id, what={"started_containers": started}
+        )
+        return CheckResult(passed=True, event=event)
+
+    async def _start_refused(self, ctx: Context, started: list[str]) -> None:
+        rented_executor, rented_data = rental_of_this_node(ctx), ctx.state.rented_data
+        pods = {pod.docker_container_name: pod for pod in (rented_executor.pods if rented_executor else [])}
+        names = [*pods, *(rented_data.get_filler_containers(ctx.executor.uuid) if rented_data else [])]
+        if not names or not ctx.executor_ssh_private_key:
+            return
+        # a name without a container only adds a line to stderr
+        listed = await ctx.ssh.run(
+            "/usr/bin/docker inspect -f "
+            "'{{if not .State.Running}}{{.Name}} {{.State.FinishedAt}} {{json .State.Error}}{{end}}' "
+            f"{shlex.join(names)}",
+            timeout=POD_READ_RESERVE_SECONDS,
+        )
+        rows = [line.lstrip("/").split(" ", 2) for line in (listed.stdout or "").splitlines() if line.strip()]
+        refused = [row for row in rows if is_missing_gpu_link_error(row[-1])]
+        if not refused or not await link_gpus(ctx.ssh):
+            return
+        kept_for_the_checks = task_seconds_left(ctx) / 2
+        for index, (name, finished_at, error) in enumerate(refused):
+            pod = pods.get(name)
+            pod_id = pod.pod_id if pod else name.removeprefix(FILLER_CONTAINER_PREFIX)
+            # an equal share of what is left: a start that hangs leaves the others their turn
+            share = (task_seconds_left(ctx) - kept_for_the_checks) / (len(refused) - index)
+            try:
+                async with _no_create_in_flight(ctx, pod_id, pod.status if pod else None) as clear:
+                    if not clear:
+                        continue
+                    async with asyncio.timeout(min(_RECOVERY_DEADLINE_SEC, share)):
+                        if pod is None:
+                            result = await ctx.ssh.run(f"/usr/bin/docker start {shlex.quote(name)}")
+                            if result.exit_status != 0:
+                                raise RuntimeError((result.stderr or "").strip())
+                        elif not await self._start_rental(ctx, pod, finished_at, error):
+                            continue
+                started.append(name)
+            except Exception as exc:  # noqa: BLE001 — the next container still gets its start
+                _log_recovery_failed("MISSING_GPU_LINK_START_FAILED", ctx, name, pod_id, exc)
+
+    async def _start_rental(self, ctx: Context, pod: RentedPod, finished_at: str, error: str) -> bool:
+        rental_active = await ctx.services.backend.get_pod_rental_active(pod.pod_id)
+        if rental_active is None or _rental_ended(rental_active):
+            return False
+        # the pod recovery guards the pod's network, mounts an encrypted volume again and brings sshd back
+        if not await _recover_pod_after_stale_vloopback_mount(
+            ctx,
+            pod.docker_container_name,
+            pod.pod_id,
+            {"container_error": error},
+            rental_active.local_volume_path,
+            pod.container_id,
+        ):
+            return False
+        await _report_host_reboot_recovery(ctx, pod.pod_id, finished_at)
+        return True
 
 
 class TenantEnforcementCheck:

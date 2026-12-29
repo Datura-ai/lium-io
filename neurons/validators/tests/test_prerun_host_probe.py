@@ -50,6 +50,7 @@ from services.host_memory_guard import host_memory_guard_script
 from services.image_flatten import flatten_wait_command
 from services.nvidia_devices import (
     HOST_PROC_GPU_INFO_CMD,
+    LINK_GPUS_CMD,
     MissingRentedGpuError,
     build_gpu_docker_config_for_executor,
     shared_device_nodes_command,
@@ -315,22 +316,22 @@ async def test_a_slow_host_listing_is_ended_on_the_host_and_the_probe_falls_back
 @pytest.mark.asyncio
 async def test_gpu_config_with_probe_matches_live_partial_rental():
     proc = "GPU-1, 0\nGPU-2, 1\n"
-    live = _ssh(_ssh_result(stdout=proc), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
+    live = _ssh(_ssh_result(stdout=proc), _ssh_result(), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
     from_live = await build_gpu_docker_config_for_executor(live, ["GPU-2"])
     probe = _probe(
         gpu_minor_map_stdout=proc,
         shared_nodes=("/dev/nvidiactl", "/dev/nvidia-uvm"),
         shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
-    probed = _ssh()
+    probed = _ssh(_ssh_result())
     from_probe = await build_gpu_docker_config_for_executor(probed, ["GPU-2"], host_probe=probe)
     assert from_probe == from_live
     assert [d.path_on_host for d in from_probe.device_mounts] == [
-        "/dev/nvidia1",
+        "/dev/lium-gpu/GPU-2",
         "/dev/nvidiactl",
         "/dev/nvidia-uvm",
     ]
-    assert len(_cmds(live)) == 2 and _cmds(probed) == []
+    assert len(_cmds(live)) == 3 and _cmds(probed) == [LINK_GPUS_CMD]
 
 
 @pytest.mark.asyncio

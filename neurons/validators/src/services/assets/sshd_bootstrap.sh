@@ -366,7 +366,40 @@ release_lock() {
     fi
 }
 
+# The text of sshd_config and of every file it includes, each once. A relative Include starts in sshd_config's folder.
+# shortcut: misses a file name with a space and a value given as `sshd -o`; read `sshd -T` if an image needs either
+sshd_config_text() {
+    seen="|"
+    set -- "$SSHD_CONFIG"
+    while [ $# -gt 0 ]; do
+        case "$seen" in *"|$1|"*) shift; continue ;; esac
+        seen="$seen$1|"
+        cat "$1" 2>/dev/null && echo
+        # shellcheck disable=SC2046 # a list of globs
+        set -- "$@" $(sed -n 's/^[[:space:]]*Include[[:space:]=]\{1,\}\([^#]*\).*/\1/Ip' "$1" 2>/dev/null |
+            tr -s '" \t' '\n' | sed "s|^[^/]|${SSHD_CONFIG%/*}/&|")
+        shift
+    done
+}
+
+# Port 22 is public: by default sshd drops logins at random once ten scanner connections are open, and keeps each 120 s.
+# A value the image sets itself, in any file sshd reads, stays: of two MaxStartups lines sshd may take the last, ours.
+# Neither option is allowed inside a Match block.
+limit_sshd_logins() {
+    [ -f "$SSHD_CONFIG" ] || return 0
+    for limit in "LoginGraceTime 30" "MaxStartups 60:30:200"; do
+        if sshd_config_text | grep -iE "^[[:space:]]*${limit%% *}[[:space:]=]" >/dev/null; then continue; fi
+        match_line="$(grep -niE '^[[:space:]]*Match[[:space:]]' "$SSHD_CONFIG" | head -n 1 | cut -d: -f1)"
+        if [ -n "$match_line" ]; then
+            sed -i "${match_line}i $limit" "$SSHD_CONFIG" 2>/dev/null
+        else
+            printf '\n%s\n' "$limit" 2>/dev/null >> "$SSHD_CONFIG"
+        fi && CONFIG_CHANGED=1 || log "Could not set sshd $limit"
+    done
+}
+
 harden_sshd_config() {
+    limit_sshd_logins
     sshd_config="$SSHD_CONFIG"
     [ -f "$sshd_config" ] || return 0
     if grep -q '^# lium-hardened$' "$sshd_config" 2>/dev/null; then
@@ -424,6 +457,8 @@ write_static_sshd_config() {
     cat > "$STATIC_DIR/sshd_config" << EOF
 # written by the Lium SSH bootstrap for the pinned static OpenSSH
 Port 22
+LoginGraceTime 30
+MaxStartups 60:30:200
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ed25519_key
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ecdsa_key
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_rsa_key
@@ -698,9 +733,11 @@ ensure_vulkan_egl_icd() {
     done
 }
 ensure_vulkan_egl_icd || true
-# an image that starts its own sshd (docker_service: image_manages_services) gets the ICD step and
+# an image that starts its own sshd (docker_service: image_manages_services) gets the ICD step, the login limits and
 # the watchdog: its start-up script starts sshd once and nothing brings it back (DAH-6042)
 if [ -n "${VULKAN_ICD_ONLY:-}" ]; then
+    limit_sshd_logins
+    reload_sshd_if_config_changed
     spawn_watchdog
     exit 0
 fi

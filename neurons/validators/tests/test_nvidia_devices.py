@@ -4,6 +4,7 @@ import pytest
 from neurons.validators.src.services.nvidia_devices import (
     HOST_PID1_ROOT,
     HOST_PROC_GPU_INFO_CMD,
+    LINK_GPUS_CMD,
     MissingRentedGpuError,
     _query_gpu_nodes_for_uuids,
     _query_shared_nodes,
@@ -101,7 +102,7 @@ async def test_query_shared_nodes_skips_host_wide_nodes_on_a_partial_rental():
 @pytest.mark.parametrize(("whole_host", "gets_host_wide_nodes"), [(None, True), (True, True), (False, False)])
 async def test_the_backend_marking_a_rental_partial_withholds_host_wide_nodes(whole_host, gets_host_wide_nodes):
     # every GPU the host shows is requested, but GPUs off the bus at this create are not shown (protocol 1.18.0)
-    ssh = fake_ssh(FakeRun("GPU-aaa, 0\nGPU-bbb, 1\n"), FakeRun(""))
+    ssh = fake_ssh(FakeRun("GPU-aaa, 0\nGPU-bbb, 1\n"), FakeRun(""), FakeRun(""))
 
     await build_gpu_docker_config_for_executor(ssh, ["GPU-aaa", "GPU-bbb"], whole_host=whole_host)
 
@@ -113,15 +114,17 @@ async def test_the_backend_marking_a_rental_partial_withholds_host_wide_nodes(wh
 
 
 @pytest.mark.asyncio
-async def test_build_gpu_flags_partial_rental():
+@pytest.mark.parametrize(("links_made", "node"), [(True, "/dev/lium-gpu/GPU-bbb"), (False, "/dev/nvidia1")])
+async def test_build_gpu_flags_partial_rental(links_made, node):
     ssh = fake_ssh(
         FakeRun("GPU-aaa, 0\nGPU-bbb, 1\n"),
+        FakeRun(exit_status=0 if links_made else 1),
         FakeRun("/dev/nvidiactl\n"),
     )
     flags = await build_gpu_flags(ssh, gpu_uuids=["GPU-bbb"])
 
     assert flags == (
-        '--gpus \'"device=GPU-bbb"\' --device=/dev/nvidia1 --device=/dev/nvidiactl'
+        f'--gpus \'"device=GPU-bbb"\' --device={node} --device=/dev/nvidiactl'
     )
     commands = "\n".join(call.args[0] for call in ssh.run.call_args_list)
     assert "nvidia-smi --query-gpu=uuid,minor_number" not in commands
@@ -209,3 +212,34 @@ def test_the_minor_lookup_reads_this_executors_cards_through_pid_1_and_the_conta
     card(host, "0000:01:00.0", "GPU-aaa", 0)
     card(host, "0000:02:00.0", "GPU-bbb", 1)  # another executor's card on the same host
     assert run() == (0, "GPU-aaa, 0\n")
+
+
+@pytest.mark.parametrize("own_pid_namespace", [False, True])
+def test_the_gpu_links_follow_the_numbers_after_a_reboot(tmp_path, own_pid_namespace):
+    import subprocess
+
+    gpus, host_root = tmp_path / "gpus", tmp_path / "host"
+    (host_root / "dev").mkdir(parents=True)
+    (tmp_path / "container_ns").touch()
+    (tmp_path / "host_ns").touch()
+    cmd = (
+        LINK_GPUS_CMD.replace(HOST_PID1_ROOT, str(host_root))
+        .replace("/proc/driver/nvidia/gpus", str(gpus))
+        .replace("/proc/1/ns/mnt", str(tmp_path / ("container_ns" if own_pid_namespace else "host_ns")))
+        .replace("/proc/self/ns/mnt", str(tmp_path / "container_ns"))
+    )
+
+    def links_with(numbers):
+        for uuid, minor in numbers.items():
+            for root in (gpus, host_root / str(gpus).lstrip("/")):  # the executor's cards, then the host's rows
+                (root / uuid).mkdir(parents=True, exist_ok=True)
+                (root / uuid / "information").write_text(f"GPU UUID: {uuid}\nDevice Minor: {minor}\n")
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=False)
+        links = host_root / "dev" / "lium-gpu"
+        return res.returncode, {p.name: str(p.readlink()) for p in links.iterdir()} if links.exists() else {}
+
+    if own_pid_namespace:
+        assert links_with({"GPU-aaa": 0}) == (1, {})
+        return
+    assert links_with({"GPU-aaa": 0, "GPU-bbb": 1}) == (0, {"GPU-aaa": "/dev/nvidia0", "GPU-bbb": "/dev/nvidia1"})
+    assert links_with({"GPU-aaa": 1, "GPU-bbb": 0}) == (0, {"GPU-aaa": "/dev/nvidia1", "GPU-bbb": "/dev/nvidia0"})

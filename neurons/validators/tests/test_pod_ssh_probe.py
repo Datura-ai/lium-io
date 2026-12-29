@@ -352,6 +352,27 @@ def test_observations_ride_on_the_nodes_result_whatever_the_uuids_case():
     assert reported == {"e1-upper", "e2"}
 
 
+def test_the_newer_observation_of_each_pod_stays_on_the_result():
+    earlier, later = datetime(2026, 12, 29, 10, 0, tzinfo=UTC), datetime(2026, 12, 29, 10, 5, tzinfo=UTC)
+    by_check = [
+        PodSshObservation(pod_id="p1", result=PodSshResult.REFUSED, observed_at=later),
+        PodSshObservation(pod_id="p2", result=PodSshResult.REFUSED, observed_at=earlier),
+    ]
+    by_cycle = [
+        PodSshObservation(pod_id="p1", result=PodSshResult.BANNER, observed_at=earlier),
+        PodSshObservation(pod_id="p2", result=PodSshResult.BANNER, observed_at=later),
+    ]
+    result = _result("e1")
+    result.pod_ssh = by_check
+
+    attach_pod_ssh({"hk": [result]}, {"e1": by_cycle})
+
+    assert {seen.pod_id: seen.result for seen in result.pod_ssh} == {
+        "p1": PodSshResult.REFUSED,
+        "p2": PodSshResult.BANNER,
+    }
+
+
 def test_a_probed_node_without_a_result_gets_one_carrying_only_its_observations():
     rented = _rented({"E1": [_pod("p1")], "E2": [_pod("p2")], "E3": [_pod("p3")]})
     observations = {"e1": [_obs("p1")], "e2": [_obs("p2", PodSshResult.TIMEOUT)]}
