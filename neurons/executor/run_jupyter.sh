@@ -205,6 +205,17 @@ detect_shell() {
     fi
 }
 
+# A rebooted pod keeps its files, so the executor may already have started the old token's Jupyter on this port; the new
+# one would then move to the next port, where the pod's link does not lead
+stop_previous_jupyter() {
+    for signal in TERM TERM TERM TERM TERM KILL; do
+        pids=$(grep -ls '/opt/jupyter-env/bin/[j]upyter' /proc/[0-9]*/cmdline | xargs -r grep -ls -e "--port=$JUPYTER_PORT" | cut -d/ -f3) || true
+        [ -n "$pids" ] || return 0
+        kill -s "$signal" $pids 2>/dev/null || true
+        sleep 1
+    done
+}
+
 # Start jupyter lab
 start_jupyter() {
     echo "Starting Jupyter Lab on port $JUPYTER_PORT..."
@@ -239,6 +250,8 @@ nohup /opt/jupyter-env/bin/jupyter lab \\
     > /jupyter.log 2>&1 &
 EOF
     )
+    # after the write: a restart by the executor from here on already uses the new token
+    stop_previous_jupyter
     sh "$JUPYTER_RESTART_SCRIPT"
     
     # Wait a moment for Jupyter to start
