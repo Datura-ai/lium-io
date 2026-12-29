@@ -109,8 +109,9 @@ def test_an_unattended_run_leaves_one_bounded_ascii_line_saying_how_it_ended(tmp
             "dpkg: error processing package sysbox-ce (--configure):\nE: Sub-process /usr/bin/dpkg returned an error code (1)\n",
             "apt-get install: dpkg: error processing package sysbox-ce (--configure): | Docker has to be restarted first.",
         ),
+        ("Killed\n", "apt-get install: Killed"),
     ],
-    ids=["apt_error", "deb_script_error"],
+    ids=["apt_error", "deb_script_error", "unprefixed_error"],
 )
 def test_a_failed_apt_run_leaves_its_reason_for_the_outcome_line(apt_output, reason):
     script = (

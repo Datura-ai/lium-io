@@ -152,8 +152,8 @@ apt_install() {
     if ! apt-get "$@" > "$log" 2>&1; then
         fail "apt-get $* failed:"
         # one line for the outcome file: the first error and the line above it (a .deb's own script says why there),
-        # without the login a private mirror's address can hold
-        LAST_FAIL="apt-get $1: $(awk '/^(dpkg: error|E:)/ {print $0, "|", prev; exit} NF {prev = $0}' "$log" | sed 's#://[^/@ ]*@#://#g')"
+        # else the last line; without the login a private mirror's address can hold
+        LAST_FAIL="apt-get $1: $(awk '/^(dpkg: error|E:)/ {print $0, "|", prev; found = 1; exit} NF {prev = $0} END {if (!found) print prev}' "$log" | sed 's#://[^/@ ]*@#://#g')"
         tail -n 20 "$log" | sed 's/^/      /'
         rm -f "$log"
         return 1
