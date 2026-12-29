@@ -14478,9 +14478,9 @@ class DockerService:
                 # DAH-3980: a pod without its own power cap gets its GPUs' power back while its volume
                 # is sized and created. Only after the cleanup (a PEARL filler must be gone before its
                 # cap is lifted) and never before a bootstrap restore (minutes would age the query).
-                # Two sessions fewer than alone: the create's steps open one SSH session at a time on
-                # this connection, beside the discarded volume probe, so restore 6 + create 1 + probe 1
-                # fit an sshd that allows 8. A create step that opens sessions side by side breaks it.
+                # Four at a time: sshd frees a closed session only after it has read the next command's open, so
+                # each side by side command can count twice. Restore 4 + the create's own 1 stay within
+                # OpenSSH's default MaxSessions 10; with 6 the create's own command was refused and the rent failed.
                 early_gpu_power_restore = (
                     asyncio.create_task(
                         _with_own_duration(
@@ -14489,7 +14489,7 @@ class DockerService:
                                 payload,
                                 host_probe,
                                 default_extra,
-                                concurrency=POWER_LIMIT_SET_CONCURRENCY - 2,
+                                concurrency=POWER_LIMIT_SET_CONCURRENCY // 2,
                             ),
                             ProfilerStepName.GPU_POWER_RESTORE_PARALLEL,
                         )
