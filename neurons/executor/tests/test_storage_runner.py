@@ -2305,6 +2305,30 @@ def test_an_operation_ends_soon_after_its_pod_is_gone(monkeypatch: pytest.Monkey
     assert 1.5 <= time.monotonic() - started < 10
 
 
+@pytest.mark.parametrize("exited_before_check", [True, False])
+def test_backup_keeps_its_snapshot_when_the_pod_stops_after_restic_exits(
+    monkeypatch: pytest.MonkeyPatch, exited_before_check: bool
+) -> None:
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    runner = ResticStorageRunner(operation, NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/")))
+    child = SimpleNamespace(stdout=_FakePopen(["backup"]).stdout, returncode=0 if exited_before_check else None)
+    child.poll = child.wait = lambda: child.returncode
+    monkeypatch.setattr("storage.restic.subprocess.Popen", lambda *args, **kwargs: child)
+
+    def read_cgroup(path: Path) -> str:
+        assert child.returncode is None
+        child.returncode = 0
+        raise FileNotFoundError
+
+    monkeypatch.setattr(Path, "read_text", read_cgroup)
+
+    result = runner._backup()
+
+    assert result.status == "COMPLETED"
+    assert result.result_quality is OperationResultQuality.FULL
+    assert result.snapshot_id == SNAPSHOT_ID
+
+
 @pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])
 def test_a_system_folder_is_refused_and_the_renter_is_told(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     session = _ReporterSession()
