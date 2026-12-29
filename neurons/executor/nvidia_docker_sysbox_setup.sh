@@ -1774,7 +1774,7 @@ data_root_should_hold_the_images() {
 check_free_disk_for_node() {
     # VerifyX allocates MIN_FREE_STORAGE_GB on the node's filesystem; before the first `lium mine` the node's images
     # still have to come out of the same free space
-    local data_root free_kb free_gb needed_gb remedy
+    local data_root free_kb free_gb needed_gb remedy spare_gb
     data_root=$(image_dir)
     if [ -z "$data_root" ] || [ ! -d "$data_root" ]; then data_root=/var/lib/docker; fi
     [ -d "$data_root" ] || data_root=/
@@ -1791,6 +1791,13 @@ check_free_disk_for_node() {
     remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended and 'sudo docker ps -q --filter name=lium-storage-' and 'sudo pgrep -f \"(backup|restore)_storage[.]py\"' print nothing (a backup or restore can outlive its rental), then follow https://docs.lium.io/providers/nodes/docker-storage"
     if [ "$data_root" = "$(host_path /var/lib/containerd)" ]; then
         remedy="$remedy (\"Turn off the containerd image store\": Docker keeps its images in $data_root whatever data-root says)."
+    fi
+    # Ubuntu Server's installer makes the system volume 100 GiB on any disk over 200 GiB and leaves the rest free
+    if [[ "$(df -Pk "$data_root" 2>/dev/null)" == */ubuntu--vg-ubuntu--lv\ * ]]; then
+        spare_gb=$(vgs --noheadings --nosuffix --units g -o vg_free ubuntu-vg 2>/dev/null | awk '{printf "%d", $1}')
+        if [ $((free_kb + ${spare_gb:-0} * 1024 * 1024)) -ge $((needed_gb * 1024 * 1024)) ]; then
+            remedy="Ubuntu Server's installer left ${spare_gb} GB of this disk unused. Give it to the system, nothing is deleted: sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv"
+        fi
     fi
     pf_fix "Free disk ${free_gb} GB on $data_root is below ${needed_gb} GB — the validators' storage test needs ${MIN_FREE_STORAGE_GB} GB free after the node's images (~${NODE_IMAGES_GB} GB) are pulled, so \`lium mine\` would fail at validation." \
         "$remedy"

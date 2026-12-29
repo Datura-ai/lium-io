@@ -533,6 +533,25 @@ def test_free_disk_needs_room_for_the_images_before_the_first_pull(tmp_path):
     assert "Use a disk of at least 140 GB" in out
 
 
+@pytest.mark.parametrize(
+    ("source", "unused_gb", "offered"),
+    [
+        ("/dev/mapper/ubuntu--vg-ubuntu--lv", "400.00", True),
+        ("/dev/mapper/ubuntu--vg-ubuntu--lv", "20.00", False),  # still too small after it
+        ("/dev/mapper/ubuntu--vg-ubuntu--lv", "", False),  # vgs could not read the group
+        ("/dev/sdb1", "400.00", False),  # Docker's directory is on another disk
+    ],
+)
+def test_a_disk_ubuntus_installer_left_unused_is_named_as_the_fix(tmp_path, monkeypatch, source, unused_gb, offered):
+    # the installer's default is a 100 GiB system volume on any disk over 200 GiB
+    monkeypatch.setitem(STUBS, "vgs", f'#!/bin/bash\necho "  {unused_gb}"\n')
+    env = {"STUB_DF_SOURCE": source, "STUB_DF_AVAIL_KB": str(93 * 1024 * 1024), "STUB_NO_EXECUTOR_IMAGE": "1"}
+    rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", env=env)
+    assert rc == 1 and "FIX  Free disk 93.0 GB on " in out
+    assert ("left 400 GB of this disk unused" in out) == offered
+    assert ("sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv" in out) == offered
+
+
 def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images="", classic_container=False):
     """data-root on a 200 GB disk, Docker 29's image store on the system disk with 46 GB free."""
     bin_dir = _bin_dir(tmp_path, with_jq=False)
