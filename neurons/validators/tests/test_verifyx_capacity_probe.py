@@ -25,11 +25,9 @@ from unittest.mock import patch
 
 import pytest
 
-from neurons.validators.src.services.task.checks import verifyx as verifyx_check
 from neurons.validators.src.services.task.checks.network_ema import compute_ema
 from neurons.validators.src.services.task.checks.verifyx import (
     MAX_KEPT_UPLOAD_PROBES,
-    MAX_PACKAGE_FALLBACK_PROBES,
     MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
     VerifyXCheck,
 )
