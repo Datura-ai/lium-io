@@ -600,6 +600,9 @@ class TenantEnforcementCheck:
                 elif self.recover_stale_pods:  # a dry run never changes the count
                     await _forget_unknown_rental_state(ctx, pod_id)
                 if rental_active and _rental_ended(rental_active):
+                    if rental_active.executor_id is not None:
+                        # filled in place: every copy of this cycle's context shares the dict
+                        ctx.closed_rentals[pod_id] = rental_active
                     if not await _every_listed_pod_stale(ctx, rented_pods, pod_index, closed_pod_ids):
                         # one rule (DAH-6141): a closed pod never decides the node while a sibling is running, down
                         # with an open rental or unanswered; the loop judges that sibling, the node stays rented
