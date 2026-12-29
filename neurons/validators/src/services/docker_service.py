@@ -301,6 +301,7 @@ from services.rental_docker_sdk import (
     keep_alive_command_for,
     START_COMMAND_WRAPPER_ENTRYPOINT,
     START_COMMAND_WRAPPER_ENVIRONMENT,
+    sh_holds_env_names,
     wrapped_start_argv,
     is_docker_container_not_running_error,
     is_docker_not_found_error,
@@ -461,6 +462,8 @@ LEGACY_S3FS_PLUGIN_ALIAS = "s3fs"
 def _start_command_to_wrap(payload, custom_options, image_default_command) -> tuple[str, ...]:
     """DAH-7429: a customer pod's start command runs under the keep-alive wrapper; sysbox keeps its own init."""
     if payload.is_sysbox or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+        return ()
+    if not sh_holds_env_names(custom_options.environment or {}):
         return ()
     return wrapped_start_argv(
         custom_options.entrypoint,
@@ -14949,7 +14952,7 @@ class DockerService:
                     run_spec.storage_limit_gb = kept_limit
                 # shortcut: a pod with a variable `sh` cannot hold (`discovery.type`) starts as before, since dash would
                 # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
-                if use_encrypted_volume and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in run_spec.environment):
+                if use_encrypted_volume and sh_holds_env_names(run_spec.environment):
                     start = " ".join((run_spec.entrypoint or "", *run_spec.command))
                     if wait := _start_after_mount(local_volume_path, start):
                         current_step = "encrypted_volume_image_inspect"

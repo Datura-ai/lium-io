@@ -4,13 +4,14 @@ import asyncio
 import http.client
 import ipaddress
 import logging
+import re
 import shlex
 import socket as socket_module
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -743,7 +744,8 @@ class RentalDockerSdkClient:
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
     async def image_runs_shell(self, *, image: str) -> bool:
-        """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs; False when unknown.
+        """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs, and sets no variable
+        `sh` would drop; False when unknown.
 
         Asked of a throwaway container, so the lookup is the runtime's own (a shell outside /bin, a symlink)."""
         started = time.monotonic()
@@ -776,6 +778,10 @@ class RentalDockerSdkClient:
     def _image_runs_shell_sync(self, image: str) -> bool:
         with suppress(Exception):  # a failed sweep must not decide this probe
             self._remove_leftover_shell_probes_sync()
+        config = self._api_client.inspect_image(image).get("Config") or {}
+        if not sh_holds_env_names(entry.partition("=")[0] for entry in config.get("Env") or ()):
+            _warn_shell_probe_no(image, "environment name sh cannot hold")
+            return False
         created = self._api_client.create_container(
             image=image,
             entrypoint=["sh", "-c", ":"],
@@ -808,6 +814,9 @@ class RentalDockerSdkClient:
         runs this, and only probes older than the probe deadline go, so a concurrent create's probe is kept."""
         cutoff = time.time() - IMAGE_SHELL_PROBE_SECONDS - 10
         for container in self._api_client.containers(all=True, filters={"label": IMAGE_SHELL_PROBE_LABEL}):
+            # a pod inherits its image's labels: one with a create token is a rental's container, never a probe
+            if RENTAL_CREATE_TOKEN_LABEL in (container.get("Labels") or {}):
+                continue
             if container.get("Created", cutoff) < cutoff:
                 with suppress(Exception):
                     self._api_client.remove_container(container["Id"], force=True, v=True)
@@ -2040,6 +2049,11 @@ START_COMMAND_WRAPPER_ENVIRONMENT = {"TINI_KILL_PROCESS_GROUP": "1"}
 # (then its pod runs unwrapped, as before, with no exit code: image_runs_shell)
 IMAGE_SHELL_PROBE_SECONDS = 20
 IMAGE_SHELL_PROBE_LABEL = "io.lium.shell-probe"
+
+
+def sh_holds_env_names(names: Iterable[str]) -> bool:
+    """Whether `sh` passes all these variables on: dash drops a name such as `discovery.type` from its children."""
+    return all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names)
 
 
 def _warn_shell_probe_no(image: str, reason: str) -> None:

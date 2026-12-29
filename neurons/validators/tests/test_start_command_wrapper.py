@@ -25,6 +25,7 @@ from services.docker_service import DockerService
 from services.rental_docker_sdk import (
     IMAGE_SHELL_PROBE_LABEL,
     IMAGE_SHELL_PROBE_SECONDS,
+    RENTAL_CREATE_TOKEN_LABEL,
     START_COMMAND_EXIT_CODE_FILE,
     START_COMMAND_WRAPPER_ENTRYPOINT,
     START_COMMAND_WRAPPER_ENVIRONMENT,
@@ -186,6 +187,7 @@ def _run_spec(
     startup_commands=None,
     image_default_command=(("/start.sh",), ("serve",)),
     image_runs_shell=True,
+    environment=None,
 ):
     docker_service = DockerService(
         ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock(), rental_docker_client_factory=Mock()
@@ -201,7 +203,7 @@ def _run_spec(
             workload_kind=workload_kind,
         ),
         container_name="pod",
-        custom_options=CustomOptions(startup_commands=startup_commands),
+        custom_options=CustomOptions(startup_commands=startup_commands, environment=environment),
         port_maps=[],
         local_volume="volume_pod",
         local_volume_path="/root",
@@ -312,6 +314,7 @@ def test_an_image_without_a_shell_on_its_path_runs_its_own_entrypoint_as_before(
 @pytest.mark.asyncio
 async def test_the_shell_probe_runs_sh_from_the_image_path_and_removes_its_container(start, wait, expected):
     api_client = Mock()
+    api_client.inspect_image.return_value = {}
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.start.side_effect = start
     api_client.wait.return_value = wait
@@ -327,6 +330,7 @@ class NotFound(Exception):
 @pytest.mark.asyncio
 async def test_a_vanished_shell_probe_reads_no_and_the_probe_starts_labelled_with_init():
     api_client = Mock()
+    api_client.inspect_image.return_value = {}
     api_client.containers.return_value = []
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.wait.side_effect = NotFound("gone")  # its exit code cannot be read: never a yes
@@ -345,6 +349,7 @@ async def test_the_shell_probe_runs_the_renters_sh_with_bounded_memory_and_pids(
     # the probe runs the renter's own sh for up to the probe deadline: unbounded, a hostile image could OOM or
     # fork-bomb the pods beside it
     api_client = Mock()
+    api_client.inspect_image.return_value = {}
     api_client.containers.return_value = []
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.wait.return_value = {"StatusCode": 0}
@@ -360,6 +365,9 @@ class _FakeDaemon:
 
     def __init__(self, *, has_init: bool, has_sh: bool = True):
         self.has_init, self.has_sh, self.containers_, self.volumes = has_init, has_sh, {}, set()
+
+    def inspect_image(self, _):
+        return {}
 
     def create_host_config(self, **kwargs):
         return kwargs
@@ -407,6 +415,7 @@ async def test_the_shell_probe_on_an_image_with_a_volume_leaves_no_container_or_
 async def test_a_shell_probe_no_is_logged_with_the_image_and_the_reason(caplog, wait, reason):
     # review lio#2768: a pod that loses the keep-alive says so, never silently
     api_client = Mock()
+    api_client.inspect_image.return_value = {}
     api_client.containers.return_value = []
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.wait.side_effect = wait if isinstance(wait, Exception) else None
@@ -423,6 +432,7 @@ async def test_a_shell_probe_no_is_logged_with_the_image_and_the_reason(caplog, 
 async def test_every_shell_probe_logs_how_long_it_held_the_create(caplog, wait, answer):
     # review lio#2768: the probe runs before every wrapped customer create, so its time on real hosts must be readable
     api_client = Mock()
+    api_client.inspect_image.return_value = {}
     api_client.containers.return_value = []
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.wait.return_value = wait
@@ -454,10 +464,13 @@ async def test_a_daemon_without_docker_init_still_starts_the_pod_as_on_main():
 @pytest.mark.asyncio
 async def test_the_next_probe_removes_only_leftover_probes_older_than_the_probe_deadline():
     api_client = Mock()
+    api_client.inspect_image.return_value = {}
     now = time.time()
     api_client.containers.return_value = [
         {"Id": "orphan", "Created": int(now) - IMAGE_SHELL_PROBE_SECONDS - 60},
         {"Id": "concurrent", "Created": int(now) - 2},
+        # a rental pod whose image carries the probe label
+        {"Id": "pod", "Created": int(now) - 3600, "Labels": {RENTAL_CREATE_TOKEN_LABEL: "token"}},
     ]
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.wait.return_value = {"StatusCode": 0}
@@ -470,8 +483,19 @@ async def test_the_next_probe_removes_only_leftover_probes_older_than_the_probe_
 @pytest.mark.asyncio
 async def test_the_shell_probe_reads_an_unanswered_docker_as_no_shell():
     api_client = Mock()
+    api_client.inspect_image.return_value = {}
     api_client.create_container.side_effect = RuntimeError("daemon gone")
     assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is False
+
+
+@pytest.mark.asyncio
+async def test_a_pod_with_an_environment_name_sh_cannot_hold_is_not_wrapped():
+    spec = _run_spec(startup_commands="python train.py", environment={"discovery.type": "single-node"})
+    assert (spec.entrypoint, spec.command, spec.init) == (None, ("python", "train.py"), False)
+    api_client = Mock()  # the same name set by the image
+    api_client.inspect_image.return_value = {"Config": {"Env": ["PATH=/bin", "discovery.type=single-node"]}}
+    assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is False
+    api_client.create_container.assert_not_called()
 
 
 @pytest.mark.parametrize("spec_kwargs", [{"is_sysbox": True}, {"workload_kind": WorkloadKind.FILLER}])
