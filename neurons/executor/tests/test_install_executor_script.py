@@ -133,6 +133,7 @@ def test_sg_is_installed_where_ubuntu_no_longer_ships_it(tmp_path: Path) -> None
 def test_docker_as_a_snap_stops_with_the_command_that_removes_it(tmp_path: Path) -> None:
     proc, log = _run(tmp_path, snap=True)
     assert proc.returncode == 1
+    assert "First copy any volumes you need out of the snap and check the copy" in proc.stderr
     assert "Remove it with 'sudo snap remove docker'" in proc.stderr
     assert "usermod" not in log
 
