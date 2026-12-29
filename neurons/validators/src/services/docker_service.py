@@ -13762,7 +13762,8 @@ class DockerService:
                     # a failed connect or an early return must not leave the lookup running
                     connections.callback(digest_lookup.cancel)
                 # DAH-6855: on a connection of its own, so it runs beside the SSH connect and the host reads; its answer
-                # is judged at the rental_egress step, before any container, volume or image on the node is touched
+                # is judged at the rental_egress step, before any container, volume or image on the node is touched.
+                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked
                 check_rental_egress = partial(
                     require_rental_egress_rules,
                     partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
@@ -13771,10 +13772,12 @@ class DockerService:
                     payload.miner_hotkey,
                     edit=bool(local_volume),
                 )
-                rental_egress_check = asyncio.create_task(check_rental_egress())
-                # a create that ends before that step never awaits it: no "exception was never retrieved" for a refusal
-                rental_egress_check.add_done_callback(lambda check: check.cancelled() or check.exception())
-                connections.callback(rental_egress_check.cancel)
+                early_egress_check: asyncio.Task[Callable[[], Awaitable[bool]] | None] | None = None
+                if not local_volume:
+                    early_egress_check = asyncio.create_task(check_rental_egress())
+                    # a create that ends before that step never awaits it: no "exception was never retrieved"
+                    early_egress_check.add_done_callback(lambda check: check.cancelled() or check.exception())
+                    connections.callback(early_egress_check.cancel)
                 ssh_client, docker_client = await self._connect_ssh_and_docker(
                     connections,
                     connect_with_phase_timing(
@@ -13915,9 +13918,20 @@ class DockerService:
                 current_step = "rental_egress"
                 if synthetic_probe:
                     _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
+
+                async def hold_egress_miss(missing: _RentalEgressRulesMissing) -> None:
+                    # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
+                    from services.task.checks.rental_egress_guard import hold_create_miss
+
+                    await hold_create_miss(
+                        self.redis_service,
+                        (payload.miner_hotkey, executor_info.uuid, executor_info.address, executor_info.ssh_port),
+                        missing.read,
+                    )
+
                 try:
                     try:
-                        executor_apply = await rental_egress_check
+                        executor_apply = await (early_egress_check or check_rental_egress())
                     except _GUARD_REFUSALS as first:
                         # it ran beside the Docker connect and the memory guard: a dockerd still coming back is unread,
                         # and the guard's set-property can leave docker.service to be reloaded, which reads as a miss.
@@ -13928,15 +13942,13 @@ class DockerService:
                             )
                         except RentalEgressGuardRefused:
                             raise first  # an unread retry clears nothing: a confirmed miss stays one
+                        except asyncio.CancelledError:
+                            # the rental probe cuts its create off at a deadline: nor does a retry that never ended
+                            if isinstance(first, _RentalEgressRulesMissing):
+                                await hold_egress_miss(first)
+                            raise
                 except _RentalEgressRulesMissing as missing:
-                    # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
-                    from services.task.checks.rental_egress_guard import hold_create_miss
-
-                    await hold_create_miss(
-                        self.redis_service,
-                        (payload.miner_hotkey, executor_info.uuid, executor_info.address, executor_info.ssh_port),
-                        missing.read,
-                    )
+                    await hold_egress_miss(missing)
                     raise
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
                 profilers.append(ProfilerStep.since(ProfilerStepName.RENTAL_EGRESS, prev_timestamp))

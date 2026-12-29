@@ -3415,6 +3415,60 @@ async def test_a_refused_early_egress_check_is_run_once_more_and_only_a_second_m
 
 
 @pytest.mark.asyncio
+async def test_a_create_cut_off_during_the_second_egress_read_still_holds_the_first_miss(svc, monkeypatch):
+    # the rental probe cancels its create at a deadline, which can fall into the retry
+    from services.task.checks import rental_egress_guard
+
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    retrying = asyncio.Event()
+
+    async def misses_then_hangs(*args, **kwargs):
+        if kwargs["edit"]:  # the retry after a confirmed miss
+            retrying.set()
+            await asyncio.Event().wait()
+        raise docker_service._RentalEgressRulesMissing("isolation not in place")
+
+    hold = AsyncMock()
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", misses_then_hangs)
+    monkeypatch.setattr(rental_egress_guard, "hold_create_miss", hold)
+
+    create = asyncio.create_task(_run(svc, _payload()))
+    await asyncio.wait_for(retrying.wait(), 10)
+    create.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await create
+
+    hold.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_reads_the_egress_rules_only_after_the_memory_guard(svc, monkeypatch):
+    # the guard can leave docker.service to be reloaded: a clean read from before it would get the running pod parked
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    order: list[str] = []
+    guard = docker_service.apply_host_memory_guard
+
+    async def guards(*args, **kwargs):
+        order.append("memory guard")
+        return await guard(*args, **kwargs)
+
+    async def misses(*args, **kwargs):
+        order.append("egress read")
+        raise docker_service._RentalEgressRulesMissing("docker.service needs a reload")
+
+    monkeypatch.setattr(docker_service, "apply_host_memory_guard", guards)
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", misses)
+
+    result = await _run(svc, _edit_payload())
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    assert order == ["memory guard", "egress read", "egress read"]
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+
+
+@pytest.mark.asyncio
 async def test_an_edit_on_a_host_whose_rules_cannot_be_read_leaves_the_running_pod_untouched(svc, monkeypatch):
     # review on lio#2759: the executor answered its write, the read did not run; a parked pod is started again only
     # after a read-back, so the edit is refused before the park
