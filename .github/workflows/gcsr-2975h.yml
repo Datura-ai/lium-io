@@ -1,0 +1,45 @@
+name: gcsr-realpod-2975
+on:
+  push:
+    branches: [gcsr/ci-2975h]
+permissions:
+  contents: read
+jobs:
+  realpod:
+    name: ${{ matrix.test }} on ${{ matrix.runtime }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {test: encrypted, runtime: sysbox-runc}
+          - {test: plain, runtime: runc}
+          - {test: plain, runtime: sysbox-runc}
+          - {test: data-folder, runtime: runc}
+          - {test: data-folder, runtime: sysbox-runc}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {ref: 8c46a94afc6fde1ef51b91695d7161985b53335b, path: pr}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {ref: dfd4b32d4e58f8e6c7e235138c724e6f9a575023, path: main}
+      - run: |
+          for d in main pr; do echo "$d $(git -C $d rev-parse HEAD)"; done
+          (cd pr && .github/scripts/fetch-restic.sh ~/restic-bin) && cp ~/restic-bin/restic ci8883/restic && pip install -q requests 'moto[server]'
+      - if: matrix.runtime == 'sysbox-runc'
+        run: |
+          curl -fsSLo /tmp/sysbox.deb https://downloads.nestybox.com/sysbox/releases/v0.6.7/sysbox-ce_0.6.7-0.linux_amd64.deb
+          sudo apt-get update -qq; sudo apt-get install -y jq fuse3 rsync /tmp/sysbox.deb; docker info | grep -i runtimes; uname -r
+          docker pull -q python:3.11-slim
+          for a in fusermount3 fusermount; do sudo apparmor_parser -R /etc/apparmor.d/$a || true; done; sudo systemctl restart sysbox
+          for i in 1 2; do timeout 40 docker run --rm --runtime=sysbox-runc python:3.11-slim true && break; sudo journalctl -u sysbox-fs -u sysbox-mgr --no-pager | tail -20; sudo systemctl restart sysbox; sleep 5; done
+      - run: |
+          docker build -q -t helper:test ci8883 & docker build -q -t pod:test -f ci8883/pod.Dockerfile ci8883; wait
+          (moto_server -H 0.0.0.0 -p 9000 >/tmp/moto.log 2>&1 &)
+          sleep 5
+      - if: matrix.test != 'data-folder'
+        run: python ci8883/volume.py ${{ matrix.test }} ${{ matrix.runtime }}
+      - if: matrix.test == 'data-folder'
+        working-directory: pr
+        run: LIUM_STORAGE_HELPER_IMAGE=helper:test python ../ci8883/e2e.py ${{ matrix.runtime }}
