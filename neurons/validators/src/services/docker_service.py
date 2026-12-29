@@ -31,6 +31,7 @@ import redis.exceptions
 from clients.backend_client import BackendClient
 from core.docker_utils import (
     ALPINE_HELPER_IMAGE,
+    MAIN_PROCESS_EXITED,
     ContainerDeathDiagnostics,
     DockerCommand,
     bound_host_port,
@@ -2487,12 +2488,12 @@ def _encrypted_volume_files_check(container: str) -> str:
 
 def _host_mount_read(container: str, plaintext_path: str | None) -> str:
     """Prints `mounted` when the container has a mount at the plaintext path, or its own /lium-cipher gocryptfs mount
-    wherever that sits, else `unmounted` (one without a process has none). The kernel lists a mount at the path's target,
+    wherever that sits, else `unmounted` (one whose process has exited has none). The kernel lists a mount at the path's target,
     so a workspace that is a link inside the pod shows its encrypted mount under another path: the mount's source and
     type name it, not where the link points. Read from the host, so it needs no `docker exec`."""
     return (
         f"p=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {shlex.quote(container)}) && "
-        f"{{ [ \"$p\" = 0 ] && echo unmounted || {{ [ -r /proc/$p/mountinfo ] && awk -v m={shlex.quote((plaintext_path or '').rstrip('/'))} "
+        f"{{ {{ [ \"$p\" = 0 ] || {{ {MAIN_PROCESS_EXITED}; }}; }} && echo unmounted || {{ [ -r /proc/$p/mountinfo ] && awk -v m={shlex.quote((plaintext_path or '').rstrip('/'))} "
         f"-v c={_LIUM_CIPHER_MOUNT} "
         "'{t=\"\"; s=\"\"; for (i = 7; i < NF; i++) if ($i == \"-\") {t=$(i+1); s=$(i+2); break}} "
         "$5 == m || (t == \"fuse.gocryptfs\" && s == c) {f=1} END {print f ? \"mounted\" : \"unmounted\"}' /proc/$p/mountinfo; }; }"
@@ -2781,6 +2782,20 @@ class _EditSwap:
             return None
         read = await self._run(_host_mount_read(container, self.plaintext_path))
         out = (read.stdout or "").strip() if read.exit_status == 0 else ""
+        if out not in ("mounted", "unmounted"):
+            logger.warning(
+                _m(
+                    "POD_VOLUME_MOUNT_UNREADABLE",
+                    extra=get_extra_info(
+                        {
+                            **self.default_extra,
+                            "container": container,
+                            "exit_status": read.exit_status,
+                            "stderr": (read.stderr or "").strip()[:500],
+                        }
+                    ),
+                )
+            )
         return {"mounted": True, "unmounted": False}.get(out)
 
     async def _refuse_unless_volume_remountable(self, container: str) -> None:

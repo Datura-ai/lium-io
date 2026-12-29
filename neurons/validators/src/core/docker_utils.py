@@ -31,6 +31,10 @@ def bound_host_port(text: str) -> int | None:
     return port if 0 < port <= 65535 else None
 
 
+# DAH-9149: true on the host when $p, the main process Docker names for a container, has exited: it has no mounts any
+# more. Docker can go on calling such a container running. Without the host's pid namespace it says nothing.
+MAIN_PROCESS_EXITED = "pgrep -x dockerd >/dev/null && ! cat /proc/$p/mountinfo >/dev/null"
+
 # the host's CPU picks the DinD probe image when the command runs there (DAH-5863)
 _DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'

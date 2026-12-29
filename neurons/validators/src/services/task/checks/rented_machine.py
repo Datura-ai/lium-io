@@ -12,7 +12,12 @@ from typing import Any, NamedTuple
 import asyncssh
 from pydantic import BaseModel
 
-from core.docker_utils import ContainerDeathDiagnostics, DockerCommand, collect_container_death_diagnostics
+from core.docker_utils import (
+    MAIN_PROCESS_EXITED,
+    ContainerDeathDiagnostics,
+    DockerCommand,
+    collect_container_death_diagnostics,
+)
 from core.utils import _m, get_extra_info
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedPod
 from protocol.vc_protocol.validator_requests import (
@@ -430,6 +435,8 @@ class TenantEnforcementCheck:
                 pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys
                 if pod_read.restarting:
                     restarting_pod_ids.add(pod_id)
+                # a pod whose main process has exited is never reported as running: the backend bills on that report
+                running_state = ContainerState.UNKNOWN if pod_read.main_process_exited else ContainerState.RUNNING
             except (asyncssh.Error, OSError) as exc:
                 return with_pod_states(
                     _executor_transport_unreachable_result(
@@ -470,7 +477,8 @@ class TenantEnforcementCheck:
                             recorded_id or pod_container_name,
                             timeout=max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS),
                         )
-                        state_by_pod_id[pod_id] = _container_state_from_diagnostics(diagnostics)
+                        state = _container_state_from_diagnostics(diagnostics)
+                        state_by_pod_id[pod_id] = running_state if state == ContainerState.RUNNING else state
                         return with_pod_states(
                             self._pod_not_running_failure(ctx, pod_container_name, pod_id, diagnostics, extra)
                         )
@@ -485,7 +493,7 @@ class TenantEnforcementCheck:
                     ssh_pub_keys = []
                     continue
             if pod_running:
-                state_by_pod_id[pod_id] = ContainerState.RUNNING
+                state_by_pod_id[pod_id] = running_state
                 if self.recover_stale_pods:
                     await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
@@ -1654,6 +1662,8 @@ def _rental_ended(rental_active) -> bool:
 
 
 _DOCKER_DAEMON_ERROR = "Error response from daemon"
+# the container runtime could not enter the container's main process; Docker prints it on stdout
+_EXEC_NOT_ENTERED = "executing setns process"
 
 
 class PodRunningAndAuthorizedKeys(NamedTuple):
@@ -1664,6 +1674,8 @@ class PodRunningAndAuthorizedKeys(NamedTuple):
     restarting: bool = False
     # the running container's full id; "" when none runs
     container_id: str = ""
+    # DAH-9149: Docker lists it as running, but its main process has exited: nothing in it works
+    main_process_exited: bool = False
 
 
 def _is_the_created_container(recorded_id: str | None, running_id: str) -> bool:
@@ -1752,7 +1764,7 @@ async def _check_pod_running_and_read_authorized_keys(
 
     restarting = False
     keys_bound = _pod_exec_host_bound(deadline)
-    refused = False
+    refused = not_entered = False
     try:
         if keys_bound < _POD_KEYS_READ_MIN_SECONDS:
             # too little of the caller's time left for the read to end on its own: keys unknown, not a cancelled read
@@ -1765,9 +1777,10 @@ async def _check_pod_running_and_read_authorized_keys(
                 + DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
             )
             refused = keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr)
+            not_entered = keys_result.exit_status != 0 and _EXEC_NOT_ENTERED in f"{keys_result.stdout}{keys_result.stderr}"
             # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own refusal, or
             # the host bound ending a read the pod's load held up (124, or 137 once it had to kill), reads as unknown.
-            if refused or keys_result.exit_status in _HOST_TIMEOUT_EXITS:
+            if refused or not_entered or keys_result.exit_status in _HOST_TIMEOUT_EXITS:
                 ssh_keys = None
             else:
                 ssh_keys = keys_result.stdout.strip().split("\n") if keys_result.stdout else []
@@ -1788,6 +1801,14 @@ async def _check_pod_running_and_read_authorized_keys(
         except Exception:
             restarting = False
 
+    main_process_exited = False
+    if pod_running and not_entered:
+        # the host decides: the text alone can come from the pod's own `cat`
+        read = await ssh_client.run(
+            f"p=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {shlex.quote(target)}) && {MAIN_PROCESS_EXITED}"
+        )
+        main_process_exited = read.exit_status == 0
+
     if ssh_keys and any(body in line for line in ssh_keys for body in FOREIGN_POD_KEY_BODIES):
         ssh_keys = await _strip_foreign_pod_keys(ssh_client, target, ssh_keys, log_extra, deadline)
 
@@ -1796,6 +1817,7 @@ async def _check_pod_running_and_read_authorized_keys(
         authorized_keys=ssh_keys,
         restarting=restarting,
         container_id=running_ids[0] if running_ids else "",
+        main_process_exited=main_process_exited,
     )
 
 

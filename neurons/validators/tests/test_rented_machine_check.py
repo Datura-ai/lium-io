@@ -1656,6 +1656,52 @@ async def test_tenant_enforcement_defers_only_a_confirmed_stop_of_an_unmounted_p
         assert _pod_states(result)["pod-1"] == "unknown"
 
 
+class NotEnteredPodSSHClient(DummySSHClient):
+    """Docker lists the pod as running, but the runtime could not enter it for the keys read."""
+
+    main_process_exited = True
+
+    async def run(self, command: str):
+        result = await super().run(command)
+        if "authorized_keys" in command:
+            result.exit_status = 126
+            result.stdout = "OCI runtime exec failed: process_linux.go:119: executing setns process caused: exit status 1"
+        elif "/proc/$p/mountinfo" in command:
+            result.exit_status = 0 if self.main_process_exited else 1
+        elif "{{json .State}}" in command:
+            result.stdout = json.dumps({"Status": "running"})
+        return result
+
+
+@pytest.mark.parametrize(
+    "main_process_exited, unmounted, state",
+    [
+        pytest.param(True, False, "unknown", id="exited"),
+        pytest.param(True, True, "unknown", id="exited_and_docker_cannot_stop_it"),
+        # the refusal's text alone can come from the renter's own `cat`
+        pytest.param(False, False, "running", id="alive"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_pod_whose_main_process_exited_is_never_reported_running(
+    context_factory, main_process_exited, unmounted, state
+):
+    # DAH-9149: the backend bills again after a host outage once the pod is reported running
+    ssh = NotEnteredPodSSHClient(pod_running=True)
+    ssh.main_process_exited = main_process_exited
+    docker = AsyncMock()
+    docker.encrypted_volume_mount_missing.return_value = unmounted
+    docker.restore_volume_mount_of_running_container.return_value = False
+    docker.unmounted_stop_outcome.return_value = "failed"
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    ctx = build_recovery_context(context_factory, ssh, docker, redis=_recovery_redis(lock, {}))
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is not unmounted, result.event
+    assert _pod_states(result)["pod-1"] == state
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("running_under_lock", [True, False])
 async def test_tenant_enforcement_forgets_a_pending_recovery_stop_of_a_running_pod(context_factory, running_under_lock):

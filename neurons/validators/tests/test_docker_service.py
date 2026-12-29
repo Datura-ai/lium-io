@@ -12154,20 +12154,29 @@ async def test_encrypted_volume_mount_missing_sees_a_listed_mount_whose_daemon_d
 
 
 @pytest.mark.parametrize(
-    "running, pid, path, expected_missing",
+    "running, pid, path, host_pids, expected_missing",
     [
-        pytest.param("true", "0", "/root", True, id="restart_backoff"),
-        pytest.param("true", "self", "/no/such/mount", True, id="up_unmounted"),
-        pytest.param("true", "self", "/proc", False, id="up_mounted"),
-        pytest.param("true", "999999999", "/root", False, id="process_gone"),
-        pytest.param("false", "0", "/root", False, id="stopped_meanwhile"),
+        pytest.param("true", "0", "/root", True, True, id="restart_backoff"),
+        pytest.param("true", "self", "/no/such/mount", True, True, id="up_unmounted"),
+        pytest.param("true", "self", "/proc", True, False, id="up_mounted"),
+        # DAH-9149: Docker still says running, so nothing else would ever bring this pod back
+        pytest.param("true", "999999999", "/root", True, True, id="process_gone"),
+        pytest.param("true", "exited", "/root", True, True, id="process_exited"),
+        # without the host's pid namespace every pod's process looks gone
+        pytest.param("true", "999999999", "/root", False, False, id="process_not_visible"),
+        pytest.param("false", "0", "/root", True, False, id="stopped_meanwhile"),
     ],
 )
 @pytest.mark.asyncio
 async def test_encrypted_volume_mount_missing_when_docker_refuses_the_exec(
-    docker_service, tmp_path, running, pid, path, expected_missing
+    docker_service, tmp_path, request, running, pid, path, host_pids, expected_missing
 ):
     # a restarting container takes no exec, so its lost mount went unseen for days: the host's own view decides
+    if pid == "exited":
+        exited = subprocess.Popen(["true"])
+        os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT)  # it stays a zombie until the test ends
+        request.addfinalizer(exited.wait)
+        pid = str(exited.pid)
     docker = tmp_path / "docker"
     docker.write_text(
         "#!/bin/sh\ncase \"$*\" in\n"
@@ -12178,12 +12187,28 @@ async def test_encrypted_volume_mount_missing_when_docker_refuses_the_exec(
 
     async def run(command, **_):
         done = subprocess.run(
-            ["sh", "-c", command.replace("/usr/bin/docker", str(docker))], capture_output=True, text=True, timeout=10
+            ["sh", "-c", command.replace("/usr/bin/docker", str(docker)).replace("pgrep -x dockerd", str(host_pids).lower())],
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
         return _make_ssh_command_result(done.returncode, done.stdout, done.stderr)
 
     missing = await docker_service.encrypted_volume_mount_missing(SimpleNamespace(run=run), "pod_pod-1", path)
     assert missing is expected_missing
+
+
+@pytest.mark.asyncio
+async def test_a_mount_that_cannot_be_read_is_logged_with_dockers_answer(monkeypatch):
+    # DAH-9149: a Reboot was refused for it, and nothing said why
+    logged = Mock()
+    monkeypatch.setattr(docker_service_module.logger, "warning", logged)
+    ssh = SimpleNamespace(run=AsyncMock(return_value=_make_ssh_command_result(1, "", "No such container: pod_pod-1")))
+    swap = docker_service_module._EditSwap(ssh, "pod_pod-1", {})
+    swap.plaintext_path = "/root"
+
+    assert await swap._plaintext_mounted("pod_pod-1") is None
+    assert "exit_status" in str(logged.call_args) and "No such container: pod_pod-1" in str(logged.call_args)
 
 
 @pytest.mark.asyncio
