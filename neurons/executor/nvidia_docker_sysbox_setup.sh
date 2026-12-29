@@ -1754,13 +1754,13 @@ image_dir() {
 
 data_root_should_hold_the_images() {
     # an owner's big disk at Docker's data-root stays empty with that store: the images fill the system disk and VerifyX
-    # finds too little room. Turning the store off hides what Docker has, so only while Docker is empty; ext4 and xfs only,
-    # sysbox does not start on ZFS and some btrfs setups
+    # finds too little room. Turning the store off hides what Docker has, so only while Docker is empty; not on ZFS,
+    # which carries Docker's overlay2 only since 2.2 (Ubuntu 22.04 has 2.1)
     local store root
     store=$(image_dir); root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
     [ -d "$store" ] && [ -d "$root" ] && [ "$store" != "$root" ] || return 1
     [ -z "$(docker ps -aq 2>&1)$(docker images -q 2>&1)" ] || return 1
-    case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs) ;; *) return 1 ;; esac
+    case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs | btrfs) ;; *) return 1 ;; esac
     [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
     [ "$(df -Pk "$root" | awk 'NR == 2 {print $4}')" -gt "$(df -Pk "$store" | awk 'NR == 2 {print $4}')" ]
 }

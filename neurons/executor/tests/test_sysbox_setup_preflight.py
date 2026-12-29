@@ -546,7 +546,8 @@ def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_dev
     [
         ({}, True),
         ({"images": "abc123"}, False),       # switching would hide what Docker already has
-        ({"root_fs": "zfs"}, False),         # sysbox does not start there
+        ({"root_fs": "btrfs"}, True),
+        ({"root_fs": "zfs"}, False),         # Ubuntu 22.04's ZFS can't carry overlay2
         ({"root_device": "1"}, False),       # one disk: nothing to win
     ],
 )
