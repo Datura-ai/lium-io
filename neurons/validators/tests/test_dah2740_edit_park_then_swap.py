@@ -3348,6 +3348,68 @@ async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on
 
 
 @pytest.mark.asyncio
+async def test_the_rental_egress_read_runs_beside_the_ssh_connect(svc, monkeypatch):
+    # 26 Dec 2026: it waited for the connect and the host reads, about 2 s of every start
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    started = asyncio.Event()
+
+    async def refuses(*args, **kwargs):
+        started.set()
+        raise docker_service._RentalEgressRulesMissing("isolation not in place")
+
+    connect = svc._connect_ssh_and_docker
+
+    async def connects_after_the_read_started(*args, **kwargs):
+        await asyncio.wait_for(started.wait(), 1)
+        return await connect(*args, **kwargs)
+
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", refuses)
+    monkeypatch.setattr(svc, "_connect_ssh_and_docker", connects_after_the_read_started)
+
+    result = await _run(svc, _payload())
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answers, held",
+    [
+        ([docker_service.RentalEgressGuardRefused("rental egress rules not read"), None], False),
+        ([docker_service._RentalEgressRulesMissing("drop-in not loaded"), None], False),
+        ([docker_service._RentalEgressRulesMissing("drop-in not loaded")] * 2, True),
+        ([
+            docker_service._RentalEgressRulesMissing("drop-in not loaded"),
+            docker_service.RentalEgressGuardRefused("rental egress rules not read"),
+        ], True),
+    ],
+    ids=["unread-then-clean", "missing-then-clean", "missing-twice", "missing-then-unread"],
+)
+async def test_a_refused_early_egress_check_is_run_once_more_and_only_a_second_miss_holds(
+    svc, monkeypatch, answers, held
+):
+    # the check starts beside the connect and the memory guard: it can ask a dockerd that is only just coming back, or
+    # read docker.service while the guard's set-property has left it to be reloaded
+    from services.task.checks import rental_egress_guard
+
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    check = AsyncMock(side_effect=answers)
+    hold = AsyncMock()
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", check)
+    monkeypatch.setattr(rental_egress_guard, "hold_create_miss", hold)
+
+    result = await _run(svc, _payload())
+
+    assert check.await_count == 2
+    assert hold.await_count == int(held)
+    assert isinstance(result, FailedContainerRequest) == held
+    if held:
+        assert result.failure_step == "rental_egress"
+
+
+@pytest.mark.asyncio
 async def test_an_edit_on_a_host_whose_rules_cannot_be_read_leaves_the_running_pod_untouched(svc, monkeypatch):
     # review on lio#2759: the executor answered its write, the read did not run; a parked pod is started again only
     # after a read-back, so the edit is refused before the park
