@@ -593,7 +593,9 @@ async def _all_cards_run_follows_a_default_job_pause(ctx: Context) -> bool:
 def _allcards_judged_key(ctx: Context) -> str:
     cards_and_boot = [*split_uuids(ctx.state.gpu_uuids or ""), str(ctx.state.specs.get("boot_id"))]
     return ALLCARDS_JUDGED_KEY.format(
-        miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid, cards_and_boot=zlib.crc32(",".join(cards_and_boot).encode())
+        miner_hotkey=ctx.miner_hotkey,
+        executor_uuid=ctx.executor.uuid,
+        cards_and_boot=zlib.crc32(",".join(cards_and_boot).encode()),
     )
 
 
