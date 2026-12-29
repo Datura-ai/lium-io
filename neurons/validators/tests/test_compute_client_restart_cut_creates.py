@@ -1678,29 +1678,32 @@ async def test_a_late_success_of_an_older_dispatch_keeps_the_newer_ones_saved_re
 
 
 @pytest.mark.parametrize(
-    ("holder", "create_id", "released"),
+    ("holder", "create_id", "left"),
     [
-        ("create:pod-1", "", True),  # a record with no create id: the bare token an older connector wrote
-        ("create:pod-1:abc", "abc", True),
-        ("create:pod-1:abc", "other", False),  # another create of the pod holds it
-        ("exclusive-create:pod-1:abc", "abc", True),
-        ("create:pod-10", "", False),
-        ("probe-token", "", False),
+        ("create:pod-1", "", None),  # a record with no create id: the bare token an older connector wrote
+        ("create:pod-1:abc", "abc", None),
+        ("create:pod-1:abc", "other", b"create:pod-1:abc"),  # another create of the pod holds it
+        ("exclusive-create:pod-1:abc", "abc", None),
+        ("create:pod-1:abc create:pod-2", "abc", b"create:pod-2"),  # a start beside it goes on
+        ("create:pod-10", "", b"create:pod-10"),
+        ("probe-token", "", b"probe-token"),
     ],
 )
 @pytest.mark.asyncio
-async def test_a_restart_releases_only_the_cut_off_creates_own_lock(holder: str, create_id: str, released: bool) -> None:
+async def test_a_restart_releases_only_the_cut_off_creates_own_lock(
+    holder: str, create_id: str, left: bytes | None
+) -> None:
     redis_service = _fakeredis_service()
     await redis_service.redis.set("lock:executor-create:exec-1", holder)
 
     await redis_service.release_cut_off_create_lock("exec-1", "pod-1", create_id)
 
-    assert (await redis_service.redis.get("lock:executor-create:exec-1") is None) == released
+    assert await redis_service.redis.get("lock:executor-create:exec-1") == left
 
 
 @pytest.mark.parametrize(("holder", "exclusive"), [
     ("create:pod-1:abc", False), ("exclusive-create:pod-2:abc", False),
-    ("probe-token", False), ("create:pod-2:abc", True),
+    ("probe-token", False), ("create:pod-2:abc", True), ("create:pod-1:abc create:pod-2", False),
 ])
 @pytest.mark.asyncio
 async def test_a_create_waits_for_the_probe_an_exclusive_start_and_its_own_pod(holder: str, exclusive: bool) -> None:
@@ -1712,36 +1715,40 @@ async def test_a_create_waits_for_the_probe_an_exclusive_start_and_its_own_pod(h
 
 
 @pytest.mark.asyncio
-async def test_a_renters_create_takes_the_lock_over_from_another_renters() -> None:
+async def test_renter_starts_share_the_lock_and_an_exclusive_start_waits_for_the_last_of_them() -> None:
     redis_service = _fakeredis_service()
-    first = redis_service.executor_create_exclusion("exec-1", "pod-1")
-    second = redis_service.executor_create_exclusion("exec-1", "pod-2")
-    assert await first.__aenter__()
-    async with asyncio.timeout(0.5):
-        assert await second.__aenter__()
 
-    await first.__aexit__(None, None, None)
-    assert not await redis_service.executor_create_lock("exec-1").acquire(blocking=False)
+    def start(pod_id: str, exclusive: bool = False):
+        return redis_service.executor_create_exclusion("exec-1", pod_id, exclusive=exclusive)
+
+    probe = redis_service.executor_create_lock("exec-1")
+    assert await probe.acquire(blocking=False)
+    first, second, third, with_volume = start("pod-1"), start("pod-2"), start("pod-3"), start("pod-4", exclusive=True)
+    queued = [asyncio.create_task(cm.__aenter__()) for cm in (first, second)]
+    await asyncio.sleep(0.05)
+    assert not any(task.done() for task in queued)
+    await probe.release()
+    async with asyncio.timeout(1):
+        assert await asyncio.gather(*queued, third.__aenter__()) == [True] * 3
+
+    waits = asyncio.create_task(with_volume.__aenter__())
+    for ended in (third, first):  # the newest ends before an older one
+        await ended.__aexit__(None, None, None)
+        await asyncio.sleep(0.15)
+        assert not waits.done()
+    assert 0 < await redis_service.redis.ttl("lock:executor-create:exec-1") <= 360
     await second.__aexit__(None, None, None)
-    assert await redis_service.executor_create_lock("exec-1").acquire(blocking=False)
-
-
-class _PipelineOnADownRedis:
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def watch(self, *keys):
-        raise redis.exceptions.ConnectionError("Redis is down")
+    async with asyncio.timeout(1):
+        assert await waits
+    await with_volume.__aexit__(None, None, None)
+    assert await probe.acquire(blocking=False)
 
 
 @pytest.mark.asyncio
 async def test_a_cut_off_create_lock_release_that_redis_fails_is_logged_not_raised() -> None:
     # the restart sweep goes on to the next create; the lock lapses at its TTL
     redis_service = _fakeredis_service()
-    redis_service.redis.pipeline = lambda **_: _PipelineOnADownRedis()
+    redis_service.redis.eval = AsyncMock(side_effect=redis.exceptions.ConnectionError("Redis is down"))
 
     await redis_service.release_cut_off_create_lock("exec-1", "pod-1")
 

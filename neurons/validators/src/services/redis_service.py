@@ -368,8 +368,29 @@ def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
     return f"create:{pod_id}:{create_id}" if create_id else f"create:{pod_id}"
 
 
-# A filler must finish before removal, and S3 starts can reconfigure a shared driver.
+# A filler must finish before removal, and S3 starts can reconfigure a shared driver: such a start runs alone.
 _EXCLUSIVE_LOCK_TOKEN_PREFIX = "exclusive-"
+
+# The lock's value names every renter start running on the node, so it is free only once the last of them ended.
+_JOIN_CREATE_LOCK = """
+local held = redis.call('GET', KEYS[1])
+for holder in string.gmatch(held or '', '%S+') do
+  if ARGV[4] == '1' or string.sub(holder, 1, 7) ~= 'create:' or string.sub(holder .. ':', 1, #ARGV[2]) == ARGV[2] then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], held and held .. ' ' .. ARGV[1] or ARGV[1], 'EX', ARGV[3])
+return 1
+"""
+_LEAVE_CREATE_LOCK = """
+local left = {}
+for holder in string.gmatch(redis.call('GET', KEYS[1]) or '', '%S+') do
+  if holder ~= ARGV[1] then left[#left + 1] = holder end
+end
+if #left == 0 then return redis.call('DEL', KEYS[1]) end
+redis.call('SET', KEYS[1], table.concat(left, ' '), 'KEEPTTL')
+return 1
+"""
 
 
 # DAH-2475: connection-pool resilience. The client used to be built with no options at all, which
@@ -825,28 +846,18 @@ class RedisService:
 
     @asynccontextmanager
     async def executor_create_exclusion(self, executor_id: str, pod_id: str, *, exclusive: bool = False):
-        """Only ordinary renter starts take the lock over from each other. The newest keeps the probe out.
+        """Ordinary renter starts of different pods share the lock; an exclusive start and the probe get it after all of them.
         On Redis failure or at the deadline the create proceeds without the lock as before."""
-        lock = self.executor_create_lock(executor_id)
+        key = _executor_create_lock_key(executor_id)
         token = _renter_create_lock_token(pod_id, renter_create_id.get())
         if exclusive:
             token = _EXCLUSIVE_LOCK_TOKEN_PREFIX + token
+        join = (key, token, f"create:{pod_id}:", EXECUTOR_CREATE_LOCK_TIMEOUT, int(exclusive))
         held = False
         try:
-            held = bool(await lock.acquire(blocking=exclusive, token=token))
-            if not held and not exclusive:
-                async with self.redis.pipeline(transaction=True) as pipe:
-                    await pipe.watch(lock.name)
-                    holder = (await pipe.get(lock.name) or b"").decode()
-                    if holder.startswith("create:") and holder.split(":")[1] != pod_id:
-                        pipe.multi()
-                        pipe.set(lock.name, token, ex=EXECUTOR_CREATE_LOCK_TIMEOUT)
-                        with suppress(redis.exceptions.WatchError):
-                            await pipe.execute()
-                            lock.local.token = token.encode()  # release compares this token
-                            held = True
-                if not held:
-                    held = bool(await lock.acquire(token=token))
+            deadline = time.monotonic() + EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT
+            while not (held := bool(await self.redis.eval(_JOIN_CREATE_LOCK, 1, *join))) and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
             if not held:
                 logger.warning(
                     _m(f"Create lock for executor {executor_id} still held at the deadline; creating without it")
@@ -863,7 +874,7 @@ class RedisService:
         finally:
             if held:
                 try:
-                    await lock.release()
+                    await self.redis.eval(_LEAVE_CREATE_LOCK, 1, key, token)
                 except Exception as e:
                     logger.debug(
                         _m(
@@ -932,18 +943,10 @@ class RedisService:
         pod first. A lock with another token (the rental probe's, another pod's create, or another create of this pod)
         is left alone.
         """
-        key = _executor_create_lock_key(executor_id)
+        token = _renter_create_lock_token(pod_id, create_id)
         try:
-            async with self.redis.pipeline(transaction=True) as pipe:
-                await pipe.watch(key)
-                holder = (await pipe.get(key) or b"").decode().removeprefix(_EXCLUSIVE_LOCK_TOKEN_PREFIX)
-                if holder != _renter_create_lock_token(pod_id, create_id):
-                    return
-                pipe.multi()
-                pipe.delete(key)
-                await pipe.execute()
-        except redis.exceptions.WatchError:
-            pass  # released or taken by someone else meanwhile: no longer the cut-off create's
+            for own in (token, _EXCLUSIVE_LOCK_TOKEN_PREFIX + token):
+                await self.redis.eval(_LEAVE_CREATE_LOCK, 1, _executor_create_lock_key(executor_id), own)
         except Exception as e:
             # the lock lapses at its TTL as before; the re-send only waits longer
             logger.warning(_m("Could not release a cut-off create's lock", extra={"pod_id": pod_id, "error": str(e)}))

@@ -16,7 +16,7 @@ import shlex
 import threading
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -3523,8 +3523,18 @@ class _InflightCreateRegistry:
         self.pod_create_locks: WeakValueDictionary[tuple[str, ExecutorKey], asyncio.Lock] = WeakValueDictionary()
         self._s3fs_locks: WeakValueDictionary[tuple[ExecutorKey, str], asyncio.Lock] = WeakValueDictionary()
 
+        # Volumes a clean-up left on the node because another start or clean-up held their lock
+        self.s3fs_left_to_holder: set[tuple[ExecutorKey, str]] = set()
+
     def s3fs_lock(self, payload: ContainerBaseRequest, name: str) -> asyncio.Lock:
         return self._s3fs_locks.setdefault((executor_key(payload), name), asyncio.Lock())
+
+    def leave_s3fs_to_holder(self, payload: ContainerBaseRequest, name: str) -> bool:
+        """True when another start or clean-up holds the Volume's lock: it removes the Volume when it ends."""
+        if not self.s3fs_lock(payload, name).locked():
+            return False
+        self.s3fs_left_to_holder.add((executor_key(payload), name))
+        return True
 
     @contextlib.contextmanager
     def watch_starts(self, pod_id: str, executor: ExecutorKey) -> Iterator[list[bool]]:
@@ -11143,6 +11153,37 @@ class DockerService:
                 return name
         return None
 
+    @contextlib.asynccontextmanager
+    async def _s3fs_volume_turn(
+        self,
+        payload: ContainerBaseRequest,
+        name: str,
+        log_extra: dict,
+        on_ssh: Callable[[Callable[[Any], Awaitable[None]]], Awaitable[None]],
+    ) -> AsyncIterator[None]:
+        """One start or clean-up of a Volume at a time on a node. Ends with the removals others left to it; Docker
+        refuses one while a container still has the Volume."""
+
+        async def remove(ssh_client: Any) -> None:
+            await remove_finished_helpers_mounting(ssh_client, name)
+            await self._remove_host_volumes_of_refused_create(
+                ssh_client, log_extra, local_volume=None, external_volume_name=name
+            )
+
+        left = (executor_key(payload), name)
+        async with inflight_creates.s3fs_lock(payload, name):
+            try:
+                yield
+            finally:
+                while left in inflight_creates.s3fs_left_to_holder:
+                    inflight_creates.s3fs_left_to_holder.discard(left)
+                    try:
+                        await asyncio.wait_for(on_ssh(remove), S3FS_CLEANUP_TIMEOUT_SECONDS)
+                    except Exception as exc:  # noqa: BLE001 - best effort: the start's own outcome goes out
+                        logger.warning(
+                            _m("Unused Volume not removed", extra=get_extra_info({**log_extra, "error": repr(exc)}))
+                        )
+
     async def _remove_host_volumes_of_refused_create(
         self,
         ssh_client: asyncssh.SSHClientConnection,
@@ -13728,7 +13769,7 @@ class DockerService:
             # independent SSH handshakes to the same host; opened one after the other they
             # cost p50 2.1 s / p90 4.3 s per rent (container_profiler_events, 7 d). Open them
             # together: same connections, same order of use, roughly half the wait.
-            async with AsyncExitStack() as s3fs_turn, AsyncExitStack() as connections:
+            async with AsyncExitStack() as connections:
                 # DAH-3980: the registry digest a present image is checked against (DAH-3873), asked
                 # from here while the SSH connects; the host's daemon took ~2 s for the same answer
                 digest_lookup: asyncio.Task[str | None] | None = None
@@ -13784,15 +13825,17 @@ class DockerService:
                 if external_volume_info:
                     s3fs_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                     connections.push_async_callback(s3fs_ssh.aclose)
+                # ends once the swap below has settled the old container, which may have the same Volume
+                s3fs_turn = await connections.enter_async_context(AsyncExitStack())
                 detached_volume: str | None = None  # read below, once the host reads have left the session
 
                 async def remove_detached_volume() -> None:
                     # pushed before the swap below, so it runs once the swap removed the old container
                     if detached_volume and edit_swap is not None and edit_swap.replacement_is_up:
-                        lock = inflight_creates.s3fs_lock(payload, detached_volume)
-                        if lock.locked():
+                        if inflight_creates.leave_s3fs_to_holder(payload, detached_volume):
                             return
-                        async with lock, asyncio.timeout(S3FS_CLEANUP_TIMEOUT_SECONDS):
+                        turn = self._s3fs_volume_turn(payload, detached_volume, default_extra, lambda work: work(ssh_client))
+                        async with turn, asyncio.timeout(S3FS_CLEANUP_TIMEOUT_SECONDS):
                             await self._remove_host_volumes_of_refused_create(
                                 ssh_client, default_extra, local_volume=None, external_volume_name=detached_volume
                             )
@@ -14503,8 +14546,9 @@ class DockerService:
                 if not local_volume or external_volume_info:
                     async def take_sizing_turn() -> None:
                         if external_volume_info:
-                            volume_lock = inflight_creates.s3fs_lock(payload, external_volume_info.name)
-                            await s3fs_turn.enter_async_context(volume_lock)
+                            await s3fs_turn.enter_async_context(self._s3fs_volume_turn(
+                                payload, external_volume_info.name, default_extra, partial(_on_own_ssh, s3fs_ssh)
+                            ))
                         lock = inflight_creates.volume_sizing_locks.setdefault(executor_key(payload), asyncio.Lock())
                         await volume_sizing_turn.enter_async_context(lock)
 
@@ -18997,10 +19041,12 @@ class DockerService:
                         )
 
                 external = payload.external_volume
-                if external and not (lock := inflight_creates.s3fs_lock(payload, external)).locked():
+                if external and not inflight_creates.leave_s3fs_to_holder(payload, external):
                     async with AsyncExitStack() as cleanup:
                         cleanup.enter_context(_best_effort_delete_step(log, "remove_volume_external", volume_name=external))
-                        await cleanup.enter_async_context(lock)
+                        await cleanup.enter_async_context(
+                            self._s3fs_volume_turn(payload, external, default_extra, lambda work: work(ssh_client))
+                        )
                         await cleanup.enter_async_context(asyncio.timeout(S3FS_CLEANUP_TIMEOUT_SECONDS))
                         await remove_finished_helpers_mounting(ssh_client, payload.external_volume)
                         await self._remove_named_volume(

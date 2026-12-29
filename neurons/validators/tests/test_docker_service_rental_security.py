@@ -311,7 +311,7 @@ def _base_create_payload(**overrides) -> ContainerCreateRequest:
     return ContainerCreateRequest(**values)
 
 
-def _lifecycle_payload(payload_cls, *, container_name: str):
+def _lifecycle_payload(payload_cls, *, container_name: str, **overrides):
     values = {
         "miner_hotkey": "miner-hotkey",
         "executor_id": str(uuid4()),
@@ -321,7 +321,7 @@ def _lifecycle_payload(payload_cls, *, container_name: str):
     }
     if payload_cls is ContainerStartRequest:
         values["local_volume_path"] = "/root"
-    return payload_cls(**values)
+    return payload_cls(**values | overrides)
 
 
 def _patch_common(monkeypatch, docker_service, ssh_client):
@@ -982,31 +982,67 @@ async def test_a_reboot_without_its_volume_takes_the_volume_and_its_plugin_off_t
 
 
 @pytest.mark.asyncio
-async def test_a_reboot_leaves_a_volume_the_next_pod_is_starting_with(
-    docker_service, executor_info, keypair, monkeypatch
+@pytest.mark.parametrize("next_pod_starts", [True, False])
+@pytest.mark.parametrize("left_by", ["reboot", "delete"])
+async def test_a_volume_left_to_the_next_start_goes_with_it_only_when_that_start_fails(
+    docker_service, executor_info, keypair, monkeypatch, left_by, next_pod_starts
 ):
-    ssh = MountedVolumeSSHClient()
+    class Host(MountedVolumeSSHClient):
+        async def run(self, command, *args, **kwargs):
+            result = await super().run(command, *args, **kwargs)
+            if "docker volume rm celium-volume-safe" in command and next_pod_starts:
+                return SimpleNamespace(stdout="", stderr="volume is in use", exit_status=1)
+            return result
+
+    ssh = Host()
     _patch_create_harness(monkeypatch, docker_service, ssh)
     monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
     monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr(docker_service, "_cleanup_custom_build_artifacts", AsyncMock())
+    docker_service.redis_service.remove_rented_machine = AsyncMock()
     reboot = _base_create_payload(local_volume="volume_existing")
-    sibling = _base_create_payload(
-        pod_id=str(uuid4()), executor_id=reboot.executor_id, external_volume_info=_s3fs_volume_info()
-    )
     after_reply = []
     monkeypatch.setattr(
         docker_service_module.create_steps_after_reply, "start", lambda pod, node, steps: after_reply.append(steps)
     )
-    result = await _create_as_the_job_runner(docker_service, reboot, executor_info, keypair)
-    assert not isinstance(result, FailedContainerRequest)
+    if left_by == "reboot":
+        result = await _create_as_the_job_runner(docker_service, reboot, executor_info, keypair)
+        assert not isinstance(result, FailedContainerRequest)
+        clean_up = after_reply.pop()
+    else:
+        delete = _lifecycle_payload(
+            ContainerDeleteRequest, container_name="pod_old", external_volume="celium-volume-safe",
+            miner_hotkey=reboot.miner_hotkey, executor_id=reboot.executor_id,
+        )
+        clean_up = docker_service.delete_container(delete, executor_info, keypair, "encrypted-private-key")
     client = docker_service.rental_docker_client_factory.client
-    monkeypatch.setattr(client, "run_container", lambda spec: after_reply.pop())
-    result = await _create_as_the_job_runner(docker_service, sibling, executor_info, keypair)
-    assert not isinstance(result, FailedContainerRequest)
-    [finish] = after_reply
-    await finish
-    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
-        assert not any(command in c for c in ssh.commands)
+    in_the_start = []
+
+    async def run_container(spec):
+        before = len(ssh.commands)
+        await clean_up
+        in_the_start.extend(ssh.commands[before:])
+        if not next_pod_starts:
+            raise RuntimeError("no")
+
+    monkeypatch.setattr(client, "run_container", run_container)
+    # an edit: its own failure removes no Volume
+    next_pod = _base_create_payload(
+        pod_id=str(uuid4()), executor_id=reboot.executor_id, local_volume="volume_other",
+        external_volume_info=_s3fs_volume_info(),
+    )
+    result = await _create_as_the_job_runner(docker_service, next_pod, executor_info, keypair)
+    assert isinstance(result, FailedContainerRequest) is not next_pod_starts
+    for steps in after_reply:
+        await steps
+
+    removals = ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe")
+    assert not any(command in c for command in removals for c in in_the_start)
+    assert client.removed_volumes == []
+    assert any(removals[1] in c for c in ssh.commands) is not next_pod_starts
+    node = docker_service_module.executor_key(reboot)
+    assert not docker_service_module.inflight_creates.s3fs_left_to_holder
+    assert (node, "celium-volume-safe") not in docker_service_module.inflight_creates._s3fs_locks
 
 
 @pytest.mark.asyncio
