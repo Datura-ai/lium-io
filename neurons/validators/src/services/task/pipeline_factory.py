@@ -376,6 +376,8 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
                 MachineSpecScrapeCheck(),
@@ -387,8 +389,6 @@ class PipelineFactory:
                 HostKtlsBlockCheck(),
                 # DAH-7354: then the runtime wrapper that shifts a failed start's layer back before each create
                 SysboxRuntimeWrapperCheck(),
-                # DAH-8897: before any check that reads or judges a pod, or can halt the cycle
-                MissingGpuLinkCheck(),
                 # Non-fatal, right after the scrape. A rented node that lost a GPU fails the fatal
                 # GPU checks below (DETAILS_MISMATCH, GPU_MISSING), which halt the cycle before
                 # TenantEnforcementCheck; this reports it to the backend on that same cycle.
@@ -622,6 +622,8 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
                 MachineSpecScrapeCheck(),
@@ -633,8 +635,6 @@ class PipelineFactory:
                 HostKtlsBlockCheck(),
                 # DAH-7354: then the runtime wrapper that shifts a failed start's layer back before each create
                 SysboxRuntimeWrapperCheck(),
-                # DAH-8897: before any check that reads or judges a pod, or can halt the cycle
-                MissingGpuLinkCheck(),
                 RentedGpuDropCheck(),
                 RentedFabricPortCheck(),
                 GpuLossHoldCheck(),

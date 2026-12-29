@@ -13,6 +13,7 @@ import pytest
 from helpers import FakeRedis, build_context_config, build_services, build_state
 import neurons.validators.src.services.task.checks.rented_machine as rented_machine_module
 from neurons.validators.src.core.docker_utils import DockerCommand, _collect_host_context
+from neurons.validators.src.services.task.checks import MachineSpecScrapeCheck, UploadFilesCheck
 from neurons.validators.src.services.task.checks.rented_machine import (
     FOREIGN_POD_KEY_BODIES,
     RENTAL_STATE_UNKNOWN_MAX_HELD,
@@ -26,7 +27,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
 from neurons.validators.src.services.const import POD_CONTAINER_NAME_GRACE_MINUTES
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages as Msg
 from neurons.validators.src.services.docker_service import DockerService
-from neurons.validators.src.services.task.pipeline import Context
+from neurons.validators.src.services.task.pipeline import Context, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from protocol.vc_protocol.compute_requests import MaintenanceWindow, RentedExecutor, RentedExecutorsResponse, RentedPod
@@ -1637,6 +1638,23 @@ async def test_only_a_live_rental_without_its_gpu_link_is_started(context_factor
 
     assert result.passed and result.event.what_we_saw["started_containers"] == []
     docker.recover_pod_after_stale_vloopback_mount.assert_not_awaited()
+
+
+@pytest.mark.parametrize("build", [PipelineFactory.build_checks, PipelineFactory.build_fast_path_checks])
+@pytest.mark.parametrize("fatal_check", [UploadFilesCheck, MachineSpecScrapeCheck])
+@pytest.mark.asyncio
+async def test_reboot_recovery_runs_even_when_upload_or_scrape_fails(context_factory, build, fatal_check):
+    ssh = _RebootedNodeSSH({"pod_pod-1": NO_LINK, "filler_job-1": NO_LINK})
+    docker = AsyncMock()
+    docker.recover_pod_after_stale_vloopback_mount.return_value = True
+    ctx = _rebooted_node(context_factory, ssh, docker)
+    # Keep the factory order. The context has no upload directory and no validator key for the scrape.
+    checks = [check for check in build() if isinstance(check, (MissingGpuLinkCheck, fatal_check))]
+
+    ok, events, _ = await Pipeline(checks, AsyncMock()).run(ctx)
+
+    assert not ok and events[-1].check_id == fatal_check.check_id
+    assert events[0].what_we_saw["started_containers"] == ["pod_pod-1", "filler_job-1"]
 
 
 @pytest.mark.parametrize("build", [PipelineFactory.build_checks, PipelineFactory.build_fast_path_checks])
