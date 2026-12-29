@@ -15509,7 +15509,15 @@ class DockerService:
                                     container_name=container_name,
                                     failure="Jupyter setup's docker exec failed",
                                 )
-                                raise
+                                # The pod works without Jupyter, and the renter can install it again on the pod page.
+                                # Not worth keeping: a pod whose image has ended (a crash loop), and one that nobody
+                                # could reach: no SSH (no key, or the bootstrap above failed) and no command of its own.
+                                if (
+                                    (not payload.user_public_keys or soft_failed_step)
+                                    and not (custom_options and (custom_options.startup_commands or "").strip())
+                                ) or await _image_exited(jupyter_exc, docker_client, container_name=container_name):
+                                    raise
+                                jupyter_token = None
                             # run_jupyter's last exec does not check its exit status: a kill mid-exec
                             # returns normally, so read the State here too.
                             await _raise_if_killed_after_exec(
@@ -15517,10 +15525,13 @@ class DockerService:
                                 container_name=container_name,
                                 failure="Jupyter setup's docker exec ended",
                             )
-                        if image_managed_jupyter:  # the image's start.sh serves Jupyter at the root path
-                            jupyter_url = f"http://{executor_info.address}:{jupyter_port_map[1]}/lab?token={jupyter_token}"
-                        else:
-                            jupyter_url = _jupyter_url(executor_info.address, jupyter_port_map[1], jupyter_token)
+                        if jupyter_token:
+                            if image_managed_jupyter:  # the image's start.sh serves Jupyter at the root path
+                                jupyter_url = (
+                                    f"http://{executor_info.address}:{jupyter_port_map[1]}/lab?token={jupyter_token}"
+                                )
+                            else:
+                                jupyter_url = _jupyter_url(executor_info.address, jupyter_port_map[1], jupyter_token)
 
                     # Add profiler for ssh service installation (covers key
                     # injection + bootstrap + jupyter since the running check)

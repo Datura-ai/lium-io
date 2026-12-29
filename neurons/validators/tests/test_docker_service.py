@@ -14001,6 +14001,9 @@ async def test_a_step_that_fails_with_a_plain_error_sends_the_output_only_when_t
         private_key="encrypted",
     )
 
+    if failing_step == "jupyter_setup" and state == {"status": "running"}:
+        assert isinstance(result, ContainerCreated)  # the pod works without Jupyter (DAH-8993)
+        return
     assert isinstance(result, FailedContainerRequest)
     assert failing[failing_step][1].await_count == 1
     assert result.container_output == ("KeyError: 'renter output'" if sent else None)
