@@ -1608,6 +1608,8 @@ def is_host_fault_create_failure(current_step: str | None, error: BaseException 
     """A failure on the node itself, or the node's Docker connection over SSH dropping on a step past the connect
     (after the SDK call's own retry, where it has one): a node whose link keeps dropping fails every create,
     renter's or filler's, while its checks pass. The probe this stamps decides: one clean create clears it."""
+    if isinstance(error, asyncssh.ChannelOpenError) and str(error) == "open failed":
+        return False  # sshd's words for no free session: our own commands held them, and this one never ran
     if current_step in _HOST_FAULT_CREATE_STEPS or isinstance(error, (RentalEgressGuardRefused, *_BRIDGE_LOST)):
         return True
     return (
