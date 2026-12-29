@@ -147,14 +147,22 @@ kernel_supports_idmapped() {
 apt_install() {
     # apt's output is kept and shown on failure: with `set -e` a silenced apt-get ended the
     # script after "Installing packages" with nothing on screen (DAH-2768)
-    local log
+    local log tries=60
     log=$(mktemp)
-    if ! apt-get "$@" > "$log" 2>&1; then
+    until LC_ALL=C apt-get "$@" > "$log" 2>&1; do
+        # Ubuntu's automatic updates can hold apt's locks: wait up to five minutes. apt's own DPkg::Lock::Timeout
+        # does not cover the lists lock of `apt-get update`
+        if grep -q "Could not get lock" "$log" && [ "$tries" -gt 0 ]; then
+            [ "$tries" -lt 60 ] || echo "  Another package update is running. Waiting up to 5 minutes for it..."
+            tries=$((tries - 1))
+            sleep 5
+            continue
+        fi
         fail "apt-get $* failed:"
         tail -n 20 "$log" | sed 's/^/      /'
         rm -f "$log"
         return 1
-    fi
+    done
     rm -f "$log"
 }
 
@@ -1095,7 +1103,8 @@ docker_reload_runtime() {
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] && return 0
     systemctl is-active -q docker || return 0
     # Docker 29.0 to 29.2 loses its configured DNS servers on a reload, so containers started later resolve nothing
-    # (moby#52060). There the new path waits for Docker's next start.
+    # (moby#52060). There the new path waits for Docker's next start. A Docker that names no version is not reloaded.
+    [ -n "$(docker_server_version)" ] || return 1
     docker_version_ge 29 0 && ! docker_version_ge 29 3 && return 0
     systemctl reload docker || return 1
     # the reload only signals dockerd, which applies it a moment later: until then `docker info` shows the old path
