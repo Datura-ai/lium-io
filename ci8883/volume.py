@@ -89,7 +89,7 @@ PREFIX = found.rstrip("/")
 parent(first.id)
 second = backup("pr")
 assert parent(second.id) == first.id, "the backup of main is not the parent"
-assert second.summary["files_new"] == second.summary["files_changed"] == 0 and second.summary["files_unmodified"] >= 5004, second.summary
+assert second.summary["files_new"] == second.summary["files_changed"] == 0 and second.summary["files_unmodified"] == first.summary["files_new"], second.summary
 assert second.summary["data_added"] < 1_000_000, second.summary
 
 print("== 1b a folder inside the volume keeps its own chain, and the pod's process ID changes")
