@@ -360,11 +360,11 @@ def case_large():
     pod = Pod(quota=False, Mounts=INNER_DOCKER).up()
     [data] = [m["Name"] for m in pod.info()["Mounts"]]
     pod.sh("fallocate -l 100G /large; mkdir /files; cd /files; seq 1000000 | xargs touch")
-    pod.sh("mkdir /var/lib/docker/files; cd /var/lib/docker/files; seq 500000 | xargs touch")
     s = pod.session()
-    pod.go(s, "park")
+    before = pod.go(s, "park")["park"]  # without the volume's files: the difference is what they cost a reboot
     pod.undo(s)
     pod.check()
+    pod.sh("mkdir /var/lib/docker/files; cd /var/lib/docker/files; seq 500000 | xargs touch")
     pod.recreate()
     assert pod.sh("stat -c %s /large; ls -U /files | wc -l").split() == [str(100 << 30), "1000000"]
     assert pod.sh("ls -U /var/lib/docker/files | wc -l") == "500000"
@@ -372,7 +372,8 @@ def case_large():
     pod.check()
     pod.delete()
     docker("volume", "rm", data)
-    return "ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
+    return ("ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
+            + f"; park without the volume's files {before:.2f} s")
 
 
 def owners(pod):

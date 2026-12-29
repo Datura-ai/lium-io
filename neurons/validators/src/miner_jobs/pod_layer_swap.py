@@ -261,8 +261,8 @@ def wait_free(*layers):
                 raise Refused("container_running", layer["id"], retry=True)
         paths = open_in_sysbox()
         # the volumes too: B's start changes the same files' owners. The gate's case `large` prints what the wait costs
-        busy = [x["dir"] for x in layers if any(p.startswith(d + "/") for p in paths
-                                                      for d in (x["dir"][len(HOST):], *x.get("volumes", ())))]
+        busy = [x["dir"] for x in layers if any(p.startswith(x["dir"][len(HOST):] + "/")
+                                                or any(name in p for name in x.get("volumes", ())) for p in paths)]
         reads = 0 if busy else reads + 1
         if reads == FREE_READS:
             break
@@ -346,8 +346,8 @@ class LayerSwap:
                                "-quit", timeout=FILES_TIMEOUT)
             if too_long.stdout:
                 raise Refused("path_too_long", f"with the layer's own path a file has {PATH_MAX} bytes or more")
-        layer["volumes"] = [on_host("readlink", "-e", volume["Source"]).stdout.rstrip("\n") or volume["Source"]
-                            for volume in own_volumes(info).values()]
+        # by name, which is part of the path with every driver: Docker gives no Source for a volume a plugin made
+        layer["volumes"] = [volume["Name"] for volume in own_volumes(info).values()]
         self.save(decision="PREPARED", name=names[0], token=token, a=layer, b=None, creating=False,
                   restart=info["HostConfig"].get("RestartPolicy") or {"Name": "no"}, sysbox=under_sysbox(info))
         return {"container": container, "image": info["Image"],

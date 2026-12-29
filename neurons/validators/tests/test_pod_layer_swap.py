@@ -125,14 +125,14 @@ def test_the_replacement_gets_the_files_and_only_then_the_name(host):
 def test_the_replacement_gets_the_volumes_docker_made_for_the_image_and_no_other(host):
     docker_data, covered = "d" * 64, "c" * 64
     host.containers["aaaa"]["Mounts"] = [
-        {"Type": "volume", "Name": docker_data, "Destination": "/var/lib/docker", "Source": "/v/docker/_data"},
+        {"Type": "volume", "Name": docker_data, "Destination": "/var/lib/docker", "Source": f"/v/{docker_data}/_data"},
         {"Type": "volume", "Name": covered, "Destination": "/data", "Source": "/v/data/_data"},  # this recreate mounts something else there
         {"Type": "volume", "Name": "volume_pod", "Destination": "/root"},
         {"Type": "volume", "Name": "detached", "Destination": "/mnt"},  # the renter detaches it with this recreate
         {"Type": "bind", "Source": "/dev/fuse", "Destination": "/dev/fuse"},
     ]
     host.config["HostConfig"] |= {"Binds": ["volume_pod:/root:rw"], "Mounts": [{"Type": "volume", "Source": "other", "Target": "/data"}]}
-    inside = ["/v/docker/_data/overlay2"]  # Sysbox still gives its files their owners back after the stop
+    inside = [f"/v/{docker_data}/_data/overlay2"]  # Sysbox still gives its files their owners back after the stop
     host.sysbox = [[], inside, [], [], [], inside]
     go(host, "park")
     assert host.sysbox == [inside]
@@ -144,11 +144,13 @@ def test_the_replacement_gets_the_volumes_docker_made_for_the_image_and_no_other
 def test_a_storage_limited_sysbox_pod_keeps_its_capped_docker_volume(host):
     data = "d" * 64
     host.containers["aaaa"]["Mounts"] = [
-        {"Type": "volume", "Name": data, "Destination": "/var/lib/docker", "Source": "/v/docker", "Driver": "vloopback:v2"}]
+        {"Type": "volume", "Name": data, "Destination": "/var/lib/docker", "Source": "", "Driver": "vloopback:v2"}]  # as Docker reports it
     fresh = _mounts((DriverVolumeMount("/var/lib/docker", "vloopback:v3", {"size": "20g", "sparse": "true"}),
                      DriverVolumeMount("/new", "vloopback:v3", {"size": "1g"})), ())
     host.config["HostConfig"]["Mounts"] = fresh
+    host.sysbox = [["/dev/null"], [f"/plugins/id/propagated-mount/{data}/files"], *[["/dev/null"]] * 4]
     go(host, "create")
+    assert host.sysbox == [["/dev/null"]]  # three free reads after the busy one
     new = host.containers["bbbb"]["HostConfig"]
     assert new["Binds"] == [f"{data}:/var/lib/docker:nocopy"]
     assert new["Mounts"] == fresh[1:]  # A has no volume there, so the new one stays
