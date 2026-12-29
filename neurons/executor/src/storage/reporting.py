@@ -314,19 +314,16 @@ class StorageEventReporter:
                 )
                 retry_delay_seconds = min(retry_delay_seconds * 2, RETRY_BACKOFF_CAP_SECONDS)
 
-    def renew_credentials(self, *, deadline: float | None = None) -> dict[str, str] | None:
+    def renew_credentials(self) -> dict[str, str] | None:
         """DAH-4945: fresh scoped credentials for this backup's repository, or None if refused"""
         if self._spec.resource is not ReporterResource.BACKUP:
             return None
         for attempt in range(3):
-            timeout = 30 if deadline is None else min(30, deadline - self._clock())
-            if timeout <= 0:
-                return None
             try:
                 response = self._session.post(
                     self._url("credentials"),
                     headers={"Authorization": f"Bearer {self._spec.auth_token}"},
-                    timeout=timeout,
+                    timeout=30,
                 )
                 if getattr(response, "status_code", None) in (401, 404, 409, 410):
                     return None
@@ -340,10 +337,7 @@ class StorageEventReporter:
                 return None
             except (requests.RequestException, ValueError):
                 if attempt < 2:
-                    delay = 5.0 * (attempt + 1)
-                    if deadline is not None and self._clock() + delay >= deadline:
-                        return None
-                    self._sleeper(delay)
+                    self._sleeper(5.0 * (attempt + 1))
         return None
 
     def _url(self, endpoint: str = "progress") -> str:

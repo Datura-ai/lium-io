@@ -607,7 +607,7 @@ class ResticStorageRunner:
                 self._events.diagnostic("storage credentials expired; renewed them, restarting the backup")
                 continue
             if self._deferred_pod_error and not _snapshot_id(summary):
-                summary = self._saved_snapshot(can_renew=renewals < CREDENTIAL_RENEWALS)
+                summary = self._saved_snapshot()
                 if summary is None:
                     self._events.rerun()  # restic's own shutdown error must not hide the reason
                     raise self._deferred_pod_error
@@ -641,16 +641,25 @@ class ResticStorageRunner:
             + (" without a snapshot ID" if not snapshot_id else "")
         )
 
-    def _saved_snapshot(self, *, can_renew: bool) -> Mapping[str, object] | None:
+    def _saved_snapshot(self) -> Mapping[str, object] | None:
         """restic saves the snapshot before it prints the summary: one stopped in between is found by its tag"""
-        deadline = time.monotonic() + SAVED_SNAPSHOT_LOOKUP_SECONDS
-        if can_renew and self._operation.repository.session_token:
-            # always: restic's first request is a HEAD, whose answer has no text that tells an expired session
-            self._renew_credentials(deadline=deadline - SAVED_SNAPSHOT_LOOKUP_SECONDS / 2)
+        snapshots = self._snapshots_of_this_run()
+        # an expired session is not told from a slow repository: restic retries it and names no reason in time
+        if snapshots is None and self._operation.repository.session_token and self._renew_credentials():
+            snapshots = self._snapshots_of_this_run()
+        if not snapshots:
+            return None
+        saved = snapshots[-1]
+        summary = {**(saved.get("summary") or {}), "message_type": "summary", "snapshot_id": saved["id"]}
+        self._events.restic_event(summary)  # the backend gets the file and byte counts too
+        return summary
+
+    def _snapshots_of_this_run(self) -> list[dict] | None:
+        """None: the repository gave no list"""
         tag = f"lium-operation:{self._operation.operation_id}"
         command = self._restic_command(["snapshots", "--json", "--tag", tag])
         try:
-            printed = self._supervised_run(command, timeout=deadline - time.monotonic()).stdout
+            printed = self._supervised_run(command, timeout=SAVED_SNAPSHOT_LOOKUP_SECONDS).stdout
         except subprocess.TimeoutExpired as late:
             printed = late.stdout
         # a printed list counts however restic ended: removing its lock afterwards can fail or hang
@@ -658,16 +667,11 @@ class ResticStorageRunner:
             snapshots = json.loads(printed or "")
         except ValueError:
             return None
-        if not snapshots or not isinstance(snapshots, list):
-            return None
-        saved = snapshots[-1]
-        summary = {**(saved.get("summary") or {}), "message_type": "summary", "snapshot_id": saved["id"]}
-        self._events.restic_event(summary)  # the backend gets the file and byte counts too
-        return summary
+        return snapshots if isinstance(snapshots, list) else None
 
-    def _renew_credentials(self, *, deadline: float | None = None) -> bool:
+    def _renew_credentials(self) -> bool:
         reporter = self._events.reporter
-        credentials = reporter.renew_credentials(deadline=deadline) if reporter else None
+        credentials = reporter.renew_credentials() if reporter else None
         if not credentials:
             return False
         self._operation = replace(
