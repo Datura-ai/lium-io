@@ -560,7 +560,9 @@ def test_the_images_go_to_the_owners_docker_disk_only_while_docker_is_empty(tmp_
     assert (rc == 0) == moves
     rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", files=files)
     assert rc == 1 and "FIX  Free disk 46.0 GB on " in out and "/var/lib/containerd is below 130 GB" in out
-    assert '"containerd-snapshotter": false' in out
+    # the node may be rented: drain first and follow the guide, no inline switch or restart
+    assert "wait until every rental on the node has ended" in out and "docs.lium.io/providers/nodes/docker-storage" in out
+    assert "containerd-snapshotter" not in out and "systemctl restart docker" not in out
 
 
 def test_free_disk_needs_only_the_storage_test_once_the_images_are_pulled(tmp_path):

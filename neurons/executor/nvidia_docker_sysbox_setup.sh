@@ -1782,9 +1782,9 @@ check_free_disk_for_node() {
         pf_pass "Free disk ${free_gb} GB on $data_root >= ${needed_gb} GB for the node's images and the validators' ${MIN_FREE_STORAGE_GB} GB storage test."
         return 0
     fi
-    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space / move Docker's data-root (\"data-root\" in /etc/docker/daemon.json, then sudo systemctl restart docker)."
+    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended, then follow https://docs.lium.io/providers/nodes/docker-storage"
     if [ "$data_root" = "$(host_path /var/lib/containerd)" ]; then
-        remedy="$remedy Docker keeps its images in $data_root whatever data-root says, until /etc/docker/daemon.json also has \"features\": {\"containerd-snapshotter\": false} (Docker then no longer shows the images and containers it has now)."
+        remedy="$remedy (\"Turn off the containerd image store\": Docker keeps its images in $data_root whatever data-root says)."
     fi
     pf_fix "Free disk ${free_gb} GB on $data_root is below ${needed_gb} GB — the validators' storage test needs ${MIN_FREE_STORAGE_GB} GB free after the node's images (~${NODE_IMAGES_GB} GB) are pulled, so \`lium mine\` would fail at validation." \
         "$remedy"
