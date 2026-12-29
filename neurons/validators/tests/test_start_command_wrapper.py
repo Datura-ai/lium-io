@@ -21,7 +21,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
     _read_start_command_run,
 )
 from payload_models.payloads import ContainerCreateRequest, CustomOptions, WorkloadKind
-from services.docker_service import DockerService
+from services.docker_service import DockerService, container_gone_cause
 from services.rental_docker_sdk import (
     IMAGE_SHELL_PROBE_LABEL,
     IMAGE_SHELL_PROBE_SECONDS,
@@ -131,6 +131,28 @@ def test_docker_stop_term_ends_the_command_and_the_wrapper_promptly(tmp_path):
     assert proc.wait(timeout=5) == 0
     assert marker.exists()
     assert not code_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "status", "exit_code", "cause"),
+    [
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "exited", 0, "signaled"),
+        (["/start.sh"], "exited", 143, "signaled"),
+        (["/start.sh"], "exited", 0, "exited"),
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "created", 0, "exited"),  # never started: no stop
+    ],
+    ids=["stop_wrapped", "stop_unwrapped", "own_exit", "never_started"],
+)
+@pytest.mark.asyncio
+async def test_a_stop_has_the_same_cause_with_and_without_the_wrapper(entrypoint, status, exit_code, cause):
+    # review lio#3081: `docker stop` leaves 0 on a wrapped pod (test above), which read as the image's own exit
+    api_client = Mock()
+    api_client.inspect_container.return_value = {
+        "Config": {"Entrypoint": entrypoint},
+        "State": {"Status": status, "Running": False, "ExitCode": exit_code},
+    }
+    state = await RentalDockerSdkClient(api_client).inspect_container_state(container_name="pod")
+    assert container_gone_cause(state) == cause
 
 
 def test_term_after_the_command_ended_exits_promptly(tmp_path):
