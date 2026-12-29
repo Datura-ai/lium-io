@@ -3367,6 +3367,7 @@ class RentalVerificationMessages:
         ),
         remediation=(
             "Do not stop or remove Lium default-job (filler_*) containers. "
+            "After a stop, leave the machine on: the node comes back by itself, usually within an hour. "
             "Incentive resumes once a default job runs undisturbed. "
             "Contact Lium support if this container was not stopped by you."
         ),
