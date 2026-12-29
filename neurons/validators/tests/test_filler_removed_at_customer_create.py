@@ -805,24 +805,28 @@ async def test_a_filler_that_outlives_the_deadline_fails_the_power_read_as_befor
 
 @pytest.mark.asyncio
 async def test_a_failed_rm_logs_dockerds_reason_before_retrying(
-    docker_service, retry_ssh_mock, caplog
+    docker_service, retry_ssh_mock, caplog, monkeypatch
 ):
     """9 and 12 Nov: a create cut by a validator rollout left a container whose `docker rm -fv`
     exited 1 and whose retry ran past the cleanup bound; nothing logged why dockerd refused."""
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
     refusal = "Error response from daemon: removal of container pod_target is in progress"
+    target = f"pod_target {_STUCK_ID}"
+    still_listed = _removal(target, rm_exit=1, stderr=refusal)
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(
         side_effect=[
-            _listing("pod_target\n"),
-            _removal("pod_target", rm_exit=1, stderr=refusal),
-            _listing(""),
+            _listing(f"{target}\n"),
+            *([still_listed] * 6),
+            _removal(f"pod_target {_CUSTOMER_CONTAINER_ID}", rm_exit=1),
         ]
     )
 
     with caplog.at_level(logging.INFO):
-        await _clean_for_customer(docker_service, ssh_client)
+        await asyncio.wait_for(_clean_for_customer(docker_service, ssh_client), timeout=2)
 
-    assert retry_ssh_mock.await_count >= 1
+    assert _commands(ssh_client)[2:] == [_remove_and_list_containers_command([_STUCK_ID], [])] * 6
+    assert "volume_target" in retry_ssh_mock.await_args.args[1]
     [retrying] = [
         r for r in caplog.records if "retrying those" in str(getattr(r.msg, "message", r.msg))
     ]
