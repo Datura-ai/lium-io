@@ -192,7 +192,9 @@ class ContainerOutboundCheck:
         # confirmed outages on networks this cycle does not read: only their own pass or their rental's end clears them
         counted_before = len(before)
         stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
-        spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow lookup leaves no time for the probe
+        if len(before) < counted_before:  # saved before the probe: a cancelled cycle must not bring this count back
+            await self._save(ctx, key, {**state, "networks": before})
+        spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow lookup or save leaves no time to probe
 
         async def unjudged(result: CheckResult, on: list[str]) -> CheckResult:
             if counted_before:  # saved again, or a carried hold would expire

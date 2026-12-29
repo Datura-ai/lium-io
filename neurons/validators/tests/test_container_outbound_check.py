@@ -796,6 +796,21 @@ async def test_a_rental_no_longer_on_the_node_loses_its_outage_for_good(lookup, 
     assert errors == [] and len(runner.commands) == probes
 
 
+async def test_an_ended_rentals_count_stays_gone_when_the_cycle_is_cancelled_during_the_probe():
+    import asyncio
+
+    class CancelledRunner(FakeRunner):
+        async def run(self, cmd, **kwargs):
+            raise asyncio.CancelledError
+
+    redis = FleetRedis()
+    with pytest.raises(asyncio.CancelledError):
+        await run_with_a_stored_outage(redis, CancelledRunner(), lookup=_closed_lookup)
+    module._UNSAVED.clear()  # the validator restarted
+    result, errors, networks = await run_with_a_stored_outage(redis, FakeRunner(UP), lookup=_unanswered_lookup)
+    assert result.event.reason_code == _OK and errors == [] and networks == {}
+
+
 async def test_a_slow_lookup_never_discards_another_rentals_answer():
     other_id = "5d1f3c1e-0f0b-4c55-9f7a-2f6f0f6f7a11"
     other = f"lium-rentals-pod_{other_id}"
