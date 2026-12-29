@@ -2030,6 +2030,77 @@ def test_rental_ssh_adapter_failed_reconnect_reads_as_a_transport_not_reopened(m
         assert rental_docker_sdk.is_transport_not_reopened(retried)
 
 
+@pytest.mark.parametrize(
+    "login_refused, session_open, kept",
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_reopen_keeps_an_open_session_when_the_new_login_is_refused(
+    monkeypatch, tmp_path, login_refused, session_open, kept
+):
+    """The executor removes the uploaded key after 15 min: a create still running then can only go on over the
+    session it already has."""
+    import paramiko
+    from urllib3._collections import RecentlyUsedContainer
+
+    key_path = tmp_path / "id_executor"
+    known_hosts_path = tmp_path / "known_hosts"
+    key_path.write_text("PRIVATE KEY")
+    known_hosts_path.write_text("[192.0.2.10]:2222 ssh-ed25519 AAAATESTKEY\n")
+
+    class FakeTransport:
+        def __init__(self, active=True):
+            self.active = active
+
+        def is_active(self):
+            return self.active
+
+        def close(self):
+            self.active = False
+
+        def set_keepalive(self, interval):
+            pass
+
+    old = FakeTransport(active=session_open)
+
+    class FakeSSHClient:
+        _transport = old
+
+        def load_host_keys(self, path):
+            pass
+
+        def set_missing_host_key_policy(self, policy):
+            pass
+
+        def connect(self, **params):
+            self._transport = FakeTransport()  # paramiko replaces it before the login, also when that fails
+            if login_refused:
+                raise paramiko.AuthenticationException("Authentication failed.")
+
+        def get_transport(self):
+            return self._transport
+
+        def close(self):
+            self._transport.close()
+            self._transport = None
+
+    monkeypatch.setattr(paramiko, "SSHClient", FakeSSHClient)
+    adapter_class = _build_rental_ssh_http_adapter_class(key_path=key_path, known_hosts_path=known_hosts_path)
+    adapter = adapter_class.__new__(adapter_class)
+    adapter._create_paramiko_client("ssh://root@192.0.2.10:2222")
+    adapter.pools = RecentlyUsedContainer(1)
+    adapter._connect_deferred = False
+
+    if login_refused and not session_open:
+        with pytest.raises(paramiko.AuthenticationException):
+            adapter.reopen_transport()
+    else:
+        adapter.reopen_transport()
+        assert adapter.ssh_client.get_transport().is_active()
+
+    assert (adapter.ssh_client.get_transport() is old) is kept
+    assert old.is_active() is kept
+
+
 @pytest.mark.skipif(shutil.which("flock") is None, reason="flock not installed")
 @pytest.mark.parametrize("remove", [False, True])
 def test_authorized_keys_edit_waits_for_the_other_edit_and_never_writes_past_it(tmp_path, monkeypatch, remove):

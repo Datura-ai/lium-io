@@ -2486,12 +2486,26 @@ def _build_rental_ssh_http_adapter_class(
             return pool
 
         def reopen_transport(self) -> None:
-            """Drop every pool (their channels sit on the dead transport), close the SSH session
-            and open a new one with the same key and known_hosts; the next call gets a live channel."""
+            """Drop every pool (their channels sit on the dead transport), open a new SSH session with the
+            same key and known_hosts and close the old one; the next call gets a live channel.
+
+            A call can also time out on a session that is still open. When the new login is refused (the
+            executor removes the uploaded key 15 min after its upload), that session stays in use."""
+            import paramiko
+
             with self.pools.lock:
                 self.pools.clear()
-            self.ssh_client.close()
-            self._connect()
+            session = self.ssh_client.get_transport()
+            try:
+                self._connect()
+            except paramiko.AuthenticationException:
+                if session is None or not session.is_active():
+                    raise
+                self.ssh_client.close()  # the refused login's transport
+                self.ssh_client._transport, session = session, None
+            finally:
+                if session is not None:
+                    session.close()
 
     RentalSSHHTTPAdapter.__name__ = "RentalSSHHTTPAdapter"
     return RentalSSHHTTPAdapter
