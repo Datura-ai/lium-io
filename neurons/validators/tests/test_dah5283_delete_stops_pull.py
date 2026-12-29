@@ -9,13 +9,14 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from payload_models.payloads import ContainerDeleteRequest, FailedContainerRequest, WorkloadKind
 from services.docker_service import _WATCH_KEPT_PULL, DockerService, executor_key, inflight_creates
-from services.executor_payload import END_KEPT_PULL, KEPT_PULL
+from services.executor_payload import END_KEPT_PULL, KEPT_PULL, KEPT_PULL_LOG
 from services.liumd_exec_client import liumd_command
 from services.task.checks.container_download_speed import download_speed_command
 from services.verifyx_validation_service import VerifyXValidationService
@@ -65,19 +66,20 @@ async def test_a_delete_mid_pull_stops_the_pull_and_closes_the_docker_client(svc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("over", "disk_low", "kept"),
+    ("over", "disk_low", "joins"),
     [
         ({}, False, True),
-        ({}, True, False),
+        ({}, True, True),  # ended once the disk is read, after ours has left
         ({"docker_username": "u", "docker_password": "p"}, False, False),  # the detached pull has no login
         ({"workload_kind": WorkloadKind.FILLER}, False, False),
     ],
 )
-async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(svc, monkeypatch, over, disk_low, kept):
+async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(svc, monkeypatch, over, disk_low, joins):
     """DAH-8833: dockerd drops all layers of a pull its last client leaves, so each new try began at zero."""
     payload = _payload(**over)
     ssh_client = _ssh_client(inspect_exit=1)
-    monkeypatch.setattr("services.docker_service._image_disk_is_low", AsyncMock(return_value=disk_low))
+    read = AsyncMock(side_effect=lambda _: commands.append("disk read") or disk_low)
+    monkeypatch.setattr("services.docker_service._image_disk_is_low", read)
     docker = Mock(aclose=AsyncMock(side_effect=lambda: commands.append("ours left")))
     commands: list[str] = []
     run = ssh_client.run.side_effect
@@ -85,11 +87,13 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
 
     await svc._leave_pull(ssh_client, docker, payload)
 
-    assert commands[-1] == "ours left"
-    assert [f"/usr/bin/docker pull {payload.docker_image} & p=$!; while" in c for c in commands[:-1]] == [True] * kept
+    assert [f"/usr/bin/docker pull {payload.docker_image} & p=$!; while" in c for c in commands[:joins]] == [True] * joins
+    # DAH-8833 review: nothing slow comes before ours leaves, so a speed check never samples beside it
+    after = [f"rm -f {KEPT_PULL_LOG}", "disk read"] + [END_KEPT_PULL] * disk_low
+    assert commands[joins:] == ["ours left"] + after * joins
 
     _patch_happy(svc, monkeypatch, ssh_client)
-    for image, ended in ((payload.docker_image, False), ("renter/other:1", kept)):
+    for image, ended in ((payload.docker_image, False), ("renter/other:1", joins)):
         await svc._leave_pull(ssh_client, docker, payload)
         commands.clear()
         start = _payload(executor_id=payload.executor_id, docker_image=image)
@@ -132,7 +136,7 @@ async def test_a_pod_deleted_while_a_speed_check_runs_leaves_its_pull_at_once(tm
     monkeypatch.setattr("services.docker_service._image_disk_is_low", AsyncMock(return_value=False))
     payload, ssh_client = _payload(), Mock(run=AsyncMock())
     await DockerService._leave_pull(ssh_client, Mock(aclose=AsyncMock()), payload)
-    command = ssh_client.run.await_args.args[0].replace(f"/usr/bin/docker pull {payload.docker_image}", "sleep 30")
+    command = ssh_client.run.await_args_list[0].args[0].replace(f"/usr/bin/docker pull {payload.docker_image}", "sleep 30")
     assert "900 sleep 30 & p=$!" in command
     (tmp_path / "pgrep").write_text("#!/bin/sh\nexit 0\n")
     (tmp_path / "pgrep").chmod(0o755)
@@ -143,7 +147,7 @@ async def test_a_pod_deleted_while_a_speed_check_runs_leaves_its_pull_at_once(tm
     )
 
 
-def test_a_speed_check_samples_only_once_the_kept_download_has_ended():
+def test_a_speed_check_samples_only_once_the_kept_download_has_ended(tmp_path):
     """DAH-8833: the download looks for a check once a second; one that starts right after a look sampled beside it."""
     verifyx = VerifyXValidationService()._verifyx_command(None, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx")
     for check in (verifyx, liumd_command(), download_speed_command(False)):
@@ -159,6 +163,15 @@ def test_a_speed_check_samples_only_once_the_kept_download_has_ended():
         assert pull.poll() is not None
     finally:
         pull.kill()
+
+    # the check starts while the deleted pod's own pull has not left yet: no kept download to see, it waits all the same
+    log = tmp_path / "lium-kept-pull.log"
+    log.touch()
+    check = subprocess.Popen(["sh", "-c", END_KEPT_PULL.replace("/tmp/", f"{tmp_path}/")])
+    time.sleep(0.6)
+    assert check.poll() is None
+    log.unlink()
+    assert check.wait(timeout=3) == 0
 
 
 @pytest.mark.asyncio

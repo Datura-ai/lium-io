@@ -13092,20 +13092,29 @@ class DockerService:
         who gives up on a slow node began at zero with each new try. A detached `docker pull` joins the download
         before ours leaves it. It has no registry login: a private image still starts over.
         """
+        if payload.workload_kind == WorkloadKind.FILLER or payload.docker_username:
+            return await docker_client.aclose()
+        low = True
         try:
-            if payload.workload_kind != WorkloadKind.FILLER and not payload.docker_username:
-                async with asyncio.timeout(15):  # the delete waits for this
-                    if not await _image_disk_is_low(ssh_client):
-                        _kept_pulls[executor_key(payload)] = payload.docker_image
-                        log = "/tmp/lium-kept-pull.log"
-                        pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
-                        # it has joined once it lists the layers; it is gone when a speed check runs
-                        await ssh_client.run(
-                            f"nohup sh -c {shlex.quote(pull)} >{log} 2>&1 </dev/null & "
-                            f"for i in $(seq 40); do sleep 0.2; kill -0 $! && ! grep -q 'fs layer' {log} || break; done"
-                        )
+            async with asyncio.timeout(15):  # the delete waits for this
+                try:
+                    _kept_pulls[executor_key(payload)] = payload.docker_image
+                    log = executor_payload.KEPT_PULL_LOG
+                    pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
+                    # it has joined once it lists the layers; it is gone when a speed check runs
+                    await ssh_client.run(
+                        f"nohup sh -c {shlex.quote(pull)} >{log} 2>&1 </dev/null & "
+                        f"for i in $(seq 40); do sleep 0.2; kill -0 $! && ! grep -q 'fs layer' {log} || break; done"
+                    )
+                finally:
+                    await docker_client.aclose()
+                # a speed check that starts meanwhile waits for this (END_KEPT_PULL)
+                await ssh_client.run(f"rm -f {log}")
+                # only now: ours would run on beside a speed check for as long as this read takes
+                low = await _image_disk_is_low(ssh_client)
         finally:
-            await docker_client.aclose()
+            if low:
+                await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=5)
 
     def _explain_container_killed_during_bootstrap(
         self,

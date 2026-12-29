@@ -43,9 +43,14 @@ SAME_MOUNT_NS = '--ns "$$" --nslist mnt'
 
 # DAH-8833: a renter's pod deleted mid-pull leaves its download running this long (DockerService._leave_pull)
 KEPT_PULL = "timeout -k 3 900 /usr/bin/docker pull"
-# Ends it and waits until it is gone (3 s at most, by its -k). Every speed check runs this before it samples: the
-# download's own look for a check comes only once a second.
-END_KEPT_PULL = f"for i in $(seq 25); do pkill -f {SAME_MOUNT_NS} -- '^{KEPT_PULL}' || break; sleep 0.2; done; "
+# its log; _leave_pull removes it once the deleted pod's own pull has ended, so while it exists that one may still run
+KEPT_PULL_LOG = "/tmp/lium-kept-pull.log"
+# Ends it and waits until both are gone (5 s at most; its -k kills it after 3). Every speed check runs this before it
+# samples: the download's own look for a check comes only once a second.
+END_KEPT_PULL = (
+    f"for i in $(seq 25); do pkill -f {SAME_MOUNT_NS} -- '^{KEPT_PULL}' || [ -e {KEPT_PULL_LOG} ] || break; "
+    f"sleep 0.2; done; rm -f {KEPT_PULL_LOG}; "
+)
 
 
 # a failed staging leaves nothing behind: its partial directory goes before the shell exits
