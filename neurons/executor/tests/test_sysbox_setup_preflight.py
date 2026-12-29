@@ -456,6 +456,28 @@ def test_the_driver_fix_moves_fabric_manager_along_where_it_is_installed(tmp_pat
     assert "sudo apt-get install -y nvidia-driver-580-server nvidia-fabricmanager-580 && sudo reboot" in out
 
 
+_KERNELS = "ii  linux-image-6.8.0-90-generic\\nii  linux-image-generic-hwe-24.04\\nrc  linux-image-aws\\n"
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize(
+    ("kernels", "fix"),
+    [
+        (_KERNELS, "sudo apt-get install -y linux-modules-nvidia-580-server-generic-hwe-24.04 nvidia-driver-580-server nvidia-dkms-580-server- && sudo reboot"),
+        ("", "turn it off in the BIOS/UEFI setup"),   # a kernel Ubuntu signs no driver for
+    ],
+)
+def test_with_secure_boot_the_fix_is_ubuntus_signed_driver(tmp_path, installed, kernels, fix):
+    # 29 Dec 2026: the module DKMS builds is refused ("Key was rejected by service"), and the fix said to reboot again
+    mokutil = _bin_dir(tmp_path, with_jq=False) / "mokutil"
+    mokutil.write_text("#!/bin/bash\necho SecureBoot enabled\n")
+    mokutil.chmod(0o755)
+    env = {"STUB_DPKG": kernels, "STUB_NV_DRIVER": "NVIDIA-SMI has failed because it couldn't communicate"}
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env, without=() if installed else ("nvidia-smi",))
+    assert rc == 1 and fix in out
+    assert ("Secure Boot is on and refuses a driver built on this machine" in out) == installed
+
+
 def test_blackwell_without_a_driver_gets_the_open_module_from_pci(tmp_path):
     env = {"STUB_LSPCI": "17:00.0 3D controller: NVIDIA Corporation GB100 [B200] (rev a1)"}
     rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env, without=("nvidia-smi",))
@@ -497,8 +519,8 @@ def test_free_disk_needs_room_for_the_images_before_the_first_pull(tmp_path):
     env = {"STUB_DF_AVAIL_KB": str(97 * 1024 * 1024), "STUB_NO_EXECUTOR_IMAGE": "1"}
     rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", env=env)
     assert rc == 1
-    assert "FIX  Free disk 97.0 GB on " in out and "is below 140 GB" in out
-    assert "Use a disk of at least 150 GB" in out
+    assert "FIX  Free disk 97.0 GB on " in out and "is below 130 GB" in out
+    assert "Use a disk of at least 140 GB" in out
 
 
 def test_free_disk_needs_only_the_storage_test_once_the_images_are_pulled(tmp_path):

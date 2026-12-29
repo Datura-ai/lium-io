@@ -309,7 +309,7 @@ MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: a node 
 NVIDIA_DRIVER_BRANCH_FLOORS="580.178.04 595.91.07 610.57.04 615.71.09"   # validators' NVIDIA_DRIVER_BRANCH_FLOORS (ascending)
 MIN_DISK_TO_VRAM_RATE="1.5"     # validators' MIN_DISK_TO_VRAM_RATE (rental_price.py): idle pay needs total disk >= 1.5x total VRAM
 MIN_FREE_STORAGE_GB=100         # VerifyX storage challenge: "Insufficient storage: N GB allocated, 100 GB required"
-NODE_IMAGES_GB=40               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
+NODE_IMAGES_GB=30               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
 PREFLIGHT_PASS=0 PREFLIGHT_FIX=0 PREFLIGHT_SKIP=0
 
 pf_pass() { PREFLIGHT_PASS=$((PREFLIGHT_PASS + 1)); echo -e "  ${G}PASS${N} $1"; }
@@ -1576,22 +1576,45 @@ nvidia_driver_package() {
     fi
 }
 
+apt_candidate() {
+    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
+    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
+    LC_ALL=C apt-cache policy "$1" 2>/dev/null \
+        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }'
+}
+
+secure_boot_on() { mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled"; }
+
+signed_driver_packages() {
+    # $1 a driver package. Ubuntu ships the same driver as signed modules, one package per kernel flavour: the names to
+    # install instead of the module DKMS builds here. Empty when the installed kernels have none.
+    local kernel modules=""
+    for kernel in $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
+        | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }'); do
+        kernel=${1/nvidia-driver/linux-modules-nvidia}-$kernel
+        [ -z "$(apt_candidate "$kernel")" ] || modules="$modules$kernel "
+    done
+    [ -z "$modules" ] || echo "$modules$1 ${1/driver/dkms}-"
+}
+
 driver_fix_lines() {
     # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
     # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
-    local required=$1 branch=${1%%.*} pkg candidate fabric=""
+    local required=$1 branch=${1%%.*} pkg candidate fabric="" signed=""
     pkg=$(nvidia_driver_package)
     pkg=${pkg/580/$branch}
-    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
-    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
-    candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
-        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
+    candidate=$(apt_candidate "$pkg")
     # NVSwitch servers (HGX, DGX): CUDA works only while Fabric Manager has the driver's exact version
     command -v nv-fabricmanager &>/dev/null && fabric=1
     if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
-        echo "sudo apt-get install -y $pkg${fabric:+ nvidia-fabricmanager-$branch} && sudo reboot   # stop rentals first; apt installs $candidate"
+        # the kernel refuses a module DKMS built here ("Key was rejected by service"): a reboot never loads it
+        if secure_boot_on; then signed=$(signed_driver_packages "$pkg"); fi
+        echo "sudo apt-get install -y ${signed:-$pkg}${fabric:+ nvidia-fabricmanager-$branch} && sudo reboot   # stop rentals first; apt installs $candidate"
     else
         echo "Install NVIDIA's $branch-branch driver $required or later${fabric:+, and Fabric Manager in the same version,} from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+    fi
+    if [ -z "$signed" ] && secure_boot_on; then
+        echo "Secure Boot is on and can refuse this driver: turn it off in the BIOS/UEFI setup during that reboot."
     fi
     echo "After the reboot: $(self_cmd --check)"
 }
@@ -1607,6 +1630,11 @@ check_nvidia_driver() {
     # dotted number counts as a version
     driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
     if ! echo "$driver" | grep -Eq '^[0-9]+(\.[0-9]+)+$' || ! ls "$(host_path /proc/driver/nvidia)" &>/dev/null; then
+        if secure_boot_on; then
+            mapfile -t fix < <(driver_fix_lines "$(driver_required_version 0)")
+            pf_fix "NVIDIA driver is installed but not loaded: Secure Boot is on and refuses a driver built on this machine." "${fix[@]}"
+            return 1
+        fi
         pf_fix "NVIDIA driver is installed but not loaded (nvidia-smi: ${driver:-no output}; /proc/driver/nvidia $(ls "$(host_path /proc/driver/nvidia)" &>/dev/null && echo present || echo missing))." \
             "sudo reboot   # then check 'nvidia-smi'; if it still fails: sudo dkms autoinstall && sudo reboot"
         return 1
