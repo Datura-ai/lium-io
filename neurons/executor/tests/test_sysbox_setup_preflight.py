@@ -24,7 +24,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SCRIPT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "nvidia_docker_sysbox_setup.sh"))
 
 # the real tools the check functions call, so PATH can be built without the host's jq
-REAL_TOOLS = ["bash", "grep", "sed", "awk", "head", "tail", "cut", "ls", "dirname", "cat", "seq", "rm", "mkdir", "mv", "sort"]
+REAL_TOOLS = ["bash", "grep", "sed", "awk", "head", "tail", "cut", "ls", "dirname", "cat", "seq", "rm", "mkdir", "mv"]
 
 STUBS = {
     "id": '#!/bin/bash\necho "${STUB_UID:-0}"\n',
@@ -478,11 +478,11 @@ def test_with_secure_boot_the_fix_is_ubuntus_signed_driver(tmp_path, installed, 
     assert ("Secure Boot is on and refuses a driver built on this machine" in out) == installed
 
 
-@pytest.mark.parametrize("missing", ["nvidia", "6.8.0-90-generic"])
+@pytest.mark.parametrize("missing", ["nvidia", "6.8.0-90-generic", "6.8.0-45-generic"])
 def test_secure_boot_fix_keeps_dkms_when_an_installed_kernel_has_no_signed_modules(tmp_path, monkeypatch, missing):
     monkeypatch.setitem(STUBS, "mokutil", "#!/bin/bash\necho SecureBoot enabled\n")
     monkeypatch.setitem(STUBS, "apt-cache", f'#!/bin/bash\n[[ "$2" != *-{missing} ]] && echo "Candidate: 580.178.04"\n')
-    env = {"STUB_NV_DRIVER": "580.65.06", "STUB_DPKG": f"ii  linux-image-generic\\nii  linux-image-{missing}\\n"}
+    env = {"STUB_NV_DRIVER": "580.65.06", "STUB_DPKG": f"ii  linux-image-generic\\nii  linux-image-{missing}\\nii  linux-image-6.8.0-90-generic\\n"}
     rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env)
     assert rc == 1 and "turn it off in the BIOS/UEFI setup" in out
     assert "nvidia-dkms-580-server-" not in out

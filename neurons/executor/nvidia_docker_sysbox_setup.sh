@@ -1588,13 +1588,12 @@ secure_boot_on() { mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled"
 signed_driver_packages() {
     # $1 a driver package. Ubuntu ships the same driver as signed modules, one package per kernel flavour: the names to
     # install instead of the module DKMS builds here. Empty when the installed kernels have none.
-    local kernel newest modules=""
-    # the newest installed kernel is the one that boots, and may have no metapackage
-    newest=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
-        | awk '$1 ~ /^.i$/ && $2 ~ /^linux-image-(unsigned-)?[0-9]/ { sub(/^linux-image-(unsigned-)?/, "", $2); print $2 }' \
-        | sort -V | tail -1)
+    local kernel releases modules=""
+    # a saved GRUB entry can boot any installed kernel, and it may have no metapackage
+    releases=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
+        | awk '$1 ~ /^.i$/ && $2 ~ /^linux-image-(unsigned-)?[0-9]/ { sub(/^linux-image-(unsigned-)?/, "", $2); print $2 }')
     for kernel in $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
-        | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }') $newest; do
+        | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }') $releases; do
         kernel=${1/nvidia-driver/linux-modules-nvidia}-$kernel
         # the fix removes DKMS, so each of these needs signed modules
         [ -n "$(apt_candidate "$kernel")" ] || return 0
