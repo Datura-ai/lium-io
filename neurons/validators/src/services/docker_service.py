@@ -464,8 +464,8 @@ LEGACY_S3FS_PLUGIN_ALIAS = "s3fs"
 
 
 def _start_command_to_wrap(payload, custom_options, image_default_command) -> tuple[str, ...]:
-    """DAH-7429: a customer pod's start command runs under the keep-alive wrapper; sysbox keeps its own init."""
-    if payload.is_sysbox or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+    """DAH-7429: a customer pod's start command runs under the keep-alive wrapper."""
+    if payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
         return ()
     if not sh_holds_env_names(custom_options.environment or {}):
         return ()
@@ -6373,8 +6373,8 @@ class DockerService:
         devices = tuple(device_mounts)
 
         custom_command = build_container_command_argv(custom_options.startup_commands)
-        # DAH-7429: a customer pod outlives its start command (sysbox keeps its own init as PID 1). The wrapper is a
-        # shell script: an image with no `sh` on its PATH runs its own command, as before
+        # DAH-7429: a customer pod outlives its start command. The wrapper is a shell script: an image with no `sh` on
+        # its PATH runs its own command, as before
         start_argv = _start_command_to_wrap(payload, custom_options, image_default_command) if image_runs_shell else ()
         if start_argv:
             environment.update(START_COMMAND_WRAPPER_ENVIRONMENT)
@@ -15032,7 +15032,9 @@ class DockerService:
                     image_default_command=image_default_command,
                     image_runs_shell=(
                         bool(_start_command_to_wrap(payload, custom_options, image_default_command))
-                        and await docker_client.image_runs_shell(image=payload.docker_image)
+                        and await docker_client.image_runs_shell(
+                            image=payload.docker_image, runtime="sysbox-runc" if payload.is_sysbox else None
+                        )
                     ),
                     docker_data_volume_driver=local_volume_driver,
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short

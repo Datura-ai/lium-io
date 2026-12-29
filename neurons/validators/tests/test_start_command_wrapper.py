@@ -339,7 +339,7 @@ async def test_a_vanished_shell_probe_reads_no_and_the_probe_starts_labelled_wit
     # init as the wrapped pod runs (init=bool(start_argv)), so a host with no docker-init answers no, not a failed pod;
     # no auto-remove, so a fast exit's code is still there to read
     api_client.create_host_config.assert_called_once_with(
-        network_mode="none", init=True, mem_limit="256m", pids_limit=64
+        network_mode="none", init=True, mem_limit="256m", pids_limit=64, runtime=None
     )
     assert api_client.create_container.call_args.kwargs["labels"] == {IMAGE_SHELL_PROBE_LABEL: "1"}
 
@@ -353,8 +353,9 @@ async def test_the_shell_probe_runs_the_renters_sh_with_bounded_memory_and_pids(
     api_client.containers.return_value = []
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.wait.return_value = {"StatusCode": 0}
-    await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag")
+    await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag", runtime="sysbox-runc")
     host_config = api_client.create_host_config.call_args.kwargs
+    assert host_config["runtime"] == "sysbox-runc"  # the isolation its pod gets
     assert host_config["mem_limit"] == "256m"
     assert host_config["pids_limit"] == 64
 
@@ -498,9 +499,18 @@ async def test_a_pod_with_an_environment_name_sh_cannot_hold_is_not_wrapped():
     api_client.create_container.assert_not_called()
 
 
-@pytest.mark.parametrize("spec_kwargs", [{"is_sysbox": True}, {"workload_kind": WorkloadKind.FILLER}])
-def test_sysbox_and_filler_pods_keep_their_own_command(spec_kwargs):
-    spec = _run_spec(startup_commands="python train.py", **spec_kwargs)
+def test_a_sysbox_pod_is_wrapped_too():
+    spec = _run_spec(startup_commands="python train.py", is_sysbox=True)
+    assert (spec.entrypoint, spec.command, spec.init, spec.runtime) == (
+        START_COMMAND_WRAPPER_ENTRYPOINT,
+        ("/start.sh", "python", "train.py"),
+        True,
+        "sysbox-runc",
+    )
+
+
+def test_a_filler_keeps_its_own_command():
+    spec = _run_spec(startup_commands="python train.py", workload_kind=WorkloadKind.FILLER)
     assert (spec.entrypoint, spec.command, spec.init) == (None, ("python", "train.py"), False)
     assert "init" not in _build_host_config_kwargs(spec)
 

@@ -745,7 +745,7 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
-    async def image_runs_shell(self, *, image: str) -> bool:
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
         """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs, and sets no variable
         `sh` would drop; False when unknown.
 
@@ -754,7 +754,7 @@ class RentalDockerSdkClient:
         answer = False
         try:
             answer = await asyncio.wait_for(
-                _in_docker_thread(self._image_runs_shell_sync, image), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
+                _in_docker_thread(self._image_runs_shell_sync, image, runtime), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
             )
             return answer
         except Exception as exc:
@@ -777,7 +777,7 @@ class RentalDockerSdkClient:
                 )
             )
 
-    def _image_runs_shell_sync(self, image: str) -> bool:
+    def _image_runs_shell_sync(self, image: str, runtime: str | None) -> bool:
         with suppress(Exception):  # a failed sweep must not decide this probe
             self._remove_leftover_shell_probes_sync()
         config = self._api_client.inspect_image(image).get("Config") or {}
@@ -792,9 +792,10 @@ class RentalDockerSdkClient:
             labels={IMAGE_SHELL_PROBE_LABEL: "1"},
             # init as the wrapped pod starts (a host whose docker-init is missing answers no, as the pod would fail).
             # No auto-remove: docker-init exits 127 at once without sh, and a removed probe's code cannot be read.
-            # Bounded: it runs the renter's own sh, so an image must not OOM or fork-bomb the pods beside it
+            # Bounded and on the pod's own runtime: it runs the renter's own sh, so an image must not OOM or fork-bomb
+            # the pods beside it, and gets the isolation its pod gets
             host_config=self._api_client.create_host_config(
-                network_mode="none", init=True, mem_limit="256m", pids_limit=64
+                network_mode="none", init=True, mem_limit="256m", pids_limit=64, runtime=runtime
             ),
         )
         try:

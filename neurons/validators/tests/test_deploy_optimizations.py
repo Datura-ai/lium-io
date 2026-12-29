@@ -118,7 +118,7 @@ class _FakeRentalDockerClient:
             raise self.image_exists_error
         return self.image_exists_result
 
-    async def image_runs_shell(self, *, image: str) -> bool:
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
         return True
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
