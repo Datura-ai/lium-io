@@ -1554,8 +1554,11 @@ async def _reopen_closed_ssh(ctx: Context, pod: RentedPod, container: str) -> No
         return
     with contextlib.suppress(asyncssh.Error, OSError):  # no time left or a dead session: judged later
         async with asyncio.timeout(max(0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+            rental = rental_of_this_node(ctx)
+            # the address the cycle report dials, so both share one connection
+            host = rental.executor_ip_address if rental else ctx.executor.address
             probe, _ = await pod_ssh_probe.probe_pod(
-                pod.pod_id, ctx.executor.address, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
+                pod.pod_id, host, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
             )
             # docker-proxy, where it answers the port, accepts with nothing listening in the pod: that is no_banner
             if probe.errno != errno.ECONNREFUSED and probe.result != PodSshResult.NO_BANNER:

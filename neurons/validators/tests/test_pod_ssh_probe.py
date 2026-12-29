@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from helpers import build_state
 from services.machine_spec_publisher import MachineSpecPublisher
 from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import (
@@ -238,6 +239,34 @@ async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_once_whatever
             PodSshObservation(pod_id="p4", result=PodSshResult.REFUSED, errno=111, observed_at=OBSERVED_AT)
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_one_ssh_probe_when_the_miner_and_rental_addresses_differ(context_factory, monkeypatch):
+    monkeypatch.setattr(rented_machine.settings, "RENTED_POD_SSH_PROBE_ENABLED", True)
+    server, port = await _serve(_greet(b""))
+    token = pod_ssh_probe.cycle_ssh_probes.set({})
+    try:
+        pod = _pod("p1", ssh_port=port)
+        rented = _rented({"e1": [pod]})
+        rental = rented.executors["e1"]
+        rental.executor_ip_address = "127.0.0.1"
+        ctx = context_factory(ssh=AsyncMock(), miner_hotkey=rental.miner_hotkey, state=build_state(rented_data=rented))
+        ctx.executor.uuid = "e1"
+        ctx.executor.address = "127.0.0.2"
+        with patch.object(rented_pod_ssh, "dial_public", wraps=rented_pod_ssh.dial_public) as dial:
+            _, observations = await asyncio.gather(
+                rented_machine._reopen_closed_ssh(ctx, pod, pod.container_name),
+                probe_rented_pods(rented, timeout=2, concurrency=1, job_batch_id=JOB_BATCH_ID),
+            )
+    finally:
+        pod_ssh_probe.cycle_ssh_probes.reset(token)
+        server.close()
+        await server.wait_closed()
+
+    dial.assert_awaited_once_with("127.0.0.1", port)
+    assert observations["e1"][0].result is PodSshResult.NO_BANNER
+    ctx.ssh.run.assert_awaited_once()
 
 
 @pytest.mark.asyncio

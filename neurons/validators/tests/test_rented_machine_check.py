@@ -1654,6 +1654,7 @@ async def test_a_running_pod_whose_ssh_port_is_closed_gets_its_bootstrap_again(
     ctx = SimpleNamespace(
         executor=SimpleNamespace(address="203.0.113.1"),
         ssh=ssh,
+        state=SimpleNamespace(rented_data=None),
         default_extra={},
         started_at_monotonic=time.monotonic(),
         deadline_monotonic=None if seconds_left is None else time.monotonic() + seconds_left,
