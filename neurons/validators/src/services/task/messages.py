@@ -2368,9 +2368,9 @@ class RegistryPullMessages:
         impact="Score set to 0",
         remediation=REGISTRY_PULL_REMEDIATION,
     )
-    # one failed pull: a finding only once the next pull fails too
+    # a failed pull: a finding only once a later pull confirms it
     REGISTRY_PULL_FAILED_ONCE = MessageTemplate(
-        event="Public registry image pull failed once; the next pull decides",
+        event="Public registry image pull failed once; not confirmed yet",
         reason="REGISTRY_PULL_FAILED_ONCE",
         severity="info",
         category="runtime",
@@ -2454,7 +2454,7 @@ class ContainerDownloadSpeedMessages:
         impact="Score set to 0",
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
-    # the same finding when a failing reading in the streak was not on the rentals network: logged, score unchanged
+    # a failing reading not taken on the rentals network: logged, score unchanged
     SLOW_OBSERVED = MessageTemplate(
         event="Downloads from inside a container on this node are too slow (not enforced)",
         reason="CONTAINER_DOWNLOAD_SLOW_OBSERVED",
@@ -2464,7 +2464,7 @@ class ContainerDownloadSpeedMessages:
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
     SLOW_ONCE = MessageTemplate(
-        event="A container download was slow once; the next reading decides",
+        event="A container download was slow once; not confirmed yet",
         reason="CONTAINER_DOWNLOAD_SLOW_ONCE",
         severity="info",
         category="runtime",
