@@ -4946,23 +4946,27 @@ def _gocryptfs_mount_listed(plaintext_path: str, mounts_file: str = "/proc/mount
     )
 
 
-def _start_after_mount(plaintext_path: str, start: str, mounts_file: str = "/proc/mounts") -> tuple[str, ...]:
+def _start_after_mount(
+    plaintext_path: str, start: str, mounts_file: str = "/proc/mounts", bounded: bool = True
+) -> tuple[str, ...]:
     """Entrypoint prefix for a start command stored on the pod's encrypted volume, () when ``start`` names no file there.
 
     The volume is mounted after the container starts. Without the wait such a command exits first, and the mount
     then meets a container Docker restarted. A named path the image itself has starts at once: the mount hides it.
-    Bounded, so a restart nobody remounts still runs its command.
+    Bounded, so a restart nobody remounts still runs its command and Docker starts it again when it ends. Not under the
+    keep-alive wrapper, which runs it once: a mount after the bound (a host reboot) would find a command that ended.
     """
     named = set(re.findall(rf"(?<![\w./-]){re.escape(plaintext_path.rstrip('/'))}/[\w./+@-]*\w", start))
     if not named:
         return ()
     in_image = " || ".join(f"[ -e {shlex.quote(path)} ]" for path in sorted(named))
+    limit = f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]" if bounded else ""
     return (
         "sh",
         "-c",
         f"i=0; until {in_image} || {_gocryptfs_mount_listed(plaintext_path, mounts_file)} "
         # whole seconds: some images' sleep refuses 0.2
-        f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]; do i=$((i + 1)); sleep 1; done; "
+        f"{limit}; do i=$((i + 1)); sleep 1; done; "
         # the working directory may be on the volume: enter it again, now mounted
         'cd "$PWD"; exec "$@"',
         "sh",
@@ -15030,7 +15034,7 @@ class DockerService:
                     quote_socket=quote_socket,
                     image_command_fallback=image_command_fallback,
                     image_default_command=image_default_command,
-                    # every listed node runs Sysbox: nearly every customer create waits here (log "Shell probe took")
+                    # starts a container only for an image this process has no answer for yet (log "Shell probe took")
                     image_runs_shell=(
                         bool(_start_command_to_wrap(payload, custom_options, image_default_command))
                         and await docker_client.image_runs_shell(
@@ -15057,7 +15061,7 @@ class DockerService:
                 # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
                 if use_encrypted_volume and sh_holds_env_names(run_spec.environment):
                     start = " ".join((run_spec.entrypoint or "", *run_spec.command))
-                    wait = _start_after_mount(local_volume_path, start)
+                    wait = _start_after_mount(local_volume_path, start, bounded=not run_spec.init)
                     if wait and run_spec.init:
                         # inside the keep-alive wrapper, which clears the last run's exit code before the wait
                         run_spec.command = (*wait, *run_spec.command)

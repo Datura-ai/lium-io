@@ -21,7 +21,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
     _read_start_command_run,
 )
 from payload_models.payloads import ContainerCreateRequest, CustomOptions, WorkloadKind
-from services.docker_service import DockerService, container_gone_cause
+from services.docker_service import _LIUM_CIPHER_MOUNT, DockerService, _start_after_mount, container_gone_cause
 from services.rental_docker_sdk import (
     IMAGE_SHELL_PROBE_LABEL,
     IMAGE_SHELL_PROBE_SECONDS,
@@ -85,6 +85,27 @@ def test_wrapper_outlives_the_command_and_records_its_exit_code(tmp_path):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_a_command_on_the_encrypted_volume_starts_once_when_the_mount_comes_after_90_seconds(tmp_path, monkeypatch):
+    # review lio#3081: after a host reboot the mount can come later than 90 s; the wrapper recorded 127 for good
+    script, mounts, ran, slept = (tmp_path / name for name in ("launch.sh", "mounts", "ran", "slept"))
+    mounts.write_text("")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleep = bin_dir / "sleep"  # a second passes at once; the volume is mounted in the 95th
+    sleep.write_text(
+        f'#!/bin/sh\n[ "$1" = 1 ] || exec {shutil.which("sleep")} "$1"\necho >> {slept}\n'
+        f"[ $(wc -l < {slept}) -eq 95 ] || exit 0\necho 'echo ran >> {ran}' > {script}\n"
+        f"echo '{_LIUM_CIPHER_MOUNT} {tmp_path} fuse.gocryptfs rw 0 0' > {mounts}\n"
+    )
+    sleep.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    command = ("sh", str(script))
+    wait = _start_after_mount(str(tmp_path), " ".join(command), str(mounts), bounded=False)
+    code_file, proc = _wrapper(tmp_path, *wait, *command)
+    assert _wait_for(lambda: code_file.exists() and code_file.read_text(), seconds=20)
+    assert (code_file.read_text().strip(), ran.read_text(), proc.poll()) == ("0", "ran\n", None)
 
 
 def test_an_image_without_sleep_idles_after_its_command(tmp_path, monkeypatch, capfd):
@@ -343,6 +364,31 @@ async def test_the_shell_probe_runs_sh_from_the_image_path_and_removes_its_conta
     assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is expected
     assert api_client.create_container.call_args.kwargs["entrypoint"] == ["sh", "-c", ":"]
     api_client.remove_container.assert_called_once_with("probe", force=True, v=True)  # anonymous volumes too
+
+
+@pytest.mark.parametrize(("status", "answer"), [(0, True), (127, False)])
+@pytest.mark.asyncio
+async def test_only_the_first_create_of_an_image_waits_for_the_shell_probe(status, answer):
+    # review lio#3081: remembered by image digest, for every host and tag
+    def host(init_commit="de40ad0", exit_code=status):
+        api_client = Mock()
+        api_client.inspect_image.return_value = {"Id": f"sha256:remembered-{status}"}
+        api_client.info.return_value = {"InitCommit": {"ID": init_commit}}
+        api_client.containers.return_value = []
+        api_client.create_container.return_value = {"Id": "probe"}
+        api_client.wait.return_value = {"StatusCode": exit_code}
+        return api_client
+
+    # an end that can be the host's (killed) is not remembered
+    assert await RentalDockerSdkClient(host(exit_code=137)).image_runs_shell(image="img:tag") is False
+    first, second = host(), host()
+    assert await RentalDockerSdkClient(first).image_runs_shell(image="img:tag") is answer
+    first.create_container.assert_called_once()
+    assert await RentalDockerSdkClient(second).image_runs_shell(image="img:other") is answer
+    second.create_container.assert_not_called()
+    no_init = host(init_commit="N/A")  # the wrapped pod would fail on this host, whatever the image has
+    no_init.start.side_effect = RuntimeError("docker-init not found")
+    assert await RentalDockerSdkClient(no_init).image_runs_shell(image="img:tag") is False
 
 
 class NotFound(Exception):

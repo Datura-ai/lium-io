@@ -10050,6 +10050,7 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
         assert (run_spec.entrypoint, run_spec.command) == (entrypoint, command)
     elif not runs_shell:  # the wait without the keep-alive wrapper
         assert run_spec.entrypoint[:2] == ("sh", "-c")
+        assert "-ge 90" in run_spec.entrypoint[2]
         assert (run_spec.entrypoint[3:], run_spec.command) == (("sh", *wrapped), command)
     else:
         assert run_spec.entrypoint == START_COMMAND_WRAPPER_ENTRYPOINT
@@ -10058,6 +10059,7 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
         else:
             # inside the wrapper, which clears the last run's exit code before the wait
             assert run_spec.command[:2] == ("sh", "-c")
+            assert "-ge" not in run_spec.command[2]  # no limit: the wrapper runs the command only once
             assert run_spec.command[3:] == ("sh", *wrapped, *command)
 
 
