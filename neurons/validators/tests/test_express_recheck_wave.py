@@ -375,6 +375,8 @@ async def test_the_wave_checks_a_node_itself_after_a_recheck_that_cannot_count_f
     assert row.job_batch_id == WAVE_BATCH
     assert row.check_started_at >= recheck_ended_at  # the wait for the lock is not part of the check
     assert await recheck.harness.redis_service.get_executor_recheck_requests() == {node}  # its own answer still comes
+    if why == "rented":
+        assert recheck.harness.lane._recheck_runs[node] == 0  # the run without an answer spends none of the budget
 
 
 @pytest.mark.asyncio

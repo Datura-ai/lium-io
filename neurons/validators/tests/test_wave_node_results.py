@@ -259,12 +259,14 @@ def test_a_rental_is_the_same_only_with_the_same_pods_and_gpu_count(
         ({"pod_1": 2}, {"is_rented": True, "rental_pod_ids": ["pod_1"], "rented_gpu_count": 2}, False),
         ({"pod_1": 2}, {"is_rented": True, "rental_pod_ids": ["pod_1"], "rented_gpu_count": 4}, True),
         ({"pod_1": 2}, {"is_rented": True, "rental_pod_ids": None}, False),
+        ({"pod_1": 2}, {"passed": False, "is_rented": False, "rental_pod_ids": []}, True),
+        ({"pod_1": 2}, {"passed": False, "is_rented": False, "rental_pod_ids": None}, False),
     ],
-    ids=["free", "rented-during-the-check", "same", "more-gpus", "manual-rental"],
+    ids=["free", "rented-during-the-check", "same", "more-gpus", "manual-rental", "failed-after-it-ended", "failed-early"],
 )
-def test_a_pass_that_read_another_rental_than_the_cycles_is_told_apart(
+def test_a_check_that_read_another_rental_than_the_cycles_is_told_apart(
     at_start: dict[str, int], rental_the_check_read: dict[str, object], is_another: bool
 ) -> None:
     wave_results = _open_wave(executors={NODE: _rented_node(**at_start)} if at_start else {})
 
-    assert wave_results.has_passed_under_another_rental(NODE, _result(1, **rental_the_check_read)) is is_another
+    assert wave_results.was_checked_under_another_rental(NODE, _result(1, **rental_the_check_read)) is is_another

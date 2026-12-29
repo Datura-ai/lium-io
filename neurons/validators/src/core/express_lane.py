@@ -50,7 +50,7 @@ from services.redis_service import EXPRESS_REDIS_SLOT, GPU_HOLDER_RELEASE_SECOND
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from services.task_service import JobResult
-from services.wave_node_results import has_verdict
+from services.wave_node_results import has_verdict, rental_of_node
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -870,7 +870,7 @@ class ExpressLane:
         if not pending.is_first_pass:
             if wave_results.has_rental_changed_since_start(
                 executor_id, rented_data
-            ) or wave_results.has_passed_under_another_rental(executor_id, result):
+            ) or wave_results.was_checked_under_another_rental(executor_id, result):
                 await self._keep_recheck_until_cycle_is_recorded(pending, result, miner.hotkey)
                 return
             if wave_results.must_be_judged_by_wave(node, miner.coldkey, result):
@@ -984,16 +984,12 @@ class ExpressLane:
         self, executor_id: str, rented_data: RentedExecutorsResponse, job_batch_id: str
     ) -> list[PodSshObservation] | None:
         # the node's own pods; billing reads a rented node's report together with their answers
-        if not settings.RENTED_POD_SSH_PROBE_ENABLED:
+        rental = rental_of_node(executor_id, rented_data)
+        if rental is None or not settings.RENTED_POD_SSH_PROBE_ENABLED:
             return None
-        rental_of_node = {
-            rented_id: rental
-            for rented_id, rental in rented_data.executors.items()
-            if rented_id.lower() == executor_id.lower()
-        }
         try:
             observations = await probe_rented_pods(
-                rented_data.model_copy(update={"executors": rental_of_node}),
+                rented_data.model_copy(update={"executors": {executor_id: rental}}),
                 timeout=settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS,
                 concurrency=settings.RENTED_POD_SSH_PROBE_CONCURRENCY,
                 job_batch_id=job_batch_id,
@@ -1014,8 +1010,9 @@ class ExpressLane:
         self, pending: _Pending, result: JobResult, miner_hotkey: str
     ) -> None:
         # the cycle started with another rental of the node, so this verdict cannot stand for the cycle's own
-        await self.miner_service.spec_publisher.publish_pod_states(result, miner_hotkey)
         pending.waits_for_cycle = self.miner_service.wave_results.job_batch_id
+        self._recheck_runs[pending.executor.id] -= 1  # the run gave no answer, so it spends none of the request's
+        await self.miner_service.spec_publisher.publish_pod_states(result, miner_hotkey)
         logger.info(
             _m(
                 "[express] Recheck runs again once the cycle is recorded: the node's rental changed",

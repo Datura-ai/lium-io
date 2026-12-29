@@ -53,7 +53,7 @@ def _is_banned(node: NodeOfMiner, coldkey: str | None, result: JobResult, rented
     )
 
 
-def _rental_of(executor_id: str, rented: RentedExecutorsResponse) -> RentedExecutor | None:
+def rental_of_node(executor_id: str, rented: RentedExecutorsResponse) -> RentedExecutor | None:
     executor_id = executor_id.lower()
     return next((rental for rented_id, rental in rented.executors.items() if rented_id.lower() == executor_id), None)
 
@@ -122,15 +122,15 @@ class WaveNodeResults:
         # the unrecorded cycle pays by the pods, and the GPUs they hold, of its own rented list
         if self.is_cycle_recorded:
             return False
-        at_start, now = _rental_of(executor_id, self._rented_at_start), _rental_of(executor_id, rented_now)
+        at_start, now = rental_of_node(executor_id, self._rented_at_start), rental_of_node(executor_id, rented_now)
         return (rental_pod_ids(at_start), rental_gpu_count(at_start)) != (rental_pod_ids(now), rental_gpu_count(now))
 
-    def has_passed_under_another_rental(self, executor_id: str, result: JobResult) -> bool:
-        # a check can read the rentals again before it ends; a failure may be built before it knows any
-        if self.is_cycle_recorded or not result.is_successful:
+    def was_checked_under_another_rental(self, executor_id: str, result: JobResult) -> bool:
+        # a check can read the rentals again before it ends; a failure built before it knew any has no pod ids
+        if self.is_cycle_recorded:
             return False
-        at_start = _rental_of(executor_id, self._rented_at_start)
-        if bool(result.is_rented) != (at_start is not None):
+        at_start = rental_of_node(executor_id, self._rented_at_start)
+        if result.is_successful and bool(result.is_rented) != (at_start is not None):
             return True
         return result.rental_pod_ids is not None and (
             frozenset(result.rental_pod_ids) != rental_pod_ids(at_start)
