@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from tenacity import wait_none
 
 from protocol.vc_protocol.compute_requests import (
+    DefaultJobPauseResponse,
     FillerRunActiveResponse,
     PodRentalActiveResponse,
     RentedExecutorsResponse,
@@ -831,3 +832,18 @@ async def test_a_rented_list_read_carries_the_time_this_validator_asked_not_a_wi
         rented = await client.get_rented_executors_now()
 
     assert rented.read_at == 123.0
+
+
+@pytest.mark.asyncio
+async def test_pause_default_job_posts_to_the_node_and_reads_the_answer(client):
+    client._signed_request = AsyncMock(return_value=DefaultJobPauseResponse(paused=True))
+
+    answer = await client.pause_default_job("11111111-1111-1111-1111-111111111111")
+
+    assert answer.paused is True
+    client._signed_request.assert_awaited_once_with(
+        "POST",
+        "/internal/executors/11111111-1111-1111-1111-111111111111/default-job/pause",
+        DefaultJobPauseResponse,
+        timeout=10,
+    )
