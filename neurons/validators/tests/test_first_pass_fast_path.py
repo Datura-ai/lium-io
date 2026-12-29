@@ -21,10 +21,13 @@ from neurons.validators.src.services.task.messages import CapabilityMessages as 
 from neurons.validators.src.services.task.messages import VerifyXMessages as VxMsg
 from neurons.validators.src.services.task import pipeline_factory as pipeline_factory_module
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
-from neurons.validators.src.services.verifyx_validation_service import VerifyXValidationService, VerifyXValidator
+from neurons.validators.src.services.verifyx_validation_service import (
+    SPEEDTEST_WAIT_MBPS,
+    VerifyXValidationService,
+    VerifyXValidator,
+)
 from protocol.vc_protocol.compute_requests import NetworkEMA, RentedExecutorsResponse
 
-from tests.test_verifyx_cold_sample_retry import _run as _verifyx_then_cold_retry
 from tests.helpers import build_context_config, build_services, build_state
 from tests.test_capability_check import DummyValidationService
 from tests.test_verifyx_check import MockVerifyXResponse
@@ -224,7 +227,7 @@ def _never_measured():
 async def test_scored_verifyx_call_passes_no_overrides_and_keeps_the_gate(context_factory):
     service = _ConfigAwareVerifyX(_probe(59.9))
 
-    result = await _verifyx_then_cold_retry(_ctx(context_factory, service, first_pass=False, rented_data=_never_measured()))
+    result = await VerifyXCheck().run(_ctx(context_factory, service, first_pass=False, rented_data=_never_measured()))
 
     assert service.kwargs == {}
     assert result.passed is False
@@ -280,45 +283,6 @@ async def test_first_pass_failed_network_probe_is_deferred_too(context_factory):
     assert result.event.what_we_saw["first_sample_download_speed_mbps"] is None
 
 
-class _ConfigAwareSequence:
-    """Queued responses, and the keyword arguments of every call."""
-
-    def __init__(self, *responses: MockVerifyXResponse):
-        self._responses = list(responses)
-        self.kwargs_per_call: list[dict] = []
-
-    async def validate_verifyx_and_process_job(
-        self, *, shell, executor_info, default_extra, machine_spec, run_dir=None, deadline_monotonic=None, **kw
-    ):
-        self.kwargs_per_call.append(kw)
-        return self._responses.pop(0)
-
-
-@pytest.mark.asyncio
-async def test_first_pass_cold_sample_retry_measures_with_the_same_smaller_config(
-    monkeypatch, context_factory
-):
-    """DAH-2959 + DAH-3011 compose: with the retry flag on, the cold-sample retry is a first-pass
-    probe too — the 128 GB / 5 GB write must not come back on the second sample."""
-    retry = _probe(500.0)
-    # the adopted retry's disk reading is judged again (DiskSpaceCheck): give it one that clears the floor
-    retry.data["hard_disk"] = {"total": 1000, "utilization": 50.0, "free": 500 * 1024 * 1024}
-    service = _ConfigAwareSequence(_probe(59.9), retry)
-
-    result = await _verifyx_then_cold_retry(_ctx(context_factory, service, first_pass=True, rented_data=_never_measured()))
-
-    first_pass_overrides = {
-        "challenge_config_overrides": {
-            "memory_max_test_gb": 16,
-            "storage_throughput_test_gb": 1,
-        }
-    }
-    assert service.kwargs_per_call == [first_pass_overrides, first_pass_overrides]
-    assert result.passed is True
-    assert result.event.what_we_saw["cold_sample_retry"]["used"] == "retry"
-    assert result.updates["state"].specs["network"]["ema_verifyx_download_speed"] == pytest.approx(500.0)
-
-
 @pytest.mark.asyncio
 async def test_first_pass_on_a_host_with_an_ema_keeps_the_gate(context_factory):
     known = RentedExecutorsResponse(
@@ -346,7 +310,7 @@ async def test_first_pass_ram_or_disk_failure_still_fails(context_factory):
 async def test_scored_pass_is_todays_behaviour(context_factory):
     # A scored cycle has ContextConfig.first_pass False; the checks do nothing special then.
     verifyx = _ConfigAwareVerifyX(_probe(59.9))
-    result = await _verifyx_then_cold_retry(_ctx(context_factory, verifyx, first_pass=False, rented_data=_never_measured()))
+    result = await VerifyXCheck().run(_ctx(context_factory, verifyx, first_pass=False, rented_data=_never_measured()))
     assert verifyx.kwargs == {}
     assert result.passed is False
 
@@ -401,10 +365,9 @@ async def test_verifyx_service_applies_overrides_to_the_challenge_config_only():
     assert first_pass_config["memory_min_test_gb"] == default_config["memory_min_test_gb"]
     assert first_pass_config["storage_min_available_gb"] == default_config["storage_min_available_gb"]
     assert default_config["network_timeout_seconds"] == settings.verifyx.NETWORK_TIMEOUT_SECONDS
-    # every cycle sizes its network waits from the acceptance floor, first pass or not
-    assert default_config["network_floor_mbps"] == settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS == 50.0
-    assert default_config["network_floor_mbps"] <= settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS
-    assert default_config["network_min_timeout_seconds"] == settings.VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS == 45
+    # every cycle waits the minimum for each speed-test direction, first pass or not
+    assert default_config["network_floor_mbps"] == SPEEDTEST_WAIT_MBPS
+    assert default_config["network_min_timeout_seconds"] == settings.VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS == 31
 
 
 @pytest.mark.skipif(platform.machine() != "x86_64", reason="the vendored libverifyx.so is the x86_64 build")

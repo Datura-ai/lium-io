@@ -2,6 +2,7 @@ import functools
 import logging
 import pathlib
 import re
+from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
@@ -13,7 +14,7 @@ from datura.chain import (
     ChainEndpoint,
     chain_endpoint_candidates,
 )
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
@@ -252,6 +253,10 @@ class Settings(BaseSettings):
         pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$",
     )
 
+    # DAH-7683: on = a free node whose Linux kernel is older than MIN_IDLE_PAY_KERNEL (services/const.py) earns no idle
+    # incentive. Off by default: turned on only after providers got the announcement and the deadline passed.
+    OLD_KERNEL_IDLE_PAY_GATE_ENABLED: bool = Field(env="OLD_KERNEL_IDLE_PAY_GATE_ENABLED", default=False)
+
     TIME_DELTA_FOR_EMISSION: float = 0.01
 
     # Read version from version.txt
@@ -337,8 +342,9 @@ class Settings(BaseSettings):
     POD_VOLUME_WIPE_BEFORE_STOP_ENABLED: bool = Field(
         env="POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", default=False
     )
-    # A rental container with a memory limit runs with swap off (--memory-swap = --memory) and
-    # RENTAL_CONTAINER_OOM_SCORE_ADJ, so a host-wide OOM picks its processes before the executor. The
+    # A rental container with a memory limit runs with swap off (--memory-swap = --memory plus one byte) and
+    # at most RENTAL_CONTAINER_OOM_SCORE_ADJ (docker_service._rental_oom_score_adj), so a host-wide OOM prefers
+    # its processes to the executor and a storage helper to both. The
     # memory limit stays the backend's memory_gb. 0 or below would protect the renter over host services, and Docker
     # refuses anything past 1000, which would fail every rental create.
     RENTAL_CONTAINER_OOM_SCORE_ADJ: int = Field(
@@ -387,13 +393,12 @@ class Settings(BaseSettings):
     FIRST_PASS_VERIFYX_STORAGE_TEST_GB: int = Field(
         env="FIRST_PASS_VERIFYX_STORAGE_TEST_GB", default=1
     )
-    # The shortest VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle
-    # alike. The library sizes each speed-test direction from its transfer at the acceptance floor plus a
-    # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. Package download tries are not sized: they
-    # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
-    # (DAH-7126). A library without sizing ignores the keys and waits the full time.
+    # The VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle alike. It ends
+    # just after the library's partial reading of a running download: never set it below that, or a slow download
+    # gives no reading (DAH-8879). The package download is not sized: all its tries share one VERIFYX
+    # NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node (DAH-7126).
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(
-        env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45
+        env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=31
     )
     # `GET /version` connect timeout; twice this is its whole budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(
@@ -665,17 +670,18 @@ class Settings(BaseSettings):
     # ticket-0361: a node failed 16 rents in 24 h, every one a template it did not have cached; its
     # dockerd pulls through the mirror docker.m.daocloud.io, whose DNS lookup times out, while cached
     # templates start fine. RegistryPullCheck removes and pulls a digest-pinned hello-world through the
-    # daemon (registry-mirrors apply) under a 30 s bound on idle nodes, once per INTERVAL_HOURS at a
-    # per-node phase (RETRY_MINUTES after a failed pull, so the confirming pull comes soon). A Docker Hub
-    # 429 is no verdict. Two failed pulls in a row (timeout, DNS error, unreachable, manifest unknown) are
+    # daemon (registry-mirrors apply) under a 30 s bound on idle nodes; a clean pass is reused
+    # by the check schedule, a failed pull is repeated on the next run. A Docker Hub
+    # 429 is no verdict. A failed pull (timeout, DNS error, unreachable, manifest unknown) that a later one confirms is
     # the finding: a fail (REGISTRY_PULL_FAILED, score 0). A failed pull counts only if the validator
     # itself reaches Docker Hub. Nothing guards an outage only the nodes see (a CDN region, a shared
     # mirror). Enforced since the log-only window's prod logs were clean (21 Oct 2026).
     # DAH-3420: the host-side speed test runs on the host network; a renter's container crosses the docker bridge,
     # NAT and runtime and can get 1000x less (297-588 Mbps on the host, under 1 Mbps from PyPI in a container). CHECK
     # reads up to 16 MiB of a pinned PyPI wheel and a pinned Hugging Face file from a throwaway container on idle
-    # nodes once per INTERVAL_HOURS and logs CONTAINER_DOWNLOAD_SPEED; two failing readings in a row (30 min apart)
-    # are the finding and fail the node (CONTAINER_DOWNLOAD_SLOW, score 0) when both were read on the rentals network.
+    # nodes and logs CONTAINER_DOWNLOAD_SPEED; the check schedule reuses a clean pass, a failing reading is repeated on
+    # the next run. One read on the rentals network and confirmed by a later one fails the node (CONTAINER_DOWNLOAD_SLOW,
+    # score 0).
     # MIN_MBPS is a fifth of NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS (50): one cold single-stream CDN object
     # read 32-88 Mbps on healthy nodes (DAH-2959), so 50 would flag them; the defect is two orders of magnitude lower.
     CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED: bool = Field(
@@ -693,9 +699,6 @@ class Settings(BaseSettings):
     # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
     CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(
         env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True
-    )
-    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
-        env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )
     # DiskSpaceCheck: free-space floor for an idle node, matching the renter listing of the same environment
     MIN_FREE_DISK_GB: int = Field(env="MIN_FREE_DISK_GB", default=50, ge=0)
@@ -734,6 +737,18 @@ class Settings(BaseSettings):
         env="DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", default=False
     )
 
+    # DAH-8895: ReclaimableSecureCheck fails a free Secure node on a machine its cloud can take back from this time on,
+    # the one announced to providers. Before it: logged only.
+    RECLAIMABLE_SECURE_ENFORCE_FROM: AwareDatetime = Field(
+        env="RECLAIMABLE_SECURE_ENFORCE_FROM", default=datetime(2026, 12, 26, 12, tzinfo=UTC)
+    )
+
+    # GpuProofCheck: once a day per node that is not rented, matrix work and a memory read on every card, logged as
+    # GPU_PROOF_SHADOW. Log only: no score, listing or verdict reads it.
+    GPU_PROOF_SHADOW_ENABLED: bool = Field(env="GPU_PROOF_SHADOW_ENABLED", default=False)
+    # how long a card may take to open what the validator picked; without it the check does not run. Kept out of the repo
+    GPU_PROOF_OPEN_SECONDS: float | None = Field(env="GPU_PROOF_OPEN_SECONDS", default=None)
+
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs
     # IDLE_DISK_WRITE with a shadow verdict against DISK_MIN_MB_PER_S. Logged only; ENFORCE_ENABLED is read by nothing
@@ -762,12 +777,6 @@ class Settings(BaseSettings):
         env="ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", default=False
     )
     REGISTRY_PULL_CHECK_ENABLED: bool = Field(env="REGISTRY_PULL_CHECK_ENABLED", default=True)
-    REGISTRY_PULL_PROBE_INTERVAL_HOURS: float = Field(
-        env="REGISTRY_PULL_PROBE_INTERVAL_HOURS", default=6.0, gt=0
-    )
-    REGISTRY_PULL_PROBE_RETRY_MINUTES: float = Field(
-        env="REGISTRY_PULL_PROBE_RETRY_MINUTES", default=30.0, gt=0
-    )
     # DAH-4124, the unrented twin of the rented-not-listed row (DAH-3558, always on since
     # DAH-4276): a node in the miner's known_executor_ids that is missing
     # from its accepted executors (the miner could not reach it to install our key) gets no

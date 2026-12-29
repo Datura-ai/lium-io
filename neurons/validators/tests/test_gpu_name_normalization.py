@@ -19,15 +19,17 @@ V100 = "NVIDIA Tesla V100 Tensor Core GPU"
         "Tesla V100-FHHL-16GB",
         "Tesla V100-SXM2-32GB-LS",
         " Tesla V100-DGXS-32GB ",
+        # 27 Dec: the add-node check refused a V100S as an unsupported model
+        "Tesla V100S-PCIE-32GB",
     ],
 )
 def test_every_v100_board_name_is_a_v100(raw):
     assert normalize_gpu_model(raw) == V100
 
 
-@pytest.mark.parametrize("raw", ["Tesla V100S-PCIE-32GB", "Tesla V100-PCIE-24GB", "Tesla V100-PCIE-32GB-extra"])
+@pytest.mark.parametrize("raw", ["Tesla V100-PCIE-24GB", "Tesla V100-PCIE-32GB-extra"])
 def test_names_outside_the_v100_boards_pass_through(raw):
-    # V100S is its own card; a size no V100 has is not one
+    # a size no V100 has is not one
     assert normalize_gpu_model(raw) == raw
 
 

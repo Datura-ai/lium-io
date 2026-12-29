@@ -118,13 +118,56 @@ def test_the_unit_carries_the_version_the_validator_compares(tmp_path):
     assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
 
 
-def _install_on_a_live_host(root, enable_fails: bool) -> subprocess.CompletedProcess:
+@pytest.mark.parametrize(
+    ("data_root", "before", "link"),
+    [
+        ("/data/docker", None, "/data/docker/containers"),
+        ("/data/docker", "empty", "/data/docker/containers"),
+        ("/data/docker", "old link", "/data/docker/containers"),
+        ("/var/lib/docker", None, None),
+    ],
+)
+def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_root, before, link):
+    (tmp_path / "etc/docker").mkdir(parents=True)
+    (tmp_path / "etc/docker/daemon.json").write_text(json.dumps({"data-root": data_root}))
+    seen = tmp_path / "var/lib/docker/containers"
+    if before:
+        seen.parent.mkdir(parents=True)
+        os.symlink("/old/containers", seen) if before == "old link" else seen.mkdir()
+
+    _install(tmp_path)
+
+    assert (os.readlink(seen) if seen.is_symlink() else None) == link
+
+
+@pytest.mark.parametrize("before", ["link to the old folder", "old folder not renamed"])
+def test_the_guide_starts_docker_only_with_the_containers_link_on_the_new_folder(tmp_path, before):
+    # Docker can start a pod by itself, before the installer or a validator check: its data must be found by then
+    guide = Path(SCRIPT).with_name("README.md").read_text().split("**Moving Docker's data-root", 1)[1].split("```")[1]
+    steps = "\n".join(line for line in guide.splitlines() if "ln -sfT" in line or "systemctl start docker" in line)
+    seen, new = tmp_path / "var/lib/docker/containers", tmp_path / "new"
+    (new / "containers").mkdir(parents=True)
+    seen.parent.mkdir(parents=True)
+    os.symlink(tmp_path / "old/containers", seen) if before == "link to the old folder" else seen.mkdir()
+    stand_ins = f'new={new}; sudo() {{ "$@"; }}; systemctl() {{ echo "started on $(readlink {seen})"; }}\n'
+
+    out = subprocess.run(
+        ["bash", "-c", stand_ins + steps.replace("/var/lib/docker", str(seen.parent))], capture_output=True, text=True
+    ).stdout
+
+    assert out == ("" if before == "old folder not renamed" else f"started on {new}/containers\n")
+
+
+def _install_on_a_live_host(
+    root, enable_fails: bool, data_root: str = "/var/lib/docker", stand_ins: str = ""
+) -> subprocess.CompletedProcess:
     # the live-host path (no SYSBOX_SETUP_HOST_ROOT), its files under `root`; systemctl and docker are stand-ins
     log = root / "systemctl.log"
     script = (
         f'host_path() {{ echo "{root}$1"; }}\nwarn() {{ echo "WARN $*"; }}\n'
         + f'systemctl() {{ echo "$*" >> "{log}"; [ "$1" = enable ] && {"return 1" if enable_fails else "return 0"}; [ "$1" = is-active ] && return 1; return 0; }}\n'
-        + f'docker() {{ echo "docker $*" >> "{log}"; return 1; }}\n'
+        + f'docker() {{ echo "docker $*" >> "{log}"; echo "{data_root}"; }}\n'
+        + stand_ins
         + f"LAYER_RESET_VERSION={_layer_reset_version()}\n"
         + _function("docker_containerd_address")
         + _function("systemd_quote")
@@ -151,6 +194,56 @@ def test_a_failed_enable_leaves_no_docker_dependency_and_no_new_version(tmp_path
     assert not dropin.exists()
     unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
     assert not unit.startswith("# lium-layer-reset-version=")
+
+
+def test_with_the_data_root_unknown_nothing_is_installed(tmp_path):
+    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="")
+
+    assert result.returncode != 0
+    assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
+
+
+@pytest.mark.parametrize("why", ["old containers", "a file above it", "a folder that stays"])
+def test_without_the_containers_link_the_reset_is_installed_but_no_version_is_recorded(tmp_path, why):
+    seen = tmp_path / "var/lib/docker/containers"
+    if why == "a file above it":
+        seen.parent.parent.mkdir(parents=True)
+        seen.parent.write_text("")
+    else:
+        (seen / "aaaa" if why == "old containers" else seen).mkdir(parents=True)
+    busy = 'rmdir() { echo "rmdir: Device or resource busy" >&2; return 1; }\n' if why == "a folder that stays" else ""
+
+    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker", stand_ins=busy)
+
+    assert result.returncode != 0
+    assert "move it away, then run this step again" in result.stderr.splitlines()[-1]
+    assert (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").exists()
+    assert (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").exists()
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    # the validator reads no version line, so it runs the step again
+    assert unit.splitlines()[0] == f"# lium-layer-reset-no-link-version={_layer_reset_version()}"
+
+    (tmp_path / "systemctl.log").unlink()
+    again = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker", stand_ins=busy)
+
+    assert again.returncode != 0
+    assert again.stderr.splitlines()[-1] == result.stderr.splitlines()[-1]
+    calls = (tmp_path / "systemctl.log").read_text()
+    assert "daemon-reload" not in calls and "enable" not in calls  # pods may run by now
+
+    # Docker's folder moved meanwhile: the boot reset must look for the pods in the new one
+    _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/new/docker", stand_ins=busy)
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    assert _unit_env(unit, "LIUM_DOCKER_DATA_ROOT") == "/new/docker"
+
+    if why == "old containers":
+        seen.rename(tmp_path / "moved")
+        assert (tmp_path / "moved/aaaa").is_dir()  # the provider's old containers were kept
+        moved = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker")
+        assert moved.returncode == 0, moved.stderr
+        unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+        assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+        assert "no-link" not in unit
 
 
 def test_once_enable_works_the_next_install_adds_the_dependency_and_the_version(tmp_path):
@@ -207,7 +300,7 @@ def _install_mode_answer(root, fail: str = "", why: str = "boom") -> str:
     script = (
         f'host_path() {{ echo "{root}$1"; }}\nid() {{ echo 0; }}\n'
         + 'command() { [ "$1" = -v ] && { [ "$FAIL:$2" != no-systemd:systemctl ]; return; }; builtin command "$@"; }\n'
-        + f"docker() {{ return 1; }}\nFAIL={fail!r}\nWHY={why!r}\n"
+        + f"docker() {{ echo /var/lib/docker; }}\nFAIL={fail!r}\nWHY={why!r}\n"
         + f'systemctl() {{ echo "$1" >> "{log}"; case "$FAIL:$1:$(grep -c . "{log}")" in '
         + "daemon-reload:daemon-reload:3|enable:enable:*|last-daemon-reload:daemon-reload:5) "
         + 'echo "$WHY" >&2; return 1;; *:is-active:*) return 1;; esac; return 0; }\n'
@@ -645,6 +738,31 @@ def test_one_stopped_layer_gets_all_its_owners_back_also_under_a_clean_top(tmp_p
     assert fs.xattrs[str(fs.upper / "sudo")] == {"security.capability": b"cap-bytes"}
     reset["JOURNAL"] = boot_journal
     assert reset["layer_mode"](layer) == reset["CLEAN"]
+
+
+@pytest.mark.parametrize(("mode", "top"), [("layer", 0), ("layer", 1), ("boot", 1)])
+def test_a_layer_shifted_by_several_failed_starts_gets_its_owners_back(tmp_path, mode, top):
+    # a pod whose GPU was gone: each failed start shifted the files once more, the top directory only once
+    reset, fs = _fake_fs(tmp_path)
+    fs.owners = {p: uid + 2 * POD_BASE for p, uid in fs.owners.items()}
+    fs.owners[str(fs.upper / "sudo")] = 0  # written again by the last start
+    fs.owners[str(fs.upper)] = top * POD_BASE
+    if mode == "layer":
+        assert reset["layer_mode"](str(fs.upper)[len(str(tmp_path)):]) == reset["SHIFTED_BACK"]
+    else:
+        reset["main"]()
+    assert fs.owners == {p: 1000 if p.endswith("renterfile") else 0 for p in fs.modes}
+
+
+def test_an_owner_outside_a_range_of_several_slices_is_kept(tmp_path):
+    # twice the slice's start can be another slice's owner there, not a file shifted twice
+    reset, fs = _fake_fs(tmp_path)
+    for name in ("subuid", "subgid"):
+        (tmp_path / "etc" / name).write_text(f"sysbox:{POD_BASE}:131072\n")
+    fs.owners[str(fs.upper / "sudo")] = 2 * POD_BASE
+    reset["main"]()
+    assert fs.owners[str(fs.upper / "sudo")] == 2 * POD_BASE
+    assert fs.owners[str(fs.upper)] == 0
 
 
 def test_one_layer_is_left_alone_when_its_owners_are_not_one_pods(tmp_path):

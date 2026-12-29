@@ -189,6 +189,12 @@ class PodContainerState(pydantic.BaseModel):
     container_state: ContainerState
     observed_at: datetime
     cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    # a running pod whose start command ended (the container stays up); None while it runs or from an older validator
+    start_command_exit_code: int | None = None
+    # the container and run (Docker's StartedAt) the exit code was read from; a code is applied only to the pod's
+    # current container and run. None from an older validator or when the run could not be read
+    container_id: str | None = None
+    container_started_at: datetime | None = None
 
 
 # The backend bounds `ExecutorSpecRequest.pod_states` and one `PodStatesReport` chunk at this many entries.
@@ -508,6 +514,8 @@ class ContainerCreated(PodContainerResponse):
     # image reference so placement leaves room for the one-layer copy a many-layer image needs on such a node.
     image_layers: int | None = None
     image_size_bytes: int | None = None
+    # the pod has the files of the request's cached_model; False: it downloads them; None from an older validator
+    cached_model_mounted: bool | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -564,6 +572,9 @@ class FailedContainerRequest(PodContainerResponse):
     # 1.1.0 (DAH-3504): the last lines a failed custom-Dockerfile build printed — the renter's own output,
     # never executor host data; None for every other failure and from validators before it
     build_log_tail: str | None = None
+    # DAH-8874: the last lines a renter's container printed before it exited at start, its environment values masked.
+    # It can hold the renter's secrets: for that renter only. None otherwise and from older validators
+    container_output: str | None = None
     # 1.1.0 (DAH-3505): the Docker daemon's bounded reason for a failed volume step, or the fixed
     # dead-SSH-session hint for any other step; never executor host data; None otherwise and from older validators
     step_detail: str | None = None

@@ -14,7 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
-from services.task.messages import GpuAttestationIdentityMessages
+from services.node_check_locks import NodeOfMiner
 from services.task.models import AVAILABILITY_CATEGORY, JobResult, ValidationEvent, build_msg
 
 
@@ -88,6 +88,8 @@ class AvailabilityErrorCode(StrEnum):
     RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
     # the host answered net.ipv4.ip_forward=0: no pod on it reaches the network (HostIpForwardCheck).
     HOST_IP_FORWARD_DISABLED = "HOST_IP_FORWARD_DISABLED"
+    # the host's system disk answers with I/O errors or was turned read-only by the kernel (SystemDiskCheck)
+    SYSTEM_DISK_FAILED = "SYSTEM_DISK_FAILED"
     # a rented host whose Sysbox is below SYSBOX_MIN_VERSION, with the switch on (SysboxRequiredCheck)
     SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
     # a confirmed outbound outage from a container on the node's own rental network (ContainerOutboundCheck)
@@ -112,6 +114,7 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
         AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
         AvailabilityErrorCode.HOST_IP_FORWARD_DISABLED,
+        AvailabilityErrorCode.SYSTEM_DISK_FAILED,
         # the Sysbox version the node itself reported
         AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
@@ -455,34 +458,59 @@ class RunningOutageTally:
         self.rollout_began = False
         # the backend's rented list at cycle start: a failure is built before the result knows its rentals
         self.rented_executor_ids = rented_executor_ids
-        self.checked_count = 0
-        self.unreachable_count = 0
-        # executor uuids published early this cycle
-        self.published_early: set[str] = set()
+        # each node's newest reading, so an express check of a node the wave has counted replaces it
+        self._is_unreachable_by_node: dict[NodeOfMiner, bool] = {}
+        self._newest_run_id_by_node: dict[NodeOfMiner, int] = {}
+        # nodes published early this cycle
+        self.published_early: set[NodeOfMiner] = set()
 
-    def add(self, job_results: list[JobResult]) -> list[JobResult]:
+    @property
+    def checked_count(self) -> int:
+        return len(self._is_unreachable_by_node)
+
+    @property
+    def unreachable_count(self) -> int:
+        return sum(self._is_unreachable_by_node.values())
+
+    def add(
+        self, job_results: list[JobResult], miner_hotkey: str, *, include_rented: bool = False
+    ) -> list[JobResult]:
         """Count one miner's results; return those that may be published now (none while the share is untrusted)."""
         checked, unreachable = _checked_and_unreachable(
-            [result for result in job_results if result.job_batch_id == self.job_batch_id]
+            [
+                result
+                for result in job_results
+                if result.job_batch_id == self.job_batch_id and not self._is_older_than_counted(result, miner_hotkey)
+            ]
         )
-        self.checked_count += len(checked)
-        self.unreachable_count += len(unreachable)
+        for is_unreachable, results in ((False, checked), (True, unreachable)):
+            for result in results:
+                node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+                self._is_unreachable_by_node[node] = is_unreachable
+                if result.run_id is not None:
+                    self._newest_run_id_by_node[node] = result.run_id
         if self.checked_count < SMALLEST_FLEET_THAT_CAN_SHOW_AN_OUTAGE or is_our_own_outage(
             self.unreachable_count, self.checked_count
         ):
             return []
-        # DAH-5635: a rented node waits for the cycle, so its pod's reboot streak counts once
+        # DAH-5635: a rented node the wave checked waits for the cycle, so its pod's reboot streak counts once
         return [
             result
             for result in checked
             if _has_a_finding(result.availability_errors)
             and not result.is_successful
-            and not result.is_rented
-            and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
+            and (
+                include_rented
+                or not (result.is_rented or str(result.executor_info.uuid).lower() in self.rented_executor_ids)
+            )
         ]
 
+    def _is_older_than_counted(self, result: JobResult, miner_hotkey: str) -> bool:
+        node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+        return result.run_id is not None and result.run_id < self._newest_run_id_by_node.get(node, 0)
+
     def restore_published_early(
-        self, job_results: list[JobResult], published_before: dict[str, list[dict]]
+        self, job_results: list[JobResult], published_before: dict[str, list[dict]], miner_hotkey: str
     ) -> None:
         """After the cycle-end silencer fired: a node published early gets back the list the last cycle
         published for it (published_before), so a node hidden before this cycle stays hidden and one
@@ -491,7 +519,7 @@ class RunningOutageTally:
         """
         for result in job_results:
             uuid = str(result.executor_info.uuid)
-            if uuid not in self.published_early:
+            if NodeOfMiner.of(miner_hotkey, uuid) not in self.published_early:
                 continue
             before = published_before.get(uuid.lower())
             if before is None:
@@ -512,6 +540,7 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
         "LOGIN_USER_NOT_ROOT",
         "NVLINK_FAULT",
         "NVIDIA_DRIVER_BELOW_MINIMUM",
+        "RECLAIMABLE_SECURE_REJECTED",
         "RENTAL_PROBE_NOT_YET_PROVEN",
     }
 )
@@ -524,11 +553,13 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # neither lists an unproven node nor hides a proven one)
 # (GPU_FOREIGN_PROCESS: the GPU usage check is fatal and runs before the later checks re-read the stored holds)
 # (GPU_LOST_CARDS_WITHHELD: a pod's new cards withheld stops the run where an unread pod does)
+# (GPU_REANCHOR_REFUSED: a refused re-anchor stops the run before the stored checks)
 REASONS_THAT_KEEP_STORED = frozenset(
     {
         "GPU_FOREIGN_PROCESS",
         "GPU_LOST_CARDS_WITHHELD",
         "GPU_LOST_POD_UNREAD",
+        "GPU_REANCHOR_REFUSED",
         "NVML_DIGEST_UNREAD",
         "RENTAL_PROBE_PROOF_UNREADABLE",
         "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR",
@@ -536,15 +567,20 @@ REASONS_THAT_KEEP_STORED = frozenset(
 )
 
 
+# A check that could not read the state its availability error depends on: an empty list would clear an error it may
+# still hold, so a run with one of these and no error of its own keeps what the backend stored, passing or not.
+REASONS_STATE_UNREAD = frozenset({"CONTAINER_OUTBOUND_STATE_UNREAD"})
+
+
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
-    REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
-    # Until the backend merges re-anchor refusals, any list would replace restrictions we never rechecked.
-    if not ok and events and events[-1].reason_code == GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason:
-        return None
+    REASONS_THAT_KEEP_STORED, or with an event in REASONS_STATE_UNREAD, sends None when it found none, so the backend
+    keeps what it stored."""
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
+        return errors or None
+    if any(e.reason_code in REASONS_STATE_UNREAD for e in events):
         return errors or None
     return errors
 

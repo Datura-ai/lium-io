@@ -215,6 +215,9 @@ start_jupyter() {
     # Detect available shell
     shell_cmd=$(detect_shell)
     echo "Using shell: $shell_cmd"
+
+    # each pod's Jupyter has its own path; the validator builds the link with the same one (docker_service._jupyter_url)
+    jupyter_path=$(printf %s "$JUPYTER_PASSWORD" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:32])')
     
     # DAH-6379: the launch is kept as a root-only script; a pod restart keeps the container's files but not its
     # processes, and the executor runs this script on the pod's start, so Jupyter is back with the same token and port
@@ -228,9 +231,8 @@ nohup /opt/jupyter-env/bin/jupyter lab \\
     --FileContentsManager.delete_to_trash=False \\
     --ServerApp.terminado_settings='{"shell_command":["$shell_cmd"]}' \\
     --IdentityProvider.token='$JUPYTER_PASSWORD' \\
-    --ServerApp.allow_origin='*' \\
+    --ServerApp.base_url=/$jupyter_path/ \\
     --ServerApp.root_dir=/root \\
-    --ServerApp.disable_check_xsrf=True \\
     --ServerApp.tornado_settings='{"max_body_size": 536870912}' \\
     --ServerApp.log_level=ERROR \\
     --LabApp.log_level=ERROR \\
@@ -245,7 +247,7 @@ EOF
     # Check if Jupyter is actually running and accessible
     if pgrep -f "jupyter.*lab" > /dev/null || pgrep -f "/opt/jupyter-env/bin/jupyter" > /dev/null; then
         echo "✅ Jupyter Lab started successfully on port $JUPYTER_PORT"
-        echo "Access Jupyter at: http://localhost:$JUPYTER_PORT"
+        echo "Access Jupyter at: http://localhost:$JUPYTER_PORT/$jupyter_path/"
         echo ""
         echo "Available commands:"
         echo "  - /opt/jupyter-env/bin/python3"

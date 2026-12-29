@@ -4,12 +4,14 @@ import asyncio
 import http.client
 import ipaddress
 import logging
+import re
+import shlex
 import socket as socket_module
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -432,6 +434,14 @@ class DriverVolumeMount:
 
 
 @dataclass(slots=True)
+class VolumeFileMount:
+    """One file of a named volume, read-only; dockerd resolves it inside the volume (Docker 26 or newer)."""
+    source: str
+    target: str
+    subpath: str
+
+
+@dataclass(slots=True)
 class DeviceMount:
     path_on_host: str
     path_in_container: str | None = None
@@ -467,9 +477,12 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    cached_model: list[VolumeFileMount] = field(default_factory=list)
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
+    # JSON of a seccomp profile; None keeps the daemon's default. Not in the repr: it is 12 KB
+    seccomp_profile: str | None = field(default=None, repr=False)
     sysctls: dict[str, str] = field(default_factory=dict)
     ulimits: tuple[ContainerUlimit, ...] = ()
     devices: tuple[DeviceMount, ...] = ()
@@ -489,6 +502,8 @@ class ContainerRunSpec:
     # json-file log options (max-size, max-file); empty keeps the daemon's log driver
     log_opts: dict[str, str] = field(default_factory=dict)
     entrypoint: str | tuple[str, ...] | None = None
+    # --init: docker-init as PID 1, reaping orphaned processes
+    init: bool = False
     # None keeps the daemon's default bridge (the CVM quote broker talks over unix sockets only)
     network: str | None = None
     # the ID of the pod's own bridge its egress drop was applied to (DAH-6737): the container is bound to this ID, so
@@ -736,6 +751,84 @@ class RentalDockerSdkClient:
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
+
+    async def image_runs_shell(self, *, image: str) -> bool:
+        """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs, and sets no variable
+        `sh` would drop; False when unknown.
+
+        Asked of a throwaway container, so the lookup is the runtime's own (a shell outside /bin, a symlink)."""
+        started = time.monotonic()
+        answer = False
+        try:
+            answer = await asyncio.wait_for(
+                _in_docker_thread(self._image_runs_shell_sync, image), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
+            )
+            return answer
+        except Exception as exc:
+            if _is_docker_not_found_error(exc):
+                reason = "probe not found"
+            elif isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__:
+                reason = "timeout"
+            else:
+                reason = f"error {type(exc).__name__}"  # the type only: a message can carry the host
+            _warn_shell_probe_no(image, reason)
+            return False
+        finally:
+            # the probe holds every wrapped customer create; this is its real cost on provider hosts
+            logger.info(
+                _m(
+                    "Shell probe took",
+                    extra=get_extra_info(
+                        {"image": image, "answer": answer, "seconds": round(time.monotonic() - started, 3)}
+                    ),
+                )
+            )
+
+    def _image_runs_shell_sync(self, image: str) -> bool:
+        with suppress(Exception):  # a failed sweep must not decide this probe
+            self._remove_leftover_shell_probes_sync()
+        config = self._api_client.inspect_image(image).get("Config") or {}
+        if not sh_holds_env_names(entry.partition("=")[0] for entry in config.get("Env") or ()):
+            _warn_shell_probe_no(image, "environment name sh cannot hold")
+            return False
+        created = self._api_client.create_container(
+            image=image,
+            entrypoint=["sh", "-c", ":"],
+            environment={"NVIDIA_VISIBLE_DEVICES": "void"},  # no GPUs, even under a default nvidia runtime
+            network_disabled=True,
+            labels={IMAGE_SHELL_PROBE_LABEL: "1"},
+            # init as the wrapped pod starts (a host whose docker-init is missing answers no, as the pod would fail).
+            # No auto-remove: docker-init exits 127 at once without sh, and a removed probe's code cannot be read.
+            # Bounded: it runs the renter's own sh, so an image must not OOM or fork-bomb the pods beside it
+            host_config=self._api_client.create_host_config(
+                network_mode="none", init=True, mem_limit="256m", pids_limit=64
+            ),
+        )
+        try:
+            self._api_client.start(created["Id"])
+            # any failure to read the code (a vanished probe included) raises, and the caller reads it as no
+            status = self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS)["StatusCode"]
+            if status != 0:
+                _warn_shell_probe_no(image, f"exit code {status}")
+            return status == 0
+        finally:
+            try:
+                self._api_client.remove_container(created["Id"], force=True, v=True)  # anonymous volumes too
+            except Exception as exc:
+                if not _is_docker_not_found_error(exc):
+                    raise
+
+    def _remove_leftover_shell_probes_sync(self) -> None:
+        """Removes probes a validator that died mid-probe left behind, running or exited; the next probe on the host
+        runs this, and only probes older than the probe deadline go, so a concurrent create's probe is kept."""
+        cutoff = time.time() - IMAGE_SHELL_PROBE_SECONDS - 10
+        for container in self._api_client.containers(all=True, filters={"label": IMAGE_SHELL_PROBE_LABEL}):
+            # a pod inherits its image's labels: one with a create token is a rental's container, never a probe
+            if RENTAL_CREATE_TOKEN_LABEL in (container.get("Labels") or {}):
+                continue
+            if container.get("Created", cutoff) < cutoff:
+                with suppress(Exception):
+                    self._api_client.remove_container(container["Id"], force=True, v=True)
 
     async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
         """The digest the registry gives this rent for the image; raises when the registry does not answer it.
@@ -1951,6 +2044,67 @@ def keep_alive_command_for(entrypoint: tuple[str, ...], cmd: tuple[str, ...]) ->
     return ()
 
 
+# DAH-7429: a pod whose start command ends (a training run that finished, a crash) used to stop the
+# container, which read as POD_NOT_RUNNING against the provider. The start command now runs as a child
+# of this shell, under docker-init as PID 1 (reaps orphans): its exit code goes to the file below and the
+# shell stays up. The command runs in the foreground, as a background job of a non-interactive sh starts with
+# SIGINT/SIGQUIT ignored; docker stop reaches it through docker-init's process-group kill
+# (START_COMMAND_WRAPPER_ENVIRONMENT), and the shell then exits 0.
+START_COMMAND_EXIT_CODE_FILE = "/tmp/.lium_start_command_exit_code"
+START_COMMAND_WRAPPER_SCRIPT = (
+    f'f={START_COMMAND_EXIT_CODE_FILE}; rm -f "$f"; '
+    "trap 'exit 0' TERM INT; "
+    '"$@"; echo "$?" > "$f"; '
+    # an image may have no `sleep`: then wait on a child that stopped itself, both shell builtins, never a busy loop
+    "while sleep 86400; do :; done; sh -c 'kill -STOP $$' & wait"
+)
+START_COMMAND_WRAPPER_ENVIRONMENT = {"TINI_KILL_PROCESS_GROUP": "1"}
+# `sh` from the image's PATH, as the key-setup exec finds it: an image may keep its shell outside /bin, or have none
+# (then its pod runs unwrapped, as before, with no exit code: image_runs_shell)
+IMAGE_SHELL_PROBE_SECONDS = 20
+IMAGE_SHELL_PROBE_LABEL = "io.lium.shell-probe"
+
+
+def sh_holds_env_names(names: Iterable[str]) -> bool:
+    """Whether `sh` passes all these variables on: dash drops a name such as `discovery.type` from its children."""
+    return all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names)
+
+
+def _warn_shell_probe_no(image: str, reason: str) -> None:
+    logger.warning(
+        _m(
+            "Shell probe answered no: the pod runs its own command without the keep-alive wrapper",
+            extra=get_extra_info({"image": image, "reason": reason}),
+        )
+    )
+START_COMMAND_WRAPPER_ENTRYPOINT = shlex.join(("sh", "-c", START_COMMAND_WRAPPER_SCRIPT, "lium-start"))
+# PID 1 must be these themselves; a sysbox pod's image commonly boots systemd
+_OWN_PID1_COMMANDS = frozenset({"init", "systemd"})
+
+
+def wrapped_start_argv(
+    custom_entrypoint: str | None,
+    custom_command: tuple[str, ...],
+    image_default: tuple[tuple[str, ...], tuple[str, ...]] | None,
+) -> tuple[str, ...]:
+    """The argv Docker would run for the pod (Entrypoint + Cmd, as the daemon merges them), to run under the
+    start-command wrapper; () when it is not known (image not read) or must stay PID 1."""
+    if custom_entrypoint and custom_entrypoint.strip():
+        try:
+            argv = tuple(shlex.split(custom_entrypoint)) + custom_command
+        except ValueError:
+            return ()
+    elif image_default is None:
+        return ()
+    else:
+        # a given Cmd replaces the image's; the image Entrypoint stays. An image Cmd that exits at start (a bare
+        # shell) runs the keep-alive under the wrapper instead, so a healthy pod reports no exit code
+        argv = image_default[0] + (custom_command or keep_alive_command_for(*image_default) or image_default[1])
+    if not argv or argv[0].rsplit("/", 1)[-1] in _OWN_PID1_COMMANDS:
+        return ()
+    return argv
+
+
 def build_container_command_argv(startup_commands: str | None) -> tuple[str, ...]:
     if not startup_commands or not startup_commands.strip():
         return ()
@@ -2359,19 +2513,22 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _mounts(spec.driver_volumes, spec.cached_model),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
+        "security_opt": [f"seccomp={spec.seccomp_profile}"] if spec.seccomp_profile else None,
         "sysctls": spec.sysctls or None,
         "ulimits": _ulimits(spec.ulimits),
         "devices": _devices(spec.devices),
         "device_requests": _device_requests(spec.device_requests),
         "nano_cpus": spec.cpu_count * 1_000_000_000 if spec.cpu_count else None,
         "mem_limit": f"{spec.memory_gb}g" if spec.memory_gb else None,
-        # Docker refuses --memory-swap without --memory
+        # Docker refuses --memory-swap without --memory. The byte on top: at exactly 0 swap, runc and sysbox-runc leave
+        # MemorySwapMax off the systemd unit, so a daemon-reload on the host lifts the limit
+        # (opencontainers/cgroups#74); 1 byte is kept on the unit and the kernel rounds it down to 0.
         "memswap_limit": (
-            f"{spec.memory_swap_gb}g" if spec.memory_gb and spec.memory_swap_gb else None
+            spec.memory_swap_gb * 1024**3 + 1 if spec.memory_gb and spec.memory_swap_gb else None
         ),
         "oom_score_adj": spec.oom_score_adj,
         "pids_limit": spec.pids_limit if spec.pids_limit else None,
@@ -2383,6 +2540,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
         "shm_size": spec.shm_size,
         "log_config": {"type": "json-file", "config": spec.log_opts} if spec.log_opts else None,
         "network_mode": spec.network_id or spec.network,
+        "init": True if spec.init else None,
     }
     return {key: value for key, value in kwargs.items() if value is not None}
 
@@ -2473,14 +2631,17 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
+def _mounts(volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]) -> list | None:
+    if not volumes and not files:
         return None
     from docker.types import DriverConfig, Mount
 
     return [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
         for volume in volumes
+    ] + [
+        Mount(target=file.target, source=file.source, read_only=True, no_copy=True, subpath=file.subpath)
+        for file in files
     ]
 
 
