@@ -566,7 +566,7 @@ async def _ask_to_pause_default_job_for_all_cards_proof(ctx: Context) -> None:
             ex=DEFAULT_JOB_PAUSE_ASKED_AT_MOST_ONCE_PER_SECONDS,
             nx=True,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning(_m("Default Job pause mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
         return
     if not first_ask_today:
@@ -585,7 +585,7 @@ async def _all_cards_run_follows_a_default_job_pause(ctx: Context) -> bool:
     try:
         asked_at = await ctx.services.redis.get(_allcards_key(ctx, DEFAULT_JOB_PAUSE_ASKED_KEY))
         return asked_at is not None and time.time() - int(asked_at) <= _cycle_seconds() * 2
-    except Exception as exc:  # noqa: BLE001 — unknown: the run may be ours, so it is only logged
+    except Exception as exc:  # unknown: treat the run as one that follows a pause
         logger.warning(_m("Default Job pause read failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
         return True
 
