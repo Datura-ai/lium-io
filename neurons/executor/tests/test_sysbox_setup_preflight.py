@@ -506,6 +506,12 @@ def test_without_a_driver_the_pci_id_picks_the_module(tmp_path, pci_id, package)
     assert f"sudo apt-get install -y {package}" in out
 
 
+def test_the_audio_function_of_a_card_does_not_pick_the_open_module(tmp_path):
+    files = _gpu("1DB6") | {"sys/bus/pci/devices/0000:17:00.1/uevent": "PCI_CLASS=40300\nPCI_ID=10DE:2F80\n"}
+    _, out, _ = run_check(tmp_path, "check_nvidia_driver", files=files, without=("nvidia-smi",))
+    assert "sudo apt-get install -y nvidia-driver-580-server &&" in out
+
+
 # ── disk >= 1.5x VRAM (validators' MIN_DISK_TO_VRAM_RATE) ────────────────────
 
 
@@ -563,11 +569,12 @@ def test_a_disk_ubuntus_installer_left_unused_is_named_as_the_fix(tmp_path, monk
     assert ("sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv" in out) == offered
 
 
-def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images="", classic_container=False):
+def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images="", classic_container=False, failing=""):
     """data-root on a 200 GB disk, Docker 29's image store on the system disk with 46 GB free."""
     bin_dir = _bin_dir(tmp_path, with_jq=False)
     for name, body in {
-        "docker": f"""case "$*" in
+        "docker": f"""[ "$*" != "{failing}" ] || exit 1
+            case "$*" in
             *DriverStatus*) echo '[["driver-type","io.containerd.snapshotter.v1"]]' ;;
             *DockerRootDir*) echo "$SYSBOX_SETUP_HOST_ROOT/var/lib/docker" ;;
             "images -q") echo -n "{images}" ;;
@@ -591,6 +598,8 @@ def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_dev
         ({}, True),
         ({"images": "abc123"}, False),       # switching would hide what Docker already has
         ({"classic_container": True}, False),
+        ({"failing": "ps -aq"}, False),      # a listing killed before it prints looks like an empty Docker
+        ({"failing": "images -q"}, False),
         ({"root_fs": "btrfs"}, True),
         ({"root_fs": "zfs"}, False),         # Ubuntu 22.04's ZFS can't carry overlay2
         ({"root_device": "1"}, False),       # one disk: nothing to win

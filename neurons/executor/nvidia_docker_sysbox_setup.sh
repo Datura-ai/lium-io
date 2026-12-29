@@ -1566,9 +1566,11 @@ allow_sysboxfs_in_fusermount3_apparmor() {
 nvidia_driver_package() {
     # Blackwell (RTX 50xx, RTX PRO 6000 Blackwell, B200, B300) runs only the open kernel module, and a host already on
     # the open module would otherwise be switched to the closed one by the FIX command. Its PCI ids start at 2900, here
-    # without any driver; by name lspci misses them, the lists of Ubuntu 22.04 and 24.04 are older than Blackwell
+    # without any driver; by name lspci misses them, the lists of Ubuntu 22.04 and 24.04 are older than Blackwell.
+    # Display classes only (0300, 0302): an older card's audio function can have an id above 2900
     if grep -q "Open Kernel Module" "$(host_path /proc/driver/nvidia/version)" 2>/dev/null \
-        || grep -qsE '^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])' "$(host_path /sys/bus/pci/devices)"/*/uevent; then
+        || awk 'FNR == 1 {gpu = 0} /^PCI_CLASS=30[02]/ {gpu = 1} gpu && /^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])/ {found = 1} END {exit !found}' \
+            "$(host_path /sys/bus/pci/devices)"/*/uevent 2>/dev/null; then
         echo nvidia-driver-580-server-open
     else
         echo nvidia-driver-580-server
@@ -1760,10 +1762,11 @@ data_root_should_hold_the_images() {
     # an owner's big disk at Docker's data-root stays empty with that store: the images fill the system disk and VerifyX
     # finds too little room. Turning the store off hides what Docker has, so only while Docker is empty; not on ZFS,
     # which carries Docker's overlay2 only since 2.2 (Ubuntu 22.04 has 2.1)
-    local store root
+    local store root held
     store=$(image_dir); root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
     [ -d "$store" ] && [ -d "$root" ] && [ "$store" != "$root" ] || return 1
-    [ -z "$(docker ps -aq 2>&1)$(docker images -q 2>&1)" ] || return 1
+    held=$(docker ps -aq 2>&1 && docker images -q 2>&1) || return 1   # a listing that failed says nothing about Docker
+    [ -z "$held" ] || return 1
     ! compgen -G "$root/containers/*/config.v2.json" >/dev/null || return 1   # containers the other store hides
     case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs | btrfs) ;; *) return 1 ;; esac
     [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
