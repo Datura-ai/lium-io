@@ -342,7 +342,7 @@ class Settings(BaseSettings):
     POD_VOLUME_WIPE_BEFORE_STOP_ENABLED: bool = Field(
         env="POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", default=False
     )
-    # A rental container with a memory limit runs with swap off (--memory-swap = --memory) and
+    # A rental container with a memory limit runs with swap off (--memory-swap = --memory plus one byte) and
     # at most RENTAL_CONTAINER_OOM_SCORE_ADJ (docker_service._rental_oom_score_adj), so a host-wide OOM prefers
     # its processes to the executor and a storage helper to both. The
     # memory limit stays the backend's memory_gb. 0 or below would protect the renter over host services, and Docker
