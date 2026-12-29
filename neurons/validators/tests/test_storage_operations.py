@@ -753,3 +753,34 @@ def test_a_bootstrap_wait_on_a_cancelled_operation_ends_cancelled_not_failed(
 
     with pytest.raises(storage_operations.StorageOperationCancelled):
         aio.run(bootstrap())
+
+
+@pytest.mark.parametrize(
+    "answers, ends",
+    [
+        pytest.param(["COMPLETED"], None, id="completed"),
+        pytest.param(["RUNNING"], storage_operations.StorageOperationLaunchError, id="running"),
+        pytest.param(["FAILED"], storage_operations.StorageOperationLaunchError, id="failed"),
+        pytest.param(["CANCELLED"], storage_operations.StorageOperationCancelled, id="cancelled"),
+        pytest.param([OSError("down"), None, "RUNNING"], storage_operations.StorageOperationLaunchError, id="late-answer"),
+        pytest.param([OSError("down"), None, None], None, id="backend-silent"),
+    ],
+)
+def test_the_end_of_an_operation_follows_the_backend_status(
+    monkeypatch: pytest.MonkeyPatch, answers: list, ends: type[Exception] | None
+) -> None:
+    import asyncio as aio
+
+    monkeypatch.setattr(storage_operations.asyncio, "sleep", AsyncMock())
+    get_active = AsyncMock(
+        side_effect=[a if a is None or isinstance(a, Exception) else SimpleNamespace(status=a) for a in answers]
+    )
+    confirm = storage_operations.confirm_operation_completed(get_active, OPERATION_ID)
+
+    if ends is None:
+        aio.run(confirm)
+    else:
+        with pytest.raises(ends):
+            aio.run(confirm)
+    assert get_active.await_count == len(answers)
+    get_active.assert_awaited_with(str(OPERATION_ID))

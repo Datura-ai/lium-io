@@ -318,6 +318,7 @@ from services import static_sshd
 from services.storage_operations import (
     REMOTE_OPERATION_DIRECTORY,
     StorageOperationLaunchError,
+    confirm_operation_completed,
     forget_storage_helper,
     new_wipe_token,
     release_storage_volume_lock,
@@ -16076,6 +16077,8 @@ class DockerService:
             )
             try:
                 await wait_for_storage_operation(ssh_client, files)
+                if self.backend_client is not None:
+                    await confirm_operation_completed(self.backend_client.get_storage_operation_active, operation_id)
             except StorageOperationLaunchError as error:
                 # a killed or crashed helper could not report; its record is dropped below, so report it now
                 await report_storage_operation_failed(operation_id, spec, str(error))

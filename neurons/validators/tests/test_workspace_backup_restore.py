@@ -441,6 +441,7 @@ async def test_encrypted_bootstrap_restore_spec_never_carries_the_passphrase(mon
     monkeypatch.setattr(docker_service_module, "wait_for_storage_operation", AsyncMock())
     service = DockerService.__new__(DockerService)
     service.redis_service = AsyncMock()  # DAH-6148: records the helper it starts
+    service.backend_client = None
     restore = SimpleNamespace(
         backup_engine="restic",
         restore_log_id="33333333-3333-4333-8333-333333333333",
@@ -544,3 +545,43 @@ async def test_restic_backup_remounts_a_listed_but_dead_gocryptfs_mount(monkeypa
         stat_stderr="stat: cannot stat '/root': Transport endpoint is not connected\n",
     )
     assert setup.await_args.kwargs["allow_init"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_bootstrap_restore_without_a_completed_status_fails_and_is_reported(monkeypatch):
+    monkeypatch.setattr(docker_service_module, "supports_storage_operation", AsyncMock(return_value=True))
+    monkeypatch.setattr(docker_service_module, "start_storage_operation", AsyncMock())
+    monkeypatch.setattr(docker_service_module, "wait_for_storage_operation", AsyncMock())
+    report = AsyncMock()
+    monkeypatch.setattr(docker_service_module, "report_storage_operation_failed", report)
+    service = DockerService.__new__(DockerService)
+    service.redis_service = AsyncMock()
+    service.backend_client = AsyncMock()
+    service.backend_client.get_storage_operation_active.return_value = SimpleNamespace(status="RUNNING")
+    restore = SimpleNamespace(
+        backup_engine="restic",
+        restore_log_id="33333333-3333-4333-8333-333333333333",
+        restore_path="",
+        backup_volume_info=SimpleNamespace(
+            name="bucket", iam_user_access_key="ak", iam_user_secret_key="sk", session_token=None
+        ),
+        repository_password="repo-password",
+        repository_pod_id="pod-1",
+        snapshot_id="a" * 64,
+        legacy_object_key=None,
+        legacy_object_size_bytes=None,
+        auth_token="token",
+        failure_timeout_seconds=600,
+    )
+
+    with pytest.raises(docker_service_module.StorageOperationLaunchError):
+        await service._run_bootstrap_restore(
+            ssh_client=AsyncMock(),
+            executor_info=_executor_info(),
+            payload=SimpleNamespace(pod_id="pod-1"),
+            restore=restore,
+            local_volume="volume_pod-1",
+            local_volume_path="/root",
+            encrypted=False,
+        )
+    report.assert_awaited_once()

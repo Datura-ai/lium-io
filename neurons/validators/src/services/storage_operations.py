@@ -19,6 +19,7 @@ from services.node_host import trusted_session
 from services import executor_payload
 
 if TYPE_CHECKING:
+    from protocol.vc_protocol.compute_requests import StorageOperationActiveResponse
     from services.redis_service import RedisService
 
 logger = logging.getLogger(__name__)
@@ -645,6 +646,29 @@ async def wait_for_storage_operation(
                     f"storage operation runner did not start: {detail}"
                 )
         await asyncio.sleep(poll_interval_seconds)
+
+
+async def confirm_operation_completed(
+    get_active: Callable[[str], Awaitable[StorageOperationActiveResponse | None]], operation_id: UUID
+) -> None:
+    """The helper exits 0 only after the backend took its COMPLETED report, so the backend's record says it too."""
+    for attempt in range(3):
+        if attempt:
+            await asyncio.sleep(2)
+        try:
+            answer = await get_active(str(operation_id))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Storage operation %s status unreadable: %s", operation_id, exc)
+            continue
+        if answer is None or answer.status is None:  # no answer, or no record of this operation
+            continue
+        if answer.status == "COMPLETED":
+            return
+        if answer.status == "CANCELLED":
+            raise StorageOperationCancelled("storage operation was cancelled")
+        raise StorageOperationLaunchError("storage operation ended without a completed report")
+    # no answer from the backend: the restore stands, as before
+    logger.warning("Storage operation %s: no final status from the backend", operation_id)
 
 
 async def _raise_if_cancelled(ssh_client: asyncssh.SSHClientConnection, files: StorageOperationFiles) -> None:
