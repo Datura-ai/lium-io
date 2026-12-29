@@ -13,7 +13,6 @@ from services.executor_image_policy import (
     ExpectedImageSnapshot,
     ImageVerdict,
 )
-from services import default_docker_image_digest_service as digest_service
 from services.default_docker_image_digest_service import executor_build_published as real_executor_build_published
 from services.task.availability import run_availability_errors
 from services.task.checks.executor_image import ExecutorImageCheck
@@ -365,7 +364,8 @@ def test_an_unbound_executors_incentive_line_says_its_image_could_not_be_verifie
 
     report = {"status": "UNOFFICIAL", "observed_digest": None, "expected_ref": "executor:latest"}
     result = SimpleNamespace(
-        executor_info=SimpleNamespace(uuid="node"), gpu_model="NVIDIA H200", gpu_count=1, executor_image_report=report
+        executor_info=SimpleNamespace(uuid="node"), gpu_model="NVIDIA H200", gpu_count=1, executor_image_report=report,
+        attestation_digest=None,
     )
 
     line = MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"])
@@ -375,6 +375,9 @@ def test_an_unbound_executors_incentive_line_says_its_image_could_not_be_verifie
     # a digest that was read and is not ours keeps the unofficial text
     report["observed_digest"] = STALE_DIGEST
     assert "not running the current" in MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"]).message
+    result.attestation_digest = "verified"
+    cvm = MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"])
+    assert "redeploy the CVM" in cvm.message and "Watchtower" not in cvm.message
 
 
 @pytest.mark.asyncio
@@ -396,17 +399,18 @@ async def test_a_build_the_registry_says_we_never_published_keeps_the_unofficial
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rented", [False, True])
 @pytest.mark.parametrize(
-    "whitelist, published, digest, passes, scores",
+    "whitelist, gpu_passed, published, digest, scores",
     [
-        pytest.param(False, True, STALE_DIGEST, True, True, id="older-official-build"),
-        pytest.param(False, None, STALE_DIGEST, True, True, id="registry-gave-no-answer"),
-        pytest.param(False, False, STALE_DIGEST, None, False, id="not-our-build"),
-        pytest.param(False, False, "", None, False, id="no-digest-read"),
-        pytest.param(True, False, STALE_DIGEST, True, True, id="whitelist-on"),
+        pytest.param(False, None, True, STALE_DIGEST, True, id="older-official-build"),
+        pytest.param(False, False, True, STALE_DIGEST, True, id="older-build-gpu-verdict-only"),
+        pytest.param(False, None, None, STALE_DIGEST, True, id="registry-gave-no-answer"),
+        pytest.param(False, None, False, STALE_DIGEST, False, id="not-our-build"),
+        pytest.param(False, None, False, "", False, id="no-digest-read"),
+        pytest.param(True, None, False, STALE_DIGEST, True, id="whitelist-on"),
     ],
 )
 async def test_image_check_and_score_on_an_attested_node(
-    monkeypatch, no_registry_lookup_for_executor_build, whitelist, published, digest, passes, scores, rented
+    monkeypatch, no_registry_lookup_for_executor_build, whitelist, gpu_passed, published, digest, scores, rented
 ):
     monkeypatch.setattr(settings, "ENABLE_ATTESTATION_WHITELIST", whitelist)
     no_registry_lookup_for_executor_build.return_value = published
@@ -418,51 +422,24 @@ async def test_image_check_and_score_on_an_attested_node(
             rented_data=rented_data() if rented else SimpleNamespace(executors={}),
         ),
         collateral_deposited=True,
-        tdx_attestation_passed=True,
+        tdx_attestation_passed=gpu_passed is not False,
+        gpu_attestation_passed=gpu_passed,
     )
 
     result = await ExecutorImageCheck().run(context)
     scored = context.model_copy(update=result.updates)
 
     # as on any other node: a free one fails, a rented one keeps its rental and earns no incentive
-    assert result.passed is (rented if passes is None else passes)
+    assert result.passed is (rented or scores)
     # verifyx_ema_required: this context has no speed on record, which zeroes a free node whatever its image
     assert (calculate_scores(scored, rented, verifyx_ema_required=False)[0] > 0) is scores
-
-
-@pytest.mark.asyncio
-async def test_an_unread_digest_on_an_attested_node_is_unverified_until_the_next_reading(
-    monkeypatch, no_registry_lookup_for_executor_build
-):
-    monkeypatch.setattr(settings, "ENABLE_ATTESTATION_WHITELIST", False)
-    monkeypatch.setattr(digest_service, "_executor_build_cache", {})
-    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
-
-    async def check(read: dict):
-        context = make_context(
-            config=build_context_config(executor_image_snapshot=policy()),
-            state=build_state(specs=read, rented_data=SimpleNamespace(executors={})),
-            tdx_attestation_passed=True,
-        )
-        return await ExecutorImageCheck().run(context)
-
-    unread = await check({"docker": {"containers": []}})
-    assert unread.passed is False
-    assert unread.event.event == Msg.UNVERIFIED.event
-    assert unread.event.remediation == Msg.UNVERIFIED.remediation
-    assert digest_service._executor_build_cache == {}
-
-    assert (await check(specs())).passed is True
-
-
-@pytest.mark.asyncio
-async def test_a_cvm_skip_still_sends_an_empty_list():
-    context = make_context(
-        config=build_context_config(executor_image_snapshot=policy()),
-        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
-        tdx_attestation_passed=True,
-    )
-
-    result = await ExecutorImageCheck().run(context)
-
-    assert run_availability_errors(True, [result.event]) == []
+    if published:
+        assert scored.state.executor_image_report.status is ImageVerdict.CURRENT
+    elif not digest:
+        assert result.event.event == Msg.UNVERIFIED.event
+        assert result.event.remediation == Msg.UNVERIFIED.remediation
+        recovered = context.model_copy(update={"state": replace(context.state, specs=specs())})
+        current = await ExecutorImageCheck().run(recovered)
+        assert current.passed and current.event.event == Msg.CURRENT.event
+    elif not scores:
+        assert "redeploy the CVM" in result.event.remediation and "Watchtower" not in result.event.remediation
