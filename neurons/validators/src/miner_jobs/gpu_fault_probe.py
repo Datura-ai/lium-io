@@ -1104,7 +1104,12 @@ def xid_faults(
     """
     if not (before.get("available") and after.get("available")):
         return [], []
-    new_lines = (after.get("lines") or [])[len(before.get("lines") or []) :]
+    old_lines, new_lines = before.get("lines") or [], after.get("lines") or []
+    last_ts = kernel_ts(old_lines[-1]) if old_lines else None
+    if last_ts is None:  # no line yet, or a host that logs no kernel time
+        new_lines = new_lines[len(old_lines) :]
+    else:  # by kernel time, as in card_xid_faults
+        new_lines = [line for line in new_lines if (ts := kernel_ts(line)) is not None and ts > last_ts]
     faults, other = [], []
     for line in new_lines:
         pci = re.search(r"Xid \(PCI:([0-9a-fA-F:.]+)\)", line)

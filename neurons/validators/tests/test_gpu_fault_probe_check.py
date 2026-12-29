@@ -764,7 +764,7 @@ def test_setup_calls_in_the_probe_are_errors_not_faults():
 def test_new_xid_lines_count_only_for_probed_cards_and_hardware_types():
     # dmesg is host-wide: a rented pod's illegal address on another card (Xid 31) or a sibling executor's
     # fault must not be scored against this executor; an application Xid on our own card is not hardware either
-    namespace = _probe_namespace("xid_faults", "pci_key", "SOFTWARE_XIDS")
+    namespace = _probe_namespace("xid_faults", "kernel_ts", "pci_key", "SOFTWARE_XIDS")
     import re as _re
 
     namespace["re"] = _re
@@ -794,6 +794,12 @@ def test_new_xid_lines_count_only_for_probed_cards_and_hardware_types():
     assert other == after["lines"][2:]
     assert xid_faults({"available": False}, after, {"0000:81:00"}) == ([], [])
     assert xid_faults(before, before, {"0000:81:00"}) == ([], [])
+
+    # with kernel times, a new line is one later than the last line of the first read
+    old = [f"[  {t}.0] NVRM: Xid (PCI:0000:81:00): 31, pid=1, old line" for t in (90, 95, 100)]
+    new = "[  104.5] NVRM: Xid (PCI:0000:81:00): 79, pid=0, GPU has fallen off the bus."
+    by_time = xid_faults({"available": True, "lines": old}, {"available": True, "lines": [*old[1:], new]}, {"0000:81:00"})
+    assert by_time == (["new NVRM Xid on a probed GPU: " + new], [])
 
 
 def test_nvml_snapshot_runs_in_a_fork_with_a_deadline():
