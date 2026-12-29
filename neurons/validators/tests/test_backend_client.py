@@ -831,3 +831,47 @@ async def test_a_rented_list_read_carries_the_time_this_validator_asked_not_a_wi
         rented = await client.get_rented_executors_now()
 
     assert rented.read_at == 123.0
+
+
+@pytest.mark.asyncio
+async def test_a_short_read_does_not_wait_behind_the_health_checks(reset_session, mock_keypair):
+    from aiohttp import web
+
+    release = asyncio.Event()
+    open_checks = 0
+
+    async def health_check(_request: web.Request) -> web.Response:
+        nonlocal open_checks
+        open_checks += 1
+        await release.wait()
+        return web.json_response({})
+
+    async def read(_request: web.Request) -> web.Response:
+        return web.json_response({"data": "ok", "count": 1})
+
+    app = web.Application()
+    app.router.add_post("/{path:.*}", health_check)
+    app.router.add_get("/read", read)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    client = BackendClient(base_url=f"http://127.0.0.1:{port}", keypair=mock_keypair)
+
+    checks = [
+        asyncio.create_task(client.check_executor_health("1.2.3.4", 8001, "hotkey", 9001, timeout=30))
+        for _ in range(25)
+    ]
+    try:
+        async with asyncio.timeout(5):
+            while open_checks < 10:
+                await asyncio.sleep(0.01)
+        result = await client.get("/read", SampleResponse, timeout=2)
+        assert result is not None and result.data == "ok"
+        assert open_checks == 10
+    finally:
+        release.set()
+        await asyncio.gather(*checks)
+        await BackendClient.close_session()
+        await runner.cleanup()
