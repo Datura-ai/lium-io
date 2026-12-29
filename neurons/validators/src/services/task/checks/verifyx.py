@@ -40,9 +40,8 @@ MIN_VERIFYX_EMA_UPLOAD_SPEED_MBPS = 10.0
 _SPEED_NEXT_STEP = "Improve the node's network link; the average recovers on the next cycles once speeds improve."
 # 1448 of the 1538 bytes a full Ethernet frame takes on the wire are data: 94 Mbps on a 100 Mbit/s port
 _DOWNLOAD_NEXT_STEP = (
-    "A 100 Mbit/s network port never passes, it measures about 94 Mbps: "
-    "`cat /sys/class/net/<interface>/speed` on the machine shows the link speed in Mbit/s, not the download speed "
-    "(-1 or no reading: check the switch port). " + _SPEED_NEXT_STEP
+    "A 100 Mbit/s network port never passes, it measures about 94 Mbps: the machine needs a faster port. "
+    + _SPEED_NEXT_STEP
 )
 _EMA_KEYS = ("ema_verifyx_download_speed", "ema_verifyx_upload_speed")
 

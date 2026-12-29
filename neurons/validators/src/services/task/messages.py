@@ -848,9 +848,9 @@ class GpuFingerprintMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="If the node is rented, wait until the rental ends. Put in as many cards of the same model as "
-        "before, the old ones or others: the node is verified again and keeps its ID. To list another number of GPUs, "
-        "remove the node and add it again.",
+        remediation="Put in as many cards of the same model as before, the old ones or others: the node is verified "
+        "again and keeps its ID. To list another number of GPUs, wait until no rental is open on the node, then remove "
+        "it and add it again.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
     # scores again on the first cycle that shows the full set.
