@@ -1496,6 +1496,39 @@ async def test_create_container_puts_the_images_own_volumes_into_the_pods_volume
 
 
 @pytest.mark.asyncio
+async def test_a_delete_while_the_image_volume_folders_are_made_ends_the_create(
+    docker_service, executor_info, keypair, monkeypatch
+):
+    # a second `containers/create` would make the deleted pod's workspace volume anew
+    payload = _base_create_payload()
+    executor = docker_service_module.executor_key(payload)
+
+    class DeleteDuringTheHelper(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            if ".lium-image-volumes" in command:
+                docker_service_module.inflight_creates.cancel(payload.pod_id, executor)
+            return await super().run(command, *args, **kwargs)
+
+    _patch_create_harness(monkeypatch, docker_service, DeleteDuringTheHelper())
+    created = []
+
+    async def run_container(spec):
+        spec.before_create()  # as the SDK, right before `containers/create`
+        created.append(spec)
+        raise UncoveredImageVolumes(["/data"])
+
+    monkeypatch.setattr(docker_service.rental_docker_client_factory.client, "run_container", run_container)
+
+    with docker_service_module.inflight_creates.track(payload.pod_id, executor):
+        result = await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+        )
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "cancelled_by_delete"
+    assert len(created) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("refused_removals", [1, 2])
 async def test_a_first_container_docker_does_not_remove_is_removed_by_its_own_id(
     docker_service, executor_info, keypair, monkeypatch, refused_removals

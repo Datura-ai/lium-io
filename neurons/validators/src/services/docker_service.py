@@ -3917,6 +3917,13 @@ def _refuse_filler_during_customer_create(payload: ContainerCreateRequest) -> No
         )
 
 
+def _refuse_create(payload: ContainerCreateRequest) -> None:
+    """In the Docker thread, right before `containers/create`: after a delete, Docker would make the pod's removed
+    workspace volume anew, empty."""
+    _refuse_filler_during_customer_create(payload)
+    _refuse_start_after_delete(payload)
+
+
 def _refuse_filler_beside_unlisted_pod(payload: ContainerCreateRequest, container_names: Iterable[str]) -> None:
     """Stop a filler create on a host with a `pod_*` its active_container_names do not name.
 
@@ -6482,7 +6489,7 @@ class DockerService:
             entrypoint=START_COMMAND_WRAPPER_ENTRYPOINT if start_argv else custom_options.entrypoint,
             network=rental_network_for(container_name),
             labels={LIUM_POD_ID_LABEL: payload.pod_id, LIUM_CREATE_COMMAND_LABEL: payload.command_id},
-            before_create=lambda: _refuse_filler_during_customer_create(payload),
+            before_create=lambda: _refuse_create(payload),
             # a customer pod created since the cleanup's listing is seen here, before the filler starts
             before_start=(
                 (lambda names: _refuse_filler_beside_unlisted_pod(payload, names))

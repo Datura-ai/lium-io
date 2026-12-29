@@ -1523,13 +1523,13 @@ class RentalDockerSdkClient:
                     # the bridge removed between the check above and the create: the same refusal, the host's
                     self._guarded_pod_network_sync(spec.network, spec.network_id)
                 raise
-        if spec.before_create is not None and adopt_existing:
-            spec.before_create()
         container_id = created.get("Id") if isinstance(created, dict) else adopted_id
         container_id = container_id if isinstance(container_id, str) and container_id else None
         # Started by ID, never a same-name successor (a restored container that took the name since the create); a
         # failure carries the ID (created_container_id), so its cleanup removes this container, never the successor.
         try:
+            if spec.before_create is not None and adopt_existing:
+                spec.before_create()
             if spec.storage_limit_gb:
                 covered = {
                     posixpath.normpath(mount.target)

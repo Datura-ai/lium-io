@@ -353,8 +353,9 @@ async def test_a_refusal_during_the_resume_wait_is_raised_once_dockerds_containe
     spec = _run_spec()
     spec.before_create = before_create
 
-    with pytest.raises(ContainerCreateRefused):
+    with pytest.raises(ContainerCreateRefused) as refused:
         await _client(api).run_container(spec)
+    assert refused.value.container_id == "first"
     assert api.calls == [
         "create_container",
         "inspect_container", "create_container",
