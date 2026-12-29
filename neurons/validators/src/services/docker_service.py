@@ -3541,6 +3541,14 @@ inflight_creates = _InflightCreateRegistry()
 
 # DAH-8833: a renter's pod deleted mid-pull leaves its download running this long on the node
 _KEPT_PULL = "timeout 900 /usr/bin/docker pull"
+# Ends that pull ($p) within about a second of a speed check's start on the node (VerifyX over SSH or liumd, the
+# container download probe), as the executor ends its own pre-pull, or past the limits of `_image_disk_is_low`: the
+# executor container's `/` is on Docker's disk. The pattern does not match the shell that runs it.
+_WATCH_KEPT_PULL = (
+    "while kill -0 $p && ! pgrep -f 'verifyx(_executor.py|-worker)|lium_d[l]' && df -P -B1 / | awk 'NR==2 "
+    f"{{ok = $4 >= {DPHN_CACHE_LISTING_FLOOR_GB * 1024**3} && $3*100 <= {MAX_DISK_UTILIZATION_PERCENT}*($3+$4)}} "
+    "END {exit !ok}'; do sleep 1; done; kill $p"
+)
 # the image of each node's last kept pull; in-process like inflight_creates, and the timeout ends one a restart forgets
 _kept_pulls: dict[ExecutorKey, str] = {}
 
@@ -12587,9 +12595,10 @@ class DockerService:
                     if not await _image_disk_is_low(ssh_client):
                         _kept_pulls[executor_key(payload)] = payload.docker_image
                         log = "/tmp/lium-kept-pull.log"
+                        pull = f"{_KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
                         # it has joined once it lists the layers
                         await ssh_client.run(
-                            f"nohup {_KEPT_PULL} {shlex.quote(payload.docker_image)} >{log} 2>&1 </dev/null & "
+                            f"nohup sh -c {shlex.quote(pull)} >{log} 2>&1 </dev/null & "
                             f"for i in 1 2 3 4 5 6 7 8; do sleep 1; grep -q 'fs layer' {log} && break; done"
                         )
         finally:

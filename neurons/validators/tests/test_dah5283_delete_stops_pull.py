@@ -7,11 +7,14 @@ streaming up to its 1 h deadline after the renter deleted the pod.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from payload_models.payloads import ContainerDeleteRequest, FailedContainerRequest, WorkloadKind
-from services.docker_service import DockerService, executor_key, inflight_creates
+from services.docker_service import _WATCH_KEPT_PULL, DockerService, executor_key, inflight_creates
+from services.task.checks.container_download_speed import download_speed_command
 from test_deploy_optimizations import _docker_client, _patch_happy, _payload, _run, _ssh_client
 
 
@@ -79,7 +82,7 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
     await svc._leave_pull(ssh_client, docker, payload)
 
     assert commands[-1] == "ours left"
-    assert [f"/usr/bin/docker pull {payload.docker_image} " in c for c in commands[:-1]] == [True] * kept
+    assert [f"/usr/bin/docker pull {payload.docker_image} & p=$!; while" in c for c in commands[:-1]] == [True] * kept
 
     _patch_happy(svc, monkeypatch, ssh_client)
     for image, ended in ((payload.docker_image, False), ("renter/other:1", kept)):
@@ -88,6 +91,33 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
         start = _payload(executor_id=payload.executor_id, docker_image=image)
         assert not isinstance(await _run(svc, start), FailedContainerRequest)
         assert any("pkill -f" in c and "docker pull" in c for c in commands) == ended
+
+
+@pytest.mark.parametrize(
+    ("running", "free_gb", "used_gb", "goes_on"),
+    [
+        (_WATCH_KEPT_PULL, 101, 900, True),  # its own shell is no speed check
+        ("python /root/app/src/verifyx_executor.py --seed 1", 101, 900, False),
+        ("/usr/local/bin/liumd verifyx-worker", 101, 900, False),
+        (download_speed_command(False), 101, 900, False),
+        ("sshd", 99, 100, False),
+        ("sshd", 900, 9000, False),
+    ],
+)
+def test_a_kept_download_ends_when_a_speed_check_starts_or_the_disk_is_low(tmp_path, running, free_gb, used_gb, goes_on):
+    """DAH-8833: a node stored at 150 Mbps that samples 40 beside the download would average 95, under the 100 it needs."""
+    disk = f"/dev/sda 0 {used_gb * 1024**3} {free_gb * 1024**3} 1% /"
+    for name, body in (("pgrep", 'echo "$RUNNING" | grep -qE -- "$2"'), ("df", f"echo Filesystem; echo '{disk}'")):
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+
+    done = subprocess.run(
+        ["sh", "-c", f"(sleep 0.5; echo downloaded) & p=$!; {_WATCH_KEPT_PULL}"],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "RUNNING": running},
+        capture_output=True, text=True, timeout=20,
+    )
+
+    assert done.stdout == ("downloaded\n" if goes_on else "")
 
 
 @pytest.mark.asyncio
