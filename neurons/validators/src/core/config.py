@@ -393,13 +393,12 @@ class Settings(BaseSettings):
     FIRST_PASS_VERIFYX_STORAGE_TEST_GB: int = Field(
         env="FIRST_PASS_VERIFYX_STORAGE_TEST_GB", default=1
     )
-    # The shortest VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle
-    # alike. The library sizes each speed-test direction from its transfer at the acceptance floor plus a
-    # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. The package download is not sized: all its
-    # tries share one NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
-    # (DAH-7126). A library without sizing ignores the keys and waits the full time.
+    # The VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle alike. It ends
+    # just after the library's partial reading of a running download: never set it below that, or a slow download
+    # gives no reading (DAH-8879). The package download is not sized: all its tries share one VERIFYX
+    # NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node (DAH-7126).
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(
-        env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45
+        env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=31
     )
     # `GET /version` connect timeout; twice this is its whole budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(
