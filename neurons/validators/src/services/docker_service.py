@@ -254,6 +254,7 @@ from services.rental_docker_observability import (
     run_logged_rental_docker_sdk_operation,
 )
 from services.executor_api_client import ExecutorApiClient, applies_rental_egress
+from services.executor_payload import SAME_MOUNT_NS
 from services.pod_layer_keep import (
     LAYER_START_TIMEOUT_SECONDS,
     KeptLayer,
@@ -3537,6 +3538,11 @@ class _InflightCreateRegistry:
 # In-process: a pod's create and delete are driven by the same validator event loop. Move it to
 # Redis if the two ever land in different processes.
 inflight_creates = _InflightCreateRegistry()
+
+# DAH-8833: a renter's pod deleted mid-pull leaves its download running this long on the node
+_KEPT_PULL = "timeout 900 /usr/bin/docker pull"
+# the image of each node's last kept pull; in-process like inflight_creates, and the timeout ends one a restart forgets
+_kept_pulls: dict[ExecutorKey, str] = {}
 
 
 class _CreateStepsAfterReplyRegistry:
@@ -12563,6 +12569,32 @@ class DockerService:
             await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
         return await step_task
 
+    @staticmethod
+    async def _leave_pull(
+        ssh_client: asyncssh.SSHClientConnection,
+        docker_client: RentalDockerSdkClient,
+        payload: ContainerCreateRequest,
+    ) -> None:
+        """End a deleted pod's pull but keep its download for the next start of this image on the node.
+
+        On overlay2 dockerd drops every layer of a pull, finished ones too, when its last client leaves, so a renter
+        who gives up on a slow node began at zero with each new try. A detached `docker pull` joins the download
+        before ours leaves it. It has no registry login: a private image still starts over.
+        """
+        try:
+            if payload.workload_kind != WorkloadKind.FILLER and not payload.docker_username:
+                async with asyncio.timeout(15):  # the delete waits for this
+                    if not await _image_disk_is_low(ssh_client):
+                        _kept_pulls[executor_key(payload)] = payload.docker_image
+                        log = "/tmp/lium-kept-pull.log"
+                        # it has joined once it lists the layers
+                        await ssh_client.run(
+                            f"nohup {_KEPT_PULL} {shlex.quote(payload.docker_image)} >{log} 2>&1 </dev/null & "
+                            f"for i in 1 2 3 4 5 6 7 8; do sleep 1; grep -q 'fs layer' {log} && break; done"
+                        )
+        finally:
+            await docker_client.aclose()
+
     def _explain_container_killed_during_bootstrap(
         self,
         gone: ContainerGoneBeforeExec,
@@ -13693,6 +13725,10 @@ class DockerService:
                         )
                         prev_timestamp = now_ms()
                     else:
+                        if _kept_pulls.pop(executor_key(payload), payload.docker_image) != payload.docker_image:
+                            # a download nobody waits for must not slow this one
+                            with contextlib.suppress(Exception):
+                                await ssh_client.run(f"pkill -f {SAME_MOUNT_NS} -- '^{_KEPT_PULL}'", timeout=10)
                         await self.stream_log(
                             f"Pulling docker image {payload.docker_image}",
                             "success",
@@ -13712,7 +13748,7 @@ class DockerService:
                                     call=lambda: docker_client.pull(image=payload.docker_image),
                                     image=payload.docker_image,
                                 ),
-                                on_cancel=lambda: docker_client.aclose(),
+                                on_cancel=lambda: self._leave_pull(ssh_client, docker_client, payload),
                                 settle_early_probes=settle_early_probes,
                             )
                         except _CreateCancelledByDelete:

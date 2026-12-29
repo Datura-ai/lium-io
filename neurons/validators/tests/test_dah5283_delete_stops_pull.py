@@ -10,7 +10,7 @@ import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from payload_models.payloads import ContainerDeleteRequest, FailedContainerRequest
+from payload_models.payloads import ContainerDeleteRequest, FailedContainerRequest, WorkloadKind
 from services.docker_service import DockerService, executor_key, inflight_creates
 from test_deploy_optimizations import _docker_client, _patch_happy, _payload, _run, _ssh_client
 
@@ -54,6 +54,40 @@ async def test_a_delete_mid_pull_stops_the_pull_and_closes_the_docker_client(svc
     assert pull_cancelled.is_set()
     docker.aclose.assert_awaited()
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("over", "disk_low", "kept"),
+    [
+        ({}, False, True),
+        ({}, True, False),
+        ({"docker_username": "u", "docker_password": "p"}, False, False),  # the detached pull has no login
+        ({"workload_kind": WorkloadKind.FILLER}, False, False),
+    ],
+)
+async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(svc, monkeypatch, over, disk_low, kept):
+    """DAH-8833: dockerd drops all layers of a pull its last client leaves, so each new try began at zero."""
+    payload = _payload(**over)
+    ssh_client = _ssh_client(inspect_exit=1)
+    monkeypatch.setattr("services.docker_service._image_disk_is_low", AsyncMock(return_value=disk_low))
+    docker = Mock(aclose=AsyncMock(side_effect=lambda: commands.append("ours left")))
+    commands: list[str] = []
+    run = ssh_client.run.side_effect
+    ssh_client.run.side_effect = lambda command, *a, **kw: commands.append(command) or run(command)
+
+    await svc._leave_pull(ssh_client, docker, payload)
+
+    assert commands[-1] == "ours left"
+    assert [f"/usr/bin/docker pull {payload.docker_image} " in c for c in commands[:-1]] == [True] * kept
+
+    _patch_happy(svc, monkeypatch, ssh_client)
+    for image, ended in ((payload.docker_image, False), ("renter/other:1", kept)):
+        await svc._leave_pull(ssh_client, docker, payload)
+        commands.clear()
+        start = _payload(executor_id=payload.executor_id, docker_image=image)
+        assert not isinstance(await _run(svc, start), FailedContainerRequest)
+        assert any("pkill -f" in c and "docker pull" in c for c in commands) == ended
 
 
 @pytest.mark.asyncio
