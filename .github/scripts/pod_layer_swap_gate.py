@@ -36,7 +36,7 @@ swap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(swap)
 swap.repair_program = REPAIR
 
-IMAGE, FLAT = "gate-image", "gate-flat"
+IMAGE, FLAT, VOLUMES = "gate-image", "gate-flat", "gate-volumes"
 EXECUTOR, OTHER_EXECUTOR = "gate_executor", "gate_other_executor"
 STATE = Path("/root/pod_layer_swap_gate.json")
 BOOT = "/proc/sys/kernel/random/boot_id"
@@ -279,6 +279,32 @@ def case_flattened_image():
         sh("bash", "-c", f"docker export gate_flat | docker import - {FLAT}")
         docker("rm", "gate_flat")
     whole_life(Pod(image=FLAT))
+
+
+def case_image_volumes():
+    """An image that declares VOLUME /var/lib/docker, like Docker-in-Docker ones: the renter's Docker data stays through an
+    undo, recreates and a restart, a detached Volume does not come back, and nothing is left once the pod is gone."""
+    sh("docker", "build", "-q", "-t", VOLUMES, "-", input=f"FROM {IMAGE}\nVOLUME /var/lib/docker\n")
+    before = set(docker("volume", "ls", "-q").split())
+    for runtime in ("sysbox-runc", "runc"):
+        detached = f"gate_{uuid.uuid4().hex[:8]}"
+        pod = Pod(runtime=runtime, image=VOLUMES, Binds=[f"{detached}:/mnt"]).up()
+        [data] = [m["Name"] for m in pod.info()["Mounts"] if m["Destination"] == "/var/lib/docker"]
+        s = pod.session()
+        pod.go(s)
+        pod.undo(s)
+        pod.check()
+        pod.host["Binds"] = []
+        for _ in range(3):  # from the second on the volume is a named mount of the old container
+            pod.recreate()
+            pod.check()
+            assert [(m["Name"], m["Destination"]) for m in pod.info()["Mounts"]] == [(data, "/var/lib/docker")]
+        docker("restart", "-t", "2", pod.name)
+        pod.check()
+        pod.delete()
+        assert set(docker("volume", "ls", "-q").split()) - before == {data, detached}
+        assert data in docker("volume", "ls", "-q", "--filter", "dangling=true").split()  # the node check removes it
+        docker("volume", "rm", data, detached)
 
 
 def case_encrypted_volume():

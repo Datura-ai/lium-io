@@ -111,13 +111,33 @@ def test_the_replacement_gets_the_files_and_only_then_the_name(host):
     job = go(host, "create")
     new = host.containers["bbbb"]
     assert new["Name"] == "/layer_swap_new_pod-id" and new["Image"] == "sha256:image"
-    assert new["HostConfig"] == {"Runtime": "sysbox-runc", "RestartPolicy": {"Name": "no"}, "StorageOpt": {"size": "1g"}}
+    assert new["HostConfig"] == {
+        "Runtime": "sysbox-runc", "RestartPolicy": {"Name": "no"}, "StorageOpt": {"size": "1g"}, "Binds": []}
     job.exchange()
     job.exchange()  # a repeated request must not swap them back
     job.start()
     assert job.commit() is None
     assert_pod(host, "bbbb")
     assert host.repairs == [f"{host.a}/diff"]
+
+
+def test_the_replacement_gets_the_volumes_docker_made_for_the_image_and_no_other(host):
+    docker_data, covered = "d" * 64, "c" * 64
+    host.containers["aaaa"]["Mounts"] = [
+        {"Type": "volume", "Name": docker_data, "Destination": "/var/lib/docker", "Source": "/v/docker/_data"},
+        {"Type": "volume", "Name": covered, "Destination": "/data", "Source": "/v/data/_data"},  # this recreate mounts something else there
+        {"Type": "volume", "Name": "volume_pod", "Destination": "/root"},
+        {"Type": "volume", "Name": "detached", "Destination": "/mnt"},  # the renter detaches it with this recreate
+        {"Type": "bind", "Source": "/dev/fuse", "Destination": "/dev/fuse"},
+    ]
+    host.config["HostConfig"] |= {"Binds": ["volume_pod:/root:rw"], "Mounts": [{"Type": "volume", "Target": "/data"}]}
+    inside = ["/v/docker/_data/overlay2"]  # Sysbox still gives its files their owners back after the stop
+    host.sysbox = [[], inside, [], [], [], inside]
+    go(host, "park")
+    assert host.sysbox == [inside]
+    swap.LayerSwap("pod-id").create("1.44", host.config)
+    assert host.containers["bbbb"]["HostConfig"]["Binds"] == [
+        "volume_pod:/root:rw", f"{docker_data}:/var/lib/docker:nocopy"]
 
 
 @pytest.mark.parametrize("until", STEPS)
