@@ -1929,6 +1929,13 @@ class TenantEnforcementMessages:
         category="runtime",
         impact="Proceed",
     )
+    MISSING_GPU_LINKS_CHECKED = MessageTemplate(
+        event="Containers refused for a missing GPU link started",
+        reason="MISSING_GPU_LINKS_CHECKED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
     NOT_RENTED = MessageTemplate(
         event="Executor not rented",
         reason="EXECUTOR_NOT_RENTED",

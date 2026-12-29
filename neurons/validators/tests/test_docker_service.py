@@ -3650,17 +3650,27 @@ async def test_a_guard_refused_restart_of_a_pod_that_is_down_replies_the_host_fa
     assert isinstance(result, FailedContainerRequest) and result.error_code == code
 
 
+_STALE_START = (
+    "Docker SDK start failed: 500 Server Error: error while mounting volume '': VolumeDriver.Mount: 01M6: "
+    "cannot create mount point dir '/mnt/volume_x': mkdir /mnt/volume_x: file exists"
+)
+_MISSING_GPU_LINK_ERROR = (
+    'error gathering device information while adding custom device "/dev/lium-gpu/GPU-aaa": no such file or directory'
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("repaired, starts", [("volume_x", 2), (None, 1)])
-async def test_start_existing_container_repairs_a_stale_vloopback_mountpoint_and_starts_again(
-    docker_service, monkeypatch, repaired, starts
+@pytest.mark.parametrize(
+    "error, repaired, starts", [(_STALE_START, "volume_x", 2), (_STALE_START, None, 1), (_MISSING_GPU_LINK_ERROR, None, 2)]
+)
+async def test_start_existing_container_repairs_what_a_reboot_left_and_starts_again(
+    docker_service, monkeypatch, error, repaired, starts
 ):
     # 5 Nov: a GPU reset's start of a stopped pod failed on "file exists" with no repair, so the pod stayed down
-    stale = RuntimeError(
-        "Docker SDK start failed: 500 Server Error: error while mounting volume '': VolumeDriver.Mount: 01M6: "
-        "cannot create mount point dir '/mnt/volume_x': mkdir /mnt/volume_x: file exists"
-    )
+    stale = RuntimeError(error)
     ssh_client = AsyncMock()
+    link_gpus = AsyncMock(return_value=True)
+    monkeypatch.setattr("services.docker_service.link_gpus", link_gpus)
     monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
     monkeypatch.setattr(
         "services.docker_service.asyncssh.connect", Mock(return_value=DummySSHConnectionManager(ssh_client))
@@ -3692,8 +3702,9 @@ async def test_start_existing_container_repairs_a_stale_vloopback_mountpoint_and
             miner_hotkey="miner-hotkey",
         )
 
-    if repaired:
+    if starts == 2:
         await start()
+        link_gpus.assert_awaited_once_with(ssh_client)
         docker_service._restore_mount_and_sshd_after_start.assert_awaited_once()
     else:
         with pytest.raises(RuntimeError, match="file exists"):
@@ -13537,6 +13548,20 @@ async def test_recover_pod_clears_a_leftover_cgroup_and_starts_once_more(
     assert DockerCommand.remove_stale_container_cgroup(_ORPHANED_TASK_ID) in commands
 
 
+@pytest.mark.asyncio
+async def test_recover_pod_starts_a_pod_whose_gpu_links_the_reboot_removed(docker_service, monkeypatch):
+    monkeypatch.setattr(docker_service, "_prepare_known_hosts_policy", AsyncMock(return_value=None))
+    monkeypatch.setattr("services.docker_service.require_rental_docker_ssh_host_key", Mock())
+    start_existing_container = AsyncMock()
+    monkeypatch.setattr(docker_service, "start_existing_container", start_existing_container)
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(stdout=""))
+
+    assert await _attempt_stale_mount_recovery(docker_service, _MISSING_GPU_LINK_ERROR, ssh_client) is True
+
+    start_existing_container.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "cgroup_result, expected_recovered, starts",
     [
@@ -14052,6 +14077,9 @@ async def test_a_step_that_fails_with_a_plain_error_sends_the_output_only_when_t
         private_key="encrypted",
     )
 
+    if failing_step == "jupyter_setup" and state == {"status": "running"}:
+        assert isinstance(result, ContainerCreated)  # the pod works without Jupyter (DAH-8993)
+        return
     assert isinstance(result, FailedContainerRequest)
     assert failing[failing_step][1].await_count == 1
     assert result.container_output == ("KeyError: 'renter output'" if sent else None)
