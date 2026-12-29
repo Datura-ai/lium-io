@@ -623,13 +623,16 @@ async def test_ports_held_by_our_filler_are_not_reported_as_answering(context_fa
 @pytest.mark.parametrize(
     ("declared", "advice"),
     [
-        ({}, "RENTING_PORT_RANGE is not set, so Lium tried the ports from 20000 up."),
+        ({"port_range": None}, "RENTING_PORT_RANGE is not set, so Lium tried the ports from 20000 up."),
         ({"port_range": "41000-41100"}, "Widen RENTING_PORT_RANGE"),
-        ({"port_mappings": "[[40001, 50001]]"}, "Widen RENTING_PORT_RANGE"),
+        ({"port_range": None, "port_mappings": "[[40001, 50001]]"}, "Widen RENTING_PORT_RANGE"),
     ],
 )
 async def test_a_node_without_a_port_range_is_told_to_set_one(context_factory, declared, advice):
-    ctx = context_factory(state=build_state(verified_port_count=0, specs={"verified_ports": [], **declared}))
+    ctx = context_factory(
+        executor=executor().model_copy(update=declared),
+        state=build_state(verified_port_count=0, specs={"verified_ports": []}),
+    )
 
     result = await PortCountCheck().run(ctx)
 
