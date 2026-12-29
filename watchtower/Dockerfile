@@ -14,8 +14,8 @@ COPY pyproject.toml pdm.lock* ./
 COPY --from=datura . /datura
 
 # Install PDM and dependencies
-# pdm[locked]: pdm's own dependency pins; plain pdm took hishel 2.0.0, which crashes `pdm install` (DAH-5825)
-RUN pip install --no-cache-dir "pdm[locked]" && \
+# pdm[locked]: pdm's own dependency pins; plain pdm took hishel 2.0.0, which crashes `pdm install` (DAH-5825); pinned so a new pdm release cannot change the image
+RUN pip install --no-cache-dir "pdm[locked]==2.30.0" && \
     pdm install --prod --frozen-lockfile --no-editable
 
 # Copy source code
