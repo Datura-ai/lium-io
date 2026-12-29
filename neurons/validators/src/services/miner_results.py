@@ -217,7 +217,7 @@ class MinerResults:
             # Read the incentive-layer gates off rented_data exactly as ResultHandler does, rather
             # than hardcoding them: forcing score=1.0 buys a place in the mining pool, it does not
             # exempt the node from spot-tier or Discord exclusions.
-            pay_flags = rental_pay_flags(rented_data, executor_uuid)
+            pay_flags = rental_pay_flags(rented_data, executor_uuid, payload.miner_hotkey)
             is_in_maintenance = executor_uuid in (rented_data.maintenance_executor_ids or [])
             discord_connected_ids = rented_data.provider_discord_connected_executor_ids
             provider_discord_connected = (

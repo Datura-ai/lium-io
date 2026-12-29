@@ -29,6 +29,7 @@ from ..check_schedule import CheckSchedule, Measurement
 from ..invalidation import VERIFYX_RULE
 from ..messages import VerifyXMessages as Msg, render_message, shown
 from ..pipeline import CheckResult, Context
+from .rental_owner import uuid_listed_under_another_miner
 from .rental_probe import has_standing_failure
 from .network_ema import compute_ema
 from .task_time import task_seconds_left
@@ -342,11 +343,7 @@ class VerifyXCheck:
             if result is None:
                 return self._no_task_time(ctx, {"cut_off_after_seconds": int(budget)})
 
-        prev_ema = (
-            ctx.state.rented_data.network_ema.get(ctx.executor.uuid)
-            if ctx.state.rented_data
-            else None
-        )
+        prev_ema = stored_network_ema(ctx)
 
         judged = self._judge(ctx, result, transport=transport, sizing=sizing, prev_ema=prev_ema)
         if prev_ema is None:
@@ -818,11 +815,15 @@ def verifyx_ema_hold_reason(ctx: Context, failed_check_id: str | None) -> str | 
 
 def stored_network_ema(ctx: Context) -> NetworkEMA | None:
     rented_data = ctx.state.rented_data
-    return rented_data.network_ema.get(ctx.executor.uuid) if rented_data else None
+    if not rented_data or uuid_listed_under_another_miner(ctx, rented_data):
+        return None
+    return rented_data.network_ema.get(ctx.executor.uuid)
 
 
 async def _keep_ema_copy(ctx: Context, ema: NetworkEMA | None) -> None:
     if ema is None or ema.ema_verifyx_download_speed is None:
+        return
+    if uuid_listed_under_another_miner(ctx, ctx.state.rented_data):  # the copy is that miner's node's
         return
     try:
         await ctx.services.redis.set(
@@ -833,6 +834,8 @@ async def _keep_ema_copy(ctx: Context, ema: NetworkEMA | None) -> None:
 
 
 async def _ema_copy(ctx: Context) -> NetworkEMA | None:
+    if uuid_listed_under_another_miner(ctx, ctx.state.rented_data):
+        return None
     try:
         raw = await ctx.services.redis.get(f"{VERIFYX_LAST_EMA_PREFIX}:{ctx.executor.uuid}")
         return NetworkEMA.model_validate_json(raw) if raw else None
@@ -949,7 +952,7 @@ async def _reap_stale_runs(ctx: Context) -> None:
 
 def _get_filler_only_container(ctx: Context) -> str | None:
     rented_data = ctx.state.rented_data
-    if not rented_data:
+    if not rented_data or uuid_listed_under_another_miner(ctx, rented_data):
         return None
 
     filler_container = rented_data.get_filler_container(ctx.executor.uuid)

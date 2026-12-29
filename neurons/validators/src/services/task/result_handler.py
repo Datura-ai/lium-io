@@ -31,7 +31,7 @@ from core.utils import _m, get_extra_info
 from incentive.config import BASE_GPU_MAP
 
 from .checks.container_download_speed import SPECS_KEYS, slow_download_mbps
-from .checks.rental_owner import rental_of_this_node
+from .checks.rental_owner import listed_under_another_miner, rental_of_this_node
 from .checks.verifyx import hold_verifyx_ema, verifyx_ema_hold_reason
 from .event_report_fit import fit_event_report
 from .models import JobResult
@@ -80,10 +80,13 @@ def rental_gpu_count(rented_executor: RentedExecutor | None) -> int | None:
     return sum(pod_gpu_counts)
 
 
-def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid) -> dict[str, Any]:
+def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid, miner_hotkey: str) -> dict[str, Any]:
     """The pay flags one rental list gives a node. A result and a row credited in its place (DAH-7118) both read
     them here, so a credited row's flags come from the same list as its layout."""
     uuid = str(executor_uuid)
+    if listed_under_another_miner(rented_data, uuid, miner_hotkey):
+        # these entries are the other miner's node: this one gets the flags of a node on no list
+        rented_data = RentedExecutorsResponse(executors={}, provider_discord_connected_executor_ids=[])
     is_spot = bool(rented_data and executor_uuid in rented_data.spot_executor_ids)
     connected = rented_data.provider_discord_connected_executor_ids if rented_data else None
     is_on_spot_pay_list = bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids)
@@ -255,7 +258,7 @@ class ResultHandler:
         gpu_model = reference_gpu_model(gpu_model, capacity_mb) or gpu_model
 
         rented_data = context.state.rented_data
-        pay_flags = rental_pay_flags(rented_data, executor_info.uuid)
+        pay_flags = rental_pay_flags(rented_data, executor_info.uuid, miner_info.miner_hotkey)
         is_spot = pay_flags["is_spot"]
         filler_revenue_per_gpu_hour = (
             rented_data.get_filler_revenue_per_gpu_hour(
@@ -468,11 +471,15 @@ class ResultHandler:
     @staticmethod
     def _is_filler_low_output(context: Context, executor_info: ExecutorSSHInfo) -> bool:
         """The backend reports a problem on one of the node's filler entries (DAH-7419)."""
-        return rental_pay_flags(context.state.rented_data, executor_info.uuid)["is_filler_low_output"]
+        return rental_pay_flags(context.state.rented_data, executor_info.uuid, context.miner_hotkey)[
+            "is_filler_low_output"
+        ]
 
     @staticmethod
     def _get_provider_discord_connected(context: Context) -> bool:
-        return rental_pay_flags(context.state.rented_data, context.executor.uuid)["provider_discord_connected"]
+        return rental_pay_flags(context.state.rented_data, context.executor.uuid, context.miner_hotkey)[
+            "provider_discord_connected"
+        ]
 
     async def _persist_verification_data(
         self,
