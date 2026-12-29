@@ -49,9 +49,21 @@ class FakeBackend:
         self.rented = rented
         self.reject = reject
         self.hang = False
+        self.full_reads = 0
         self.posts: list[dict] = []
 
     async def get_rented_pod_targets(self):
+        """Keyed by pod id, not by node, like the light list of the real client."""
+        return self.rented and RentedExecutorsResponse(
+            executors={
+                pod.pod_id: executor.model_copy(update={"pods": [pod]})
+                for executor in self.rented.executors.values()
+                for pod in executor.pods
+            }
+        )
+
+    async def get_rented_executors_now(self):
+        self.full_reads += 1
         return self.rented
 
     async def report_pod_ssh_reachability(self, pod_id, **fields):
@@ -108,6 +120,10 @@ class FakeRedis:
 
     async def expire(self, _key, _seconds):
         pass
+
+
+async def _no_answer():
+    return None
 
 
 def _watch(backend, probe) -> RentedPodWatch:
@@ -629,16 +645,33 @@ async def test_pods_back_after_an_outage_queue_one_check_of_their_node(first_ans
     probe.results = {"p1": PodSshResult.TIMEOUT, "p2": PodSshResult.TIMEOUT}
     await watch.tick()
     await watch.tick()
-    assert watch.redis_service.rechecks == []
+    assert (watch.redis_service.rechecks, backend.full_reads) == ([], 0)
 
-    probe.results = {"p1": first_answer, "p2": first_answer}
-    probe.retry = {"p1": PodSshResult.BANNER, "p2": PodSshResult.BANNER}
+    probe.results = {"p1": PodSshResult.BANNER, "p2": first_answer}  # p2 at once, or on the tick's long retry
+    probe.retry = {"p2": PodSshResult.BANNER}
     await watch.tick()
     await watch.tick()
     await asyncio.gather(*background_writes)
 
-    assert watch.redis_service.rechecks == [UUID]
+    assert (watch.redis_service.rechecks, backend.full_reads) == ([UUID], 1)
     assert [(r["executor_uuid"], r["reason"]) for r in watch.redis_service.records] == [(UUID, "pod_back_online")]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_back_in_a_later_tick_queues_its_node_again():
+    backend, probe = FakeBackend(_rented(p1="RUNNING", p2="RUNNING")), FakeProbe()
+    watch = await _answered(backend, probe, "p1", "p2")
+    probe.results = {"p1": PodSshResult.TIMEOUT, "p2": PodSshResult.TIMEOUT}
+    await watch.tick()
+    await watch.tick()
+
+    probe.results = {"p1": PodSshResult.BANNER, "p2": PodSshResult.REFUSED}
+    await watch.tick()
+    assert watch.redis_service.rechecks == [UUID]
+    probe.results = {"p1": PodSshResult.BANNER, "p2": PodSshResult.BANNER}
+    await watch.tick()  # the first check may have passed the mounts before p2's container was up
+
+    assert watch.redis_service.rechecks == [UUID, UUID]
 
 
 @pytest.mark.asyncio
@@ -658,19 +691,33 @@ async def test_a_single_miss_and_a_reboot_from_lium_queue_no_check():
     await watch.tick()
 
     assert _states(backend) == ["unreachable", "reachable"]
-    assert watch.redis_service.rechecks == []
+    assert (watch.redis_service.rechecks, backend.full_reads) == ([], 0)
 
 
 @pytest.mark.asyncio
-async def test_the_reachable_goes_out_when_the_check_cannot_be_queued():
+@pytest.mark.parametrize("broken", ["redis", "full list"])
+async def test_a_check_that_could_not_be_queued_goes_again_next_tick(broken):
     backend, probe = FakeBackend(_rented(p1="RUNNING")), FakeProbe()
     watch = await _answered(backend, probe, "p1")
-    watch.redis_service.down = True
     probe.results = {"p1": PodSshResult.TIMEOUT}
     await watch.tick()
     await watch.tick()
 
     probe.results = {"p1": PodSshResult.BANNER}
-    await watch.tick()
+    if broken == "redis":
+        watch.redis_service.down = True
+        await watch.tick()
+        watch.redis_service.down = False
+    else:
+        read, backend.get_rented_executors_now = backend.get_rented_executors_now, _no_answer
+        await watch.tick()
+        backend.get_rented_executors_now = read
+    assert _states(backend) == ["unreachable", "reachable"]  # the report does not wait for the queue
+    assert watch.redis_service.rechecks == []
 
-    assert _states(backend) == ["unreachable", "reachable"]
+    await watch.tick()
+    await watch.tick()
+    await asyncio.gather(*background_writes)
+
+    assert watch.redis_service.rechecks == [UUID]
+    assert len(watch.redis_service.records) == 1

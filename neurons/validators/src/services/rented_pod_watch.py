@@ -56,8 +56,8 @@ RETRY_REPORTS_RESERVE_SECONDS = 5
 # reports in flight at once, below the backend client's 10 connections per host, so a report's
 # request timeout starts when it is sent, never while it queues for a connection
 REPORT_CONCURRENCY = 5
-# a slow Redis takes at most this from the tick; the cycle's check mounts what was not queued
-RECHECK_REQUESTS_DEADLINE_SECONDS = 5
+# for the full rented list (2 to 8 s) and the requests; what does not fit goes again next tick
+RECHECK_REQUESTS_DEADLINE_SECONDS = 15
 
 
 @dataclass
@@ -93,6 +93,8 @@ class RentedPodWatch:
         self.check_requests = CheckRequestRecorder(redis_service)
         self.probe = probe
         self._pods: dict[str, _PodState] = {}
+        # pods back from an announced outage whose node's check is not queued yet
+        self._checks_owed: set[str] = set()
         self._route_missing_logged = False
         self._send_slots = asyncio.Semaphore(REPORT_CONCURRENCY)
 
@@ -167,15 +169,16 @@ class RentedPodWatch:
         )
         try:
             short = [o for o in watched if o.pod_id not in retry]
-            reports, misses, returned = self._observe(short, probed_at)
-            await self._request_rechecks(rented, returned)
+            reports, misses = self._observe(short, probed_at)
             failed = await self._send(reports)
             retried = await retrying
         finally:
             retrying.cancel()
-        late, late_misses, late_returned = self._observe(retried, probed_at)
-        await self._request_rechecks(rented, late_returned)
-        failed += await self._send(late, max(0.0, ends - loop.time()))
+        late, late_misses = self._observe(retried, probed_at)
+        late_failed, _ = await asyncio.gather(
+            self._send(late, max(0.0, ends - loop.time())), self._request_rechecks()
+        )
+        failed += late_failed
         logger.info(
             _m(
                 "[pod-watch] rented pod SSH watch tick",
@@ -192,16 +195,14 @@ class RentedPodWatch:
         )
 
     def _observe(self, observations: list[PodSshObservation], probed_at: datetime):
-        """Counts each observation into its pod's state; returns the reports owed, the misses and the
-        pods whose announced outage just ended."""
+        """Counts each observation into its pod's state; returns the reports owed and the misses."""
         reports = []  # (state, is it a reachable, report coroutine)
         misses = 0
-        returned: set[str] = set()
         for observation in observations:
             state = self._pods.setdefault(observation.pod_id, _PodState())
             if observation.result is PodSshResult.BANNER:
                 if state.announced:
-                    returned.add(observation.pod_id)
+                    self._checks_owed.add(observation.pod_id)
                 state.posted = state.posted or not state.answered
                 state.answered, state.misses, state.first_miss_at = True, 0, None
                 state.announced = False
@@ -229,25 +230,33 @@ class RentedPodWatch:
                         self._post(observation, UNREACHABLE, state.first_miss_at, probed_at),
                     )
                 )
-        return reports, misses, returned
+        return reports, misses
 
-    async def _request_rechecks(self, rented, returned: set[str]) -> None:
-        """Queues the check of each node a pod came back on, once per node."""
-        nodes = [
-            str(uuid).lower()
-            for uuid, executor in rented.executors.items()
-            if any(pod.pod_id in returned for pod in executor.pods)
-        ]
+    async def _request_rechecks(self) -> None:
+        """Queues the check of each node a pod came back on, once per node. What was not queued goes again
+        next tick. A pod back in a later tick queues its node again, also while the first check runs: that
+        check can have passed the mounts before this pod's container was up."""
+        if not self._checks_owed:
+            return
         try:
             async with asyncio.timeout(RECHECK_REQUESTS_DEADLINE_SECONDS):
-                for node in nodes:
-                    self.check_requests.open(node, CheckRequestReason.POD_BACK_ONLINE, datetime.now(UTC))
-                    await self.redis_service.request_executor_recheck(node)
+                # the watch's own list is keyed by pod (get_rented_pod_targets); only the full one names the node
+                rented = await self.backend_client.get_rented_executors_now()
+                if rented is None:
+                    return
+                for uuid, executor in rented.executors.items():
+                    back = self._checks_owed & {pod.pod_id for pod in executor.pods}
+                    if back:
+                        node, requested_at = str(uuid).lower(), datetime.now(UTC)
+                        await self.redis_service.request_executor_recheck(node)
+                        self.check_requests.open(node, CheckRequestReason.POD_BACK_ONLINE, requested_at)
+                        self._checks_owed -= back
+                self._checks_owed.clear()  # the rest are no longer rented
         except Exception as exc:  # the reports still go out
             logger.warning(
                 _m(
                     "[pod-watch] Check of a node whose pod came back not queued",
-                    extra=get_extra_info({"nodes": nodes, "error": repr(exc)}),
+                    extra=get_extra_info({"pods": sorted(self._checks_owed), "error": repr(exc)}),
                 )
             )
 
