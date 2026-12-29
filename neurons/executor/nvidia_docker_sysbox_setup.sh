@@ -1646,9 +1646,24 @@ check_nvidia_driver() {
         "${fix[@]}"
 }
 
+# another marketplace's host software can leave the toolkit in this mode; the hook reads the file at every container
+# start, so the change needs no Docker restart
+TOOLKIT_CDI_MODE='^([[:space:]]*mode[[:space:]]*=[[:space:]]*)"(jit-)?cdi"'
+
+toolkit_in_cdi_mode() { grep -qE "$TOOLKIT_CDI_MODE" "$(host_path /etc/nvidia-container-runtime/config.toml)" 2>/dev/null; }
+
+set_toolkit_mode_auto() {
+    toolkit_in_cdi_mode && sed -i -E "s/$TOOLKIT_CDI_MODE/\\1\"auto\"/" "$(host_path /etc/nvidia-container-runtime/config.toml)"
+}
+
 check_nvidia_toolkit() {
     local version
     version=$(nvidia-container-cli --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    if [ -n "$version" ] && toolkit_in_cdi_mode; then
+        pf_fix "NVIDIA container toolkit is in CDI mode — it refuses every container started with --gpus." \
+            "$(self_cmd)   # sets the toolkit back to its default, mode = \"auto\""
+        return 1
+    fi
     if [ -n "$version" ]; then
         pf_pass "NVIDIA container toolkit (nvidia-container-cli $version)."
         return 0
@@ -2281,6 +2296,11 @@ fi
 if load_iptables_modules; then
     ok "Loaded the iptables modules (ip_tables iptable_nat iptable_filter) and made them load at boot."
     PREFLIGHT_FIX=$((PREFLIGHT_FIX - 1))
+fi
+
+# before "Already working?": its GPU test starts a container with --gpus
+if set_toolkit_mode_auto; then
+    ok "Set the NVIDIA container toolkit back from CDI mode to mode = \"auto\"."
 fi
 
 # before "Already working?": a host that already runs pods needs it most, and that path exits early
