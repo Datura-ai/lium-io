@@ -13,13 +13,16 @@ from uuid import uuid4
 import pytest
 from core.miner_wave import MinerWave, WaveResults
 from payload_models.payloads import MinerJobRequestPayload
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedPod
+from protocol.vc_protocol.validator_requests import PodSshResult
+from services import pod_ssh_probe
 from services.executor_rollout import withhold_rental_change_verdicts
 from services.miner_service import MinerService
 from services.node_check_locks import CheckOwner, NodeOfMiner
 from services.redis_service import MACHINE_SPEC_CHANNEL
 from services.task.availability import RunningOutageTally
 from services.task.checks import rental_probe
+from services.task.checks.rented_pod_ssh import ConnectOutcome
 from services.task.models import JobResult
 from services.task.service import HeldReset, TaskService
 from test_express_lane import (  # noqa: F401  (job_files_root is autouse)
@@ -53,11 +56,12 @@ class _RunningCheck:
         passed: bool,
         failure_reason_code: str | None = None,
         failure_findings: tuple[str, ...] = ("EXECUTOR_UNREACHABLE",),
+        **fields: object,
     ) -> None:
         job_result = _job_result(self.executor_id, score=1.0 if passed else 0.0, job_batch_id=self.job_batch_id)
         job_result.failure_reason_code = failure_reason_code
         job_result.availability_errors = [] if passed else [{"reason_code": code} for code in failure_findings]
-        self.result.set_result(job_result)
+        self.result.set_result(job_result.model_copy(update=fields))
 
 
 @pytest.fixture
@@ -370,6 +374,7 @@ async def test_the_wave_checks_a_node_itself_after_a_recheck_that_cannot_count_f
     [row] = wave.results_by_hotkey["miner-a"]
     assert row.job_batch_id == WAVE_BATCH
     assert row.check_started_at >= recheck_ended_at  # the wait for the lock is not part of the check
+    assert await recheck.harness.redis_service.get_executor_recheck_requests() == {node}  # its own answer still comes
 
 
 @pytest.mark.asyncio
@@ -390,21 +395,104 @@ async def test_a_recheck_that_ends_after_the_wave_was_collected_is_only_publishe
     assert recheck.published() == [(EARLIER_BATCH, 1.0)]
 
 
+def _rented_by(node: str, *pod_ids: str, gpu_count: int | None = 1) -> RentedExecutorsResponse:
+    pods = [RentedPod(pod_id=pod_id, container_name=pod_id, ssh_port=40100, gpu_count=gpu_count) for pod_id in pod_ids]
+    return RentedExecutorsResponse(executors={node: _rented_executor().model_copy(update={"pods": pods})})
+
+
 @pytest.mark.asyncio
-async def test_a_rented_node_is_not_rechecked_beside_an_open_wave(stand) -> None:
+@pytest.mark.parametrize("passed", [True, False])
+async def test_a_rented_node_is_rechecked_beside_an_open_wave_and_published_at_once(
+    stand, monkeypatch, passed: bool
+) -> None:
+    node, slow_node = str(uuid4()), str(uuid4())
+    rented = _rented_by(node, "pod-1")
+    recheck = stand(node, slow_node)
+    recheck.harness.lane.backend_client.get_all_rented_executors.return_value = rented
+    recheck.service.is_rented_fleet_reachable = False
+    monkeypatch.setattr(recheck.harness.settings, "RENTED_POD_SSH_PROBE_ENABLED", True)
+    refused = ConnectOutcome(PodSshResult.REFUSED, 111)
+    monkeypatch.setattr(pod_ssh_probe, "tcp_connect_fault", AsyncMock(return_value=refused))
+    recheck.start_wave(rented)
+    recheck.service.outage_tally.rented_executor_ids = frozenset({node})
+    await recheck.until_checks_started(2)
+    checks = {check.executor_id: check for check in recheck.checks}
+    checks[node].finish(passed=not passed, is_rented=True, rental_pod_ids=["pod-1"], rented_gpu_count=1)
+    await recheck.until(lambda: not recheck.service.node_locks.is_held(node))
+
+    assert await recheck.request_recheck(node) == 1
+    await recheck.until_checks_started(3)
+    recheck.checks[2].finish(passed=passed, is_rented=True, rental_pod_ids=["pod-1"], rented_gpu_count=1)
+    await recheck.settle_express()
+    published_before_wave_end = recheck.published()
+    checks[slow_node].finish(passed=True)
+    wave = await recheck.end_wave()
+
+    assert published_before_wave_end == [(WAVE_BATCH, 1.0 if passed else 0.0)]
+    row = next(row for row in wave.results_by_hotkey["miner-a"] if row.executor_info.uuid == node)
+    assert row.is_successful is passed
+    assert [(seen.pod_id, seen.result, seen.fleet_ok) for seen in row.pod_ssh] == [
+        ("pod-1", PodSshResult.REFUSED, False)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_probe_enabled", [True, False])
+async def test_a_recheck_without_a_working_pod_ssh_probe_is_published_with_no_observations(
+    stand, monkeypatch, is_probe_enabled: bool
+) -> None:
     node = str(uuid4())
     recheck = stand(node)
-    recheck.service.wave_results.open(WAVE_BATCH, RentedExecutorsResponse(executors={node: _rented_executor()}))
+    recheck.harness.lane.backend_client.get_all_rented_executors.return_value = _rented_by(node, "pod-1")
+    monkeypatch.setattr(recheck.harness.settings, "RENTED_POD_SSH_PROBE_ENABLED", is_probe_enabled)
+    monkeypatch.setattr(pod_ssh_probe, "tcp_connect_fault", AsyncMock(side_effect=RuntimeError("no sockets left")))
+    await recheck.request_recheck(node)
+    await recheck.until_checks_started(1)
+
+    recheck.checks[0].finish(passed=True, is_rented=True)
+    await recheck.settle_express()
+
+    [call] = [
+        call
+        for call in recheck.service.spec_publisher.redis_service.publish.await_args_list
+        if call.args[0] == MACHINE_SPEC_CHANNEL
+    ]
+    assert call.args[1]["pod_ssh"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pods_at_start", "pods_now"),
+    [((), ("pod-1",)), (("pod-1",), ()), (("pod-1",), ("pod-2",))],
+    ids=["rented-since", "rental-ended", "another-pod"],
+)
+async def test_a_node_whose_rental_changed_is_rechecked_once_the_cycle_is_recorded(
+    stand, monkeypatch, pods_at_start: tuple[str, ...], pods_now: tuple[str, ...]
+) -> None:
+    node, other_node = str(uuid4()), str(uuid4())
+    recheck = stand(node, other_node)
+    monkeypatch.setattr(recheck.harness.settings, "EXPRESS_LANE_MAX_IN_FLIGHT", 1)
+    at_start = _rented_by(node, *pods_at_start) if pods_at_start else NOTHING_RENTED
+    recheck.service.wave_results.open(WAVE_BATCH, at_start)
+    recheck.harness.lane.backend_client.get_all_rented_executors.return_value = (
+        _rented_by(node, *pods_now) if pods_now else NOTHING_RENTED
+    )
 
     assert await recheck.request_recheck(node) == 0
+    assert await recheck.request_recheck(other_node) == 1  # the waiting node holds no launch slot
+    await recheck.until_checks_started(1)
+    recheck.checks[0].finish(passed=True)
+    await recheck.settle_express()
     recheck.service.wave_results.close()
     assert await recheck.harness.lane.tick() == 0  # the cycle has not recorded its nodes yet
     recheck.service.wave_results.note_cycle_recorded()
 
     assert await recheck.harness.lane.tick() == 1
-    await recheck.until_checks_started(1)
-    recheck.checks[0].finish(passed=True)
+    await recheck.until_checks_started(2)
+    assert recheck.checks[1].executor_id == node
+    recheck.checks[1].finish(passed=True, is_rented=bool(pods_now))
     await recheck.settle_express()
+    assert len(recheck.published()) == 2
 
 
 @pytest.mark.asyncio

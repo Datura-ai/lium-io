@@ -2,7 +2,7 @@
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
-from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.node_check_locks import NodeOfMiner
 from services.task.messages import CYCLE_END_READ_REASONS, PortCountMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
@@ -12,9 +12,11 @@ NODE = "0b0e6c0c-5f0e-4f5e-9d0a-2c1b7a3d4e5f"
 NODE_OF_MINER = NodeOfMiner.of("miner-a", NODE)
 EARLIER_BATCH = "2026-12-24 11:00:00"
 WAVE_BATCH = "2026-12-24 15:00:00"
-RENTED_NODE = RentedExecutor(
-    miner_hotkey="miner-a", executor_ip_address="10.0.0.5", executor_ip_port="8080", pods=[]
-)
+
+
+def _rented_node(**gpu_count_by_pod: int | None) -> RentedExecutor:
+    pods = [RentedPod(pod_id=pod, container_name=pod, gpu_count=count) for pod, count in gpu_count_by_pod.items()]
+    return RentedExecutor(miner_hotkey="miner-a", executor_ip_address="10.0.0.5", executor_ip_port="8080", pods=pods)
 
 
 def _listing(**terms: object) -> ExecutorSSHInfo:
@@ -165,14 +167,13 @@ def test_an_ordinary_node_is_not_left_to_the_wave() -> None:
 @pytest.mark.parametrize(
     "rented",
     [
-        {"executors": {NODE.upper(): RENTED_NODE}},
         {"banned_guids": ["GPU-1"]},
         {"banned_provider_guids": ["GPU-1"]},
         {"banned_hotkeys": ["miner-a"]},
         {"banned_coldkeys": ["coldkey"]},
         {"gpu_splitting_config": {NODE: 1}},
     ],
-    ids=["rented", "banned-gpu", "banned-provider-gpu", "banned-hotkey", "banned-coldkey", "splitting-changed"],
+    ids=["banned-gpu", "banned-provider-gpu", "banned-hotkey", "banned-coldkey", "splitting-changed"],
 )
 def test_a_node_the_waves_rented_list_singles_out_is_left_to_the_wave(rented: dict[str, object]) -> None:
     assert _open_wave(**rented).must_be_judged_by_wave(NODE_OF_MINER, "coldkey", _result(1))
@@ -225,4 +226,45 @@ def test_a_fabric_host_is_known_in_the_next_wave_before_its_check() -> None:
 
     wave_results.open(WAVE_BATCH, RentedExecutorsResponse(executors={}))
 
-    assert wave_results.is_rented_or_fabric_host(NODE)
+    assert wave_results.is_fabric_host(NODE)
+
+
+@pytest.mark.parametrize(
+    ("rental_now", "has_changed"),
+    [
+        (_rented_node(pod_1=2), False),
+        (_rented_node(pod_1=4), True),
+        (_rented_node(pod_1=None), True),
+        (_rented_node(pod_2=2), True),
+        (None, True),
+    ],
+    ids=["same", "more-gpus", "unknown-gpus", "another-pod", "rental-ended"],
+)
+def test_a_rental_is_the_same_only_with_the_same_pods_and_gpu_count(
+    rental_now: RentedExecutor | None, has_changed: bool
+) -> None:
+    wave_results = _open_wave(executors={NODE.upper(): _rented_node(pod_1=2)})
+    rented_now = RentedExecutorsResponse(executors={NODE: rental_now} if rental_now else {})
+
+    assert wave_results.has_rental_changed_since_start(NODE, rented_now) is has_changed
+    wave_results.note_cycle_recorded()
+    assert not wave_results.has_rental_changed_since_start(NODE, rented_now)
+
+
+@pytest.mark.parametrize(
+    ("at_start", "rental_the_check_read", "is_another"),
+    [
+        ({}, {"is_rented": False, "rental_pod_ids": []}, False),
+        ({}, {"is_rented": True, "rental_pod_ids": ["pod_1"], "rented_gpu_count": 2}, True),
+        ({"pod_1": 2}, {"is_rented": True, "rental_pod_ids": ["pod_1"], "rented_gpu_count": 2}, False),
+        ({"pod_1": 2}, {"is_rented": True, "rental_pod_ids": ["pod_1"], "rented_gpu_count": 4}, True),
+        ({"pod_1": 2}, {"is_rented": True, "rental_pod_ids": None}, False),
+    ],
+    ids=["free", "rented-during-the-check", "same", "more-gpus", "manual-rental"],
+)
+def test_a_pass_that_read_another_rental_than_the_cycles_is_told_apart(
+    at_start: dict[str, int], rental_the_check_read: dict[str, object], is_another: bool
+) -> None:
+    wave_results = _open_wave(executors={NODE: _rented_node(**at_start)} if at_start else {})
+
+    assert wave_results.has_passed_under_another_rental(NODE, _result(1, **rental_the_check_read)) is is_another

@@ -123,6 +123,8 @@ class MinerService:
         # DAH-8886: one check of a node at a time, the wave's or the express lane's
         self.node_locks = NodeCheckLocks()
         self.wave_results = WaveNodeResults(self.spec_publisher.published_gpu_uuids)
+        # whether the last cycle's probe of all rented pods ruled out our own outage
+        self.is_rented_fleet_reachable = True
         # the checks stopped at their limit that still clean up (release_node_check)
         self.cleaning_up: dict[NodeOfMiner, asyncio.Task] = {}
         # miner hotkey -> job_batch_id of the wave that has not received that miner's executor

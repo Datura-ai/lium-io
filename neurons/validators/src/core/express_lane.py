@@ -33,6 +33,7 @@ import bittensor
 from clients.validator_portal_api import PortalExecutor, ValidatorPortalAPI, start_owner_hotkeys_read
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.validator_requests import PodSshObservation
 from services.check_requests import (
     UNANSWERED_AFTER,
     CheckRequestReason,
@@ -44,6 +45,7 @@ from services.executor_rollout import RENTAL_CHANGE_REASONS, RolloutWindow, roll
 from services.machine_spec_publisher import MINER_ANSWER_REASON_CODES
 from services.miner_service import MinerService
 from services.node_check_locks import CheckOwner, NodeCheckLease, NodeOfMiner
+from services.pod_ssh_probe import probe_rented_pods
 from services.redis_service import EXPRESS_REDIS_SLOT, GPU_HOLDER_RELEASE_SECONDS
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
@@ -94,7 +96,7 @@ SELF_HOSTED_LIST_CONCURRENCY = 8
 SELF_HOSTED_LIST_FAILURE_BACKOFF_SECONDS = 600
 # job_batch_id format the backend parses into the prod_executors row's time.
 JOB_BATCH_ID_FORMAT = "%Y-%m-%d %H:%M:%S"
-# DAH-5716: a requested recheck of a rented node or a RoCE/EFA host runs only between two waves. The next
+# DAH-5716: a requested recheck of a RoCE/EFA host runs only between two waves. The next
 # cycle starts no earlier than BLOCKS_FOR_JOB blocks after this one; such a recheck starts only with at least
 # RECHECK_MIN_SECONDS left, and is cut off RECHECK_MARGIN_SECONDS before that start.
 SECONDS_PER_BLOCK = 12
@@ -166,8 +168,10 @@ class _Pending:
     failed_runs: int = 0
     # Runs whose validator session closed during the port check (no verdict).
     lost_sessions: int = 0
-    # DAH-5716: set for a recheck of a rented node or a RoCE/EFA host; monotonic end of its run.
+    # DAH-5716: set for a recheck of a RoCE/EFA host; monotonic end of its run.
     recheck_deadline: float | None = None
+    # DAH-8886: the cycle that started with another rental of the node; its recheck runs once that cycle is recorded
+    waits_for_cycle: str | None = None
     # neither a cycle nor this wave has checked the executor: its run is right-sized and never counts for the wave
     is_first_pass: bool = True
     # the lock its running check holds
@@ -489,12 +493,10 @@ class ExpressLane:
     def _is_checked_by_wave(self, pending: _Pending) -> bool:
         return self.miner_service.wave_results.has_check(NodeOfMiner.of(pending.miner_hotkey, pending.executor.id))
 
-    def _recheck_must_wait(
-        self, executor_id: str, inputs: CycleInputs, rented_data: RentedExecutorsResponse | None = None
-    ) -> bool:
-        # a rented node or a RoCE/EFA host, outside the gap between a recorded cycle and the next wave
+    def _recheck_must_wait(self, executor_id: str, inputs: CycleInputs) -> bool:
+        # a RoCE/EFA host, outside the gap between a recorded cycle and the next wave
         wave_results = self.miner_service.wave_results
-        return wave_results.is_rented_or_fabric_host(executor_id, rented_data) and (
+        return wave_results.is_fabric_host(executor_id) and (
             not wave_results.is_cycle_recorded or _recheck_deadline(inputs) - time.monotonic() < RECHECK_MIN_SECONDS
         )
 
@@ -552,6 +554,8 @@ class ExpressLane:
                 if node_locks.is_held(executor.id) or pending.not_before > now:
                     continue
                 if executor.id in validated and self._recheck_must_wait(executor.id, inputs):
+                    continue
+                if wave_results.is_unrecorded_cycle(pending.waits_for_cycle):
                     continue
                 # The wave has not received this miner's list yet (a cycle started seconds ago):
                 # wait a tick, no attempt spent. See MinerService.miners_awaiting_wave_list.
@@ -626,12 +630,16 @@ class ExpressLane:
             return 0
 
         launched = 0
+        wave_results = self.miner_service.wave_results
         for pending in chosen:
             if node_locks.is_held(pending.executor.id):
                 # The wave took it during the awaits above; asked again once the wave's check of it ends.
                 continue
             is_validated_recheck = pending.requested and not pending.is_first_pass
-            if is_validated_recheck and self._recheck_must_wait(pending.executor.id, inputs, rented_data):
+            if is_validated_recheck and self._recheck_must_wait(pending.executor.id, inputs):
+                continue
+            if is_validated_recheck and wave_results.has_rental_changed_since_start(pending.executor.id, rented_data):
+                pending.waits_for_cycle = wave_results.job_batch_id
                 continue
             if pending.miner_hotkey in self.miner_service.miners_awaiting_wave_list:
                 # A cycle started during the awaits above and its wave has not listed this miner.
@@ -643,8 +651,7 @@ class ExpressLane:
                 continue
             pending.recheck_deadline = (
                 _recheck_deadline(inputs)
-                if is_validated_recheck
-                and self.miner_service.wave_results.is_rented_or_fabric_host(pending.executor.id, rented_data)
+                if is_validated_recheck and wave_results.is_fabric_host(pending.executor.id)
                 else None
             )
             pending.lease = node_locks.take(
@@ -749,8 +756,9 @@ class ExpressLane:
                 # published under the cycle's id; the backend reads this against a maintenance window's end
                 result.check_started_at = check_started_at
                 result.run_id = lease.run_id
+                result.pod_ssh = await self._probe_pod_ssh(executor_id, rented_data, payload.job_batch_id)
             record_run(_run_outcome(results[0]), results[0].failure_reason_code)
-            await self._publish(pending, miner, results, extra, started)
+            await self._publish(pending, miner, results, rented_data, extra, started)
         except Exception as exc:
             pending.attempts = attempt
             record_run(ExpressRunOutcome.ERROR, type(exc).__name__)
@@ -779,6 +787,7 @@ class ExpressLane:
         pending: _Pending,
         miner: bittensor.NeuronInfo,
         results: list[JobResult],
+        rented_data: RentedExecutorsResponse,
         extra: dict[str, object],
         started: float,
     ) -> None:
@@ -859,6 +868,11 @@ class ExpressLane:
         counts_for_open_wave = False
         waits_for_cycle_end = False
         if not pending.is_first_pass:
+            if wave_results.has_rental_changed_since_start(
+                executor_id, rented_data
+            ) or wave_results.has_passed_under_another_rental(executor_id, result):
+                await self._keep_recheck_until_cycle_is_recorded(pending, result, miner.hotkey)
+                return
             if wave_results.must_be_judged_by_wave(node, miner.coldkey, result):
                 await self._leave_to_wave(pending, result, miner.hotkey)
                 return
@@ -948,7 +962,7 @@ class ExpressLane:
     async def _may_publish_failure_early(self, node: NodeOfMiner, failed: JobResult) -> bool:
         # one held here is in the wave's results, for the cycle's report
         tally = self.miner_service.outage_tally
-        is_trusted = tally is not None and bool(tally.add([failed], node.miner_hotkey))
+        is_trusted = tally is not None and bool(tally.add([failed], node.miner_hotkey, include_rented=True))
         if not failed.availability_errors:
             if tally is not None and failed.failure_reason_code in RENTAL_CHANGE_REASONS:
                 # it replaces the wave's early report of the node, and the cycle end may still withhold its score
@@ -965,6 +979,49 @@ class ExpressLane:
         if may_publish:
             tally.published_early.add(node)
         return may_publish
+
+    async def _probe_pod_ssh(
+        self, executor_id: str, rented_data: RentedExecutorsResponse, job_batch_id: str
+    ) -> list[PodSshObservation] | None:
+        # the node's own pods; billing reads a rented node's report together with their answers
+        if not settings.RENTED_POD_SSH_PROBE_ENABLED:
+            return None
+        rental_of_node = {
+            rented_id: rental
+            for rented_id, rental in rented_data.executors.items()
+            if rented_id.lower() == executor_id.lower()
+        }
+        try:
+            observations = await probe_rented_pods(
+                rented_data.model_copy(update={"executors": rental_of_node}),
+                timeout=settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS,
+                concurrency=settings.RENTED_POD_SSH_PROBE_CONCURRENCY,
+                job_batch_id=job_batch_id,
+                fleet_ok=self.miner_service.is_rented_fleet_reachable,
+            )
+        except Exception as exc:
+            logger.error(
+                _m(
+                    "[express] Pod SSH probe failed; the report carries no observations",
+                    extra=get_extra_info({"executor_uuid": executor_id, "error": repr(exc)}),
+                ),
+                exc_info=True,
+            )
+            return None
+        return observations.get(executor_id.lower())
+
+    async def _keep_recheck_until_cycle_is_recorded(
+        self, pending: _Pending, result: JobResult, miner_hotkey: str
+    ) -> None:
+        # the cycle started with another rental of the node, so this verdict cannot stand for the cycle's own
+        await self.miner_service.spec_publisher.publish_pod_states(result, miner_hotkey)
+        pending.waits_for_cycle = self.miner_service.wave_results.job_batch_id
+        logger.info(
+            _m(
+                "[express] Recheck runs again once the cycle is recorded: the node's rental changed",
+                extra=get_extra_info({"executor_uuid": pending.executor.id, "miner_hotkey": miner_hotkey}),
+            )
+        )
 
     async def _leave_to_wave(self, pending: _Pending, result: JobResult, miner_hotkey: str) -> None:
         # the wave that is open now or the next one judges the node; only its pods' states go out
