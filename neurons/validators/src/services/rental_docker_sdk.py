@@ -1535,8 +1535,10 @@ class RentalDockerSdkClient:
                     posixpath.normpath(mount.target)
                     for mount in (*spec.volumes, *spec.driver_volumes, *spec.cached_model)
                 }
-                mounts = self._api_client.inspect_container(container_id or spec.name).get("Mounts") or ()
-                volumes = {mount["Destination"] for mount in mounts if mount.get("Type") == "volume"}
+                info = self._api_client.inspect_container(container_id or spec.name)
+                # a reboot's helper binds the old container's own volumes to this one, with the renter's data (DAH-9207)
+                covered |= {bind.split(":")[1] for bind in (info.get("HostConfig") or {}).get("Binds") or ()}
+                volumes = {mount["Destination"] for mount in info.get("Mounts") or () if mount.get("Type") == "volume"}
                 if uncovered := sorted(volumes - covered):
                     from docker.utils import version_gte
 

@@ -753,9 +753,11 @@ async def test_a_capped_pod_never_starts_with_an_image_volume_outside_its_own_vo
     api_client.api_version = "1.45"
     api_client.container_states = [
         {
+            "HostConfig": {"Binds": ["ws:/root/:rw", f"{'1' * 64}:/var/lib/docker:nocopy"]},
             "Mounts": [
                 {"Type": "volume", "Name": "ws", "Destination": "/root"},
                 {"Type": "volume", "Name": "0" * 64, "Destination": "/data"},
+                {"Type": "volume", "Name": "1" * 64, "Destination": "/var/lib/docker"},  # kept through a reboot
                 {"Type": "volume", "Name": "dphn_cache_hf_x", "Destination": "/lium/model/a"},
                 {"Type": "bind", "Source": "/run/x", "Destination": "/run/x"},
             ]
