@@ -848,8 +848,8 @@ class GpuFingerprintMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Ensure every GPU of the node stays attached and visible. A node that comes back with the same "
-        "number of GPUs, all of them other cards, is verified again on its own.",
+        remediation="Put in as many cards of the same model as before, the old ones or others: the node is verified again "
+        "and keeps its ID. To list another number of GPUs, remove the node and add it again.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
     # scores again on the first cycle that shows the full set.
