@@ -1,6 +1,7 @@
 """A rented pod whose own container holds fewer GPU device nodes than it rents is a GPU drop, while the host's scrape
 lists every card (dogfood 2 Dec 2026: nvidia-smi in the pod listed 0 GPUs through 8 rented cycles that passed)."""
 
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -191,6 +192,33 @@ async def test_a_card_back_after_an_unanswered_report_ends_its_loss_at_the_read_
     for post in (back, retry):
         assert post["missing_uuids"] == UUIDS[:1] and post["first_seen_at"] == both["first_seen_at"]
         assert both["observed_at"] < before <= post["observed_at"] == back["observed_at"] <= after
+
+
+@pytest.mark.asyncio
+async def test_seven_of_eight_cards_back_in_one_read_end_their_loss_there_and_the_eighth_goes_on(context_factory):
+    given = f"[{{\"DeviceIDs\":{json.dumps(UUIDS)}}}]"
+    none_left = FakeSSH(f"container_pod1|0||{given}\n")
+    seven_back = FakeSSH(f"container_pod1|7|{' '.join(UUIDS[1:])}|{given}\n")
+    services = _services(None)
+    report = services.backend.report_rented_gpu_drop
+    for _ in range(2):
+        await _cycle(context_factory, services, none_left)
+    lost = report.await_args.kwargs
+    assert (lost["visible_gpu_count"], lost["missing_uuids"]) == (0, sorted(UUIDS))
+
+    before = datetime.now(UTC).isoformat()
+    await _cycle(context_factory, services, seven_back)
+    back = report.await_args.kwargs
+    after = datetime.now(UTC).isoformat()
+    await _cycle(context_factory, services, seven_back)
+    retry = report.await_args.kwargs
+
+    # the backend counts eight cards from `first_seen_at` and one from the read that shows seven back
+    assert report.await_count == 3
+    for post in (back, retry):
+        assert (post["visible_gpu_count"], post["missing_uuids"]) == (7, UUIDS[:1])
+        assert post["first_seen_at"] == lost["first_seen_at"] == lost["observed_at"]
+        assert before <= post["observed_at"] == back["observed_at"] <= after
 
 
 @pytest.mark.asyncio
