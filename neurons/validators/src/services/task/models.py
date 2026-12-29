@@ -133,6 +133,7 @@ class JobResult(IncentiveFields):
     # When this node check started, set by the run every check goes through (wave, rerun, express lane): the backend
     # dates the check's look by it, not by job_batch_id.
     check_started_at: datetime | None = None
+    check_finished_at: datetime | None = Field(default=None, exclude=True)
     gpu_model: str | None = None
     gpu_count: int = 0
     sysbox_runtime: bool = False

@@ -191,6 +191,7 @@ sudo apt update
 sudo apt install --install-recommends linux-generic-hwe-22.04
 sudo reboot
 ```
+On NVIDIA's own kernel (`uname -r` ends in `-nvidia`, as on DGX OS 6) install `linux-nvidia-hwe-22.04` instead. The setup script below prints the right command, including the driver's modules where they came prebuilt.
 
 Installation of sysbox (as root; `sudo ./nvidia_docker_sysbox_setup.sh --check` only runs the host checks)
 ```shell
@@ -199,7 +200,25 @@ sudo ./nvidia_docker_sysbox_setup.sh
 
 The installer also gives `sysbox-fs` and `sysbox-mgr` 90 s to start and restarts them on failure (`/etc/systemd/system/<service>.service.d/lium-restart.conf`), so a slow boot no longer leaves Sysbox down. On a node set up before this, run the installer again; adding these files restarts no service. If Sysbox is down after a reboot, run `sudo systemctl restart sysbox`.
 
-The installer also installs `lium-sysbox-layer-reset.service`: after a power loss or hard reset it gives each pod's files back to the pod before Docker starts, so sudo and apt keep working inside rented pods. Validators will install it on Sysbox nodes that lack it or run an older one, while no pod is rented on them (not released yet); to install it now, run `sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset`. It only writes the unit and a Docker drop-in: it runs no reset and restarts nothing, so running pods are not touched. It needs `/usr/bin/python3` on the host. Docker starts after the reset whether it worked or not, and a reset gets 15 minutes at most, so it never keeps Docker or the executor down. To take it out, run `sudo ./nvidia_docker_sysbox_setup.sh --remove-layer-reset`: it disables and removes the unit and Docker's drop-in, and restarts nothing. On the next boot, the reset retries. It resumes from its saved position only if the container has not started since and the saved position still matches; otherwise it walks that pod's files again from the start. If one was cut off while it restored a file's setuid bit or capability, removal answers `layer_reset_failed recovery_needed` and keeps the program, with the unit disabled: stop Docker, run `sudo python3 -I /usr/local/sbin/lium-sysbox-layer-reset --replay-only` to restore them, start Docker, then run the removal again.
+The installer also installs `lium-sysbox-layer-reset.service`: after a power loss or hard reset it gives each pod's files back to the pod before Docker starts, so sudo and apt keep working inside rented pods. Validators will install it on Sysbox nodes that lack it or run an older one, while no pod is rented on them (not released yet); to install it now, run `sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset`. It only writes the unit and a Docker drop-in: it runs no reset and restarts nothing, so running pods are not touched. It needs `/usr/bin/python3` on the host. Docker starts after the reset whether it worked or not, and a reset gets 15 minutes at most, so it never keeps Docker or the executor down. If Docker's data-root is not `/var/lib/docker`, the same step links `/var/lib/docker/containers` to `<data-root>/containers`: without it a quick restart of a pod can delete its inner Docker, k3s and BuildKit data. A `/var/lib/docker/containers` folder with old containers in it is left as it is and the step answers `layer_reset_failed containers-link`; move the folder away and run the step again. To move Docker's data-root, see the steps below. To take the service out, run `sudo ./nvidia_docker_sysbox_setup.sh --remove-layer-reset`: it disables and removes the unit and Docker's drop-in, leaves the containers link in place, and restarts nothing. On the next boot, the reset retries. It resumes from its saved position only if the container has not started since and the saved position still matches; otherwise it walks that pod's files again from the start. If one was cut off while it restored a file's setuid bit or capability, removal answers `layer_reset_failed recovery_needed` and keeps the program, with the unit disabled: stop Docker, run `sudo python3 -I /usr/local/sbin/lium-sysbox-layer-reset --replay-only` to restore them, start Docker, then run the removal again.
+
+**Moving Docker's data-root:** do it while no pod is rented. Do not do it while `docker plugin ls` shows a `vloopback` plugin, ask support first: the plugin keeps the disks of rentals under the old path, and a pod with such a disk does not start after the move. The steps below also keep a pod that is still on the node. Sysbox remembers each pod's old folder until it is restarted: without that step the pod does not start again after its next stop.
+```shell
+new=/data/docker   # the new folder
+running=$(docker ps -q)
+docker stop $running
+docker ps   # must list nothing: with live-restore a container runs on while Docker is stopped
+sudo systemctl stop docker.socket docker
+sudo systemctl restart sysbox
+# back to /var/lib/docker: first remove the link /var/lib/docker/containers
+# copy the folder, rename the old one, set the new "data-root" in /etc/docker/daemon.json
+# the containers link before Docker starts, so that no container can start on the old folder:
+[ "$new" = /var/lib/docker ] || { sudo mkdir -p /var/lib/docker && sudo ln -sfT "$new/containers" /var/lib/docker/containers; }
+# if this line starts nothing, the link is not right: rename the old folder and go back to the line above
+sudo test /var/lib/docker/containers -ef "$new/containers" && sudo systemctl start docker
+sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset   # writes the new folder into the boot reset
+docker start $running
+```
 
 Verify sysbox is working correctly with gpu
 ```shell
@@ -249,7 +268,7 @@ Causes the installer names:
 - **`error setting up ID-mapped mount on path /…` (an absolute path) from the volume test**: Sysbox mounts volumes through ID-mapped mounts, and the filesystem under Docker's data-root does not support them. Put the data-root on ext4 or XFS ([Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)), then run the installer again.
 - **`docker plugin install` fails**: the host cannot pull `ashald/docker-volume-loopback` from Docker Hub. Check the host's proxy or DNS, then run the installer again.
 
-Validator releases after this change also run the test in the machine scrape, on nodes whose Docker accepts `--storage-opt` (a node without it is rented without a disk limit and is not tested); a validator on an earlier release does not run it. The scrape checks the plugin, `Mountpoint`, and a volume mounted into a container under the runtime this node's rentals get (Sysbox when the scrape's Sysbox GPU test passes, Docker's default runtime otherwise). They only read the plugin, never install or change it, and remove their test container and volume (`lium_storage_check_*`) when the test ends.
+Validator releases after this change also run the test in the machine scrape, on nodes whose Docker accepts `--storage-opt` (a node without it is rented without a container disk limit and is not tested); a validator on an earlier release does not run it. The scrape checks the plugin, `Mountpoint`, and a volume mounted into a container under the runtime this node's rentals get (Sysbox when the scrape's Sysbox GPU test passes, Docker's default runtime otherwise). They only read the plugin, never install or change it, and remove their test container and volume (`lium_storage_check_*`) when the test ends.
 
 ### Docker data-root on a loop image
 

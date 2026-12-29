@@ -3,14 +3,15 @@
 from dataclasses import dataclass
 
 from datura.requests.miner_requests import ExecutorSSHInfo
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.efa_link_probe import has_live_efa_port
-from services.executor_rollout import _HELD_REASONS, _PORT_CHECK_DEFERRED, _carried_row
+from services.executor_rollout import _HELD_REASONS, _PORT_CHECK_DEFERRED, _carried_row, rental_pod_ids
 from services.node_check_locks import CheckOwner, NodeOfMiner
 from services.redis_service import gpu_uuid_key
 from services.roce_link_probe import roce_fabric_host_of
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
+from services.task.result_handler import rental_gpu_count
 
 REASONS_WITHOUT_A_VERDICT = frozenset({*_HELD_REASONS, _PORT_CHECK_DEFERRED, VALIDATOR_REDIS_UNAVAILABLE})
 LISTING_TERMS = (
@@ -50,6 +51,11 @@ def _is_banned(node: NodeOfMiner, coldkey: str | None, result: JobResult, rented
     return not banned_gpu_uuids.isdisjoint(gpu_uuids) or rented.is_provider_banned(
         miner_hotkey=node.miner_hotkey, miner_coldkey=coldkey, executor_uuid=node.executor_id
     )
+
+
+def rental_of_node(executor_id: str, rented: RentedExecutorsResponse) -> RentedExecutor | None:
+    executor_id = executor_id.lower()
+    return next((rental for rented_id, rental in rented.executors.items() if rented_id.lower() == executor_id), None)
 
 
 @dataclass(frozen=True)
@@ -106,10 +112,29 @@ class WaveNodeResults:
             or not self.must_be_judged_by_wave(node, check.miner_coldkey, check.result)
         }
 
-    def is_rented_or_fabric_host(self, executor_id: str, rented: RentedExecutorsResponse | None = None) -> bool:
-        executor_id = executor_id.lower()
-        return executor_id in self._roce_or_efa_executor_ids or any(
-            executor_id == rented_id.lower() for rented_id in (rented or self._rented_at_start).executors
+    def is_fabric_host(self, executor_id: str) -> bool:
+        return executor_id.lower() in self._roce_or_efa_executor_ids
+
+    def is_unrecorded_cycle(self, job_batch_id: str | None) -> bool:
+        return not self.is_cycle_recorded and job_batch_id == self.job_batch_id
+
+    def has_rental_changed_since_start(self, executor_id: str, rented_now: RentedExecutorsResponse) -> bool:
+        # the unrecorded cycle pays by the pods, and the GPUs they hold, of its own rented list
+        if self.is_cycle_recorded:
+            return False
+        at_start, now = rental_of_node(executor_id, self._rented_at_start), rental_of_node(executor_id, rented_now)
+        return (rental_pod_ids(at_start), rental_gpu_count(at_start)) != (rental_pod_ids(now), rental_gpu_count(now))
+
+    def was_checked_under_another_rental(self, executor_id: str, result: JobResult) -> bool:
+        # a check can read the rentals again before it ends; a failure built before it knew any has no pod ids
+        if self.is_cycle_recorded:
+            return False
+        at_start = rental_of_node(executor_id, self._rented_at_start)
+        if result.is_successful and bool(result.is_rented) != (at_start is not None):
+            return True
+        return result.rental_pod_ids is not None and (
+            frozenset(result.rental_pod_ids) != rental_pod_ids(at_start)
+            or result.rented_gpu_count != rental_gpu_count(at_start)
         )
 
     def must_be_judged_by_wave(self, node: NodeOfMiner, miner_coldkey: str | None, result: JobResult) -> bool:
@@ -124,9 +149,8 @@ class WaveNodeResults:
         listings = self._listings.get(node.executor_id, {})
         listing = listings.get(node.miner_hotkey)
         return (
-            result.is_rented
-            or _is_roce_or_efa_host(result)
-            or self.is_rented_or_fabric_host(node.executor_id)
+            _is_roce_or_efa_host(result)
+            or self.is_fabric_host(node.executor_id)
             or _is_banned(node, miner_coldkey, result, rented)
             or (
                 bool(result.is_successful)

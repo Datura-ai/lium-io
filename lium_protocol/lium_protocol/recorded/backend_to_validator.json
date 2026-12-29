@@ -115,6 +115,10 @@
         "ships_sshd": true,
         "gpu_power_limits": null,
         "cache_volumes": null,
+        "cached_model": {
+          "volume": "dphn_cache_hf_org-model-0a1b2c3d",
+          "repo": "Org/Model-1"
+        },
         "whole_host": true
       }
     },

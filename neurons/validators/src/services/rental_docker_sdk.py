@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -425,6 +425,14 @@ class DriverVolumeMount:
 
 
 @dataclass(slots=True)
+class VolumeFileMount:
+    """One file of a named volume, read-only; dockerd resolves it inside the volume (Docker 26 or newer)."""
+    source: str
+    target: str
+    subpath: str
+
+
+@dataclass(slots=True)
 class DeviceMount:
     path_on_host: str
     path_in_container: str | None = None
@@ -461,9 +469,12 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    cached_model: list[VolumeFileMount] = field(default_factory=list)
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
+    # JSON of a seccomp profile; None keeps the daemon's default. Not in the repr: it is 12 KB
+    seccomp_profile: str | None = field(default=None, repr=False)
     sysctls: dict[str, str] = field(default_factory=dict)
     ulimits: tuple[ContainerUlimit, ...] = ()
     devices: tuple[DeviceMount, ...] = ()
@@ -2348,19 +2359,22 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _mounts(spec.driver_volumes, spec.cached_model),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
+        "security_opt": [f"seccomp={spec.seccomp_profile}"] if spec.seccomp_profile else None,
         "sysctls": spec.sysctls or None,
         "ulimits": _ulimits(spec.ulimits),
         "devices": _devices(spec.devices),
         "device_requests": _device_requests(spec.device_requests),
         "nano_cpus": spec.cpu_count * 1_000_000_000 if spec.cpu_count else None,
         "mem_limit": f"{spec.memory_gb}g" if spec.memory_gb else None,
-        # Docker refuses --memory-swap without --memory
+        # Docker refuses --memory-swap without --memory. The byte on top: at exactly 0 swap, runc and sysbox-runc leave
+        # MemorySwapMax off the systemd unit, so a daemon-reload on the host lifts the limit
+        # (opencontainers/cgroups#74); 1 byte is kept on the unit and the kernel rounds it down to 0.
         "memswap_limit": (
-            f"{spec.memory_swap_gb}g" if spec.memory_gb and spec.memory_swap_gb else None
+            spec.memory_swap_gb * 1024**3 + 1 if spec.memory_gb and spec.memory_swap_gb else None
         ),
         "oom_score_adj": spec.oom_score_adj,
         "pids_limit": spec.pids_limit if spec.pids_limit else None,
@@ -2462,14 +2476,17 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
+def _mounts(volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]) -> list | None:
+    if not volumes and not files:
         return None
     from docker.types import DriverConfig, Mount
 
     return [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
         for volume in volumes
+    ] + [
+        Mount(target=file.target, source=file.source, read_only=True, no_copy=True, subpath=file.subpath)
+        for file in files
     ]
 
 

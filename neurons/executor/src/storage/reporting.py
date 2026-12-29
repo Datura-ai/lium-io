@@ -18,6 +18,13 @@ RETRY_BACKOFF_CAP_SECONDS = 60.0
 # Queued log lines stay well under the WAF's 64 KB body limit, leaving room for the rest of the payload.
 PENDING_LOGS_MAX_BYTES = 32_000
 
+# a restore item the live workload removed mid-restore; anything else (ENOSPC, permission, repository) stays FAILED
+VANISHED_FILE = re.compile(
+    r"^(open|lstat|mkdir|rename|remove|chmod|l?chown|utimes?|symlink|link|xattr\.\w+|failed to restore timestamp of)\b"
+    r".*: no such file or directory$"
+)
+ERRORS_SUMMARY = re.compile(r"^Fatal: (There were )?\d+ errors?\.?$")
+
 
 class ReportingLeaseExpired(RuntimeError):
     pass
@@ -96,6 +103,7 @@ class StorageEventReporter:
         if event_type == "rerun":
             self._restic_failure_detail = self._diagnostic_detail = self._restore_counts = None
             self._failed_items = {}
+            self._state = ProgressState(stage=self._state.stage)
             return
         if event_type == "heartbeat":
             self._put(self._progress_payload(status="IN_PROGRESS"), terminal=False)
@@ -171,20 +179,19 @@ class StorageEventReporter:
         )
 
     def _remember_restic_error(self, event: Mapping[str, object]) -> None:
-        if self._restic_failure_detail is not None:
-            return
-        message_type = event.get("message_type")
-        if message_type not in ("error", "exit_error"):
+        """the first error that is not a file the workload removed: those alone fail no restore"""
+        if event.get("message_type") not in ("error", "exit_error"):
             return
         error = event.get("error")
-        if isinstance(error, Mapping):
-            message = _optional_string(error.get("message"))
-            if message:
-                self._restic_failure_detail = message[:2000]
-                return
-        message = _optional_string(event.get("message"))
-        if message:
-            self._restic_failure_detail = message[:2000]
+        message = _optional_string(error.get("message")) if isinstance(error, Mapping) else None
+        message = message or _optional_string(event.get("message"))
+        if not message:
+            return
+        kept = self._restic_failure_detail
+        if kept is None or (
+            VANISHED_FILE.match(kept) and not VANISHED_FILE.match(message) and not ERRORS_SUMMARY.match(message)
+        ):
+            self._restic_failure_detail = message
 
     def _remember_restore_counts(self, event: Mapping[str, object]) -> None:
         if self._spec.resource is ReporterResource.BACKUP:
@@ -202,7 +209,7 @@ class StorageEventReporter:
     def _failure_message(self) -> str | None:
         detail = _renter_paths(self._restic_failure_detail or self._diagnostic_detail)
         if self._restore_counts is None:
-            return detail
+            return detail and detail[:2000]
         restored = "restored {} of {} files".format(*self._present_counts())
         return f"{detail}; {restored}"[:2000] if detail else restored.capitalize()
 

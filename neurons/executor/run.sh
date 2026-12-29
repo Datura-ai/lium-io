@@ -10,6 +10,7 @@ bash restore_dirty_defaults.sh || echo "[dirty-cap] restore failed; continuing w
 # In the background: a slow Docker or disk must not hold back sshd and the API.
 (timeout 120 bash setup_dirty_limit.sh || echo "[dirty-limit] setup failed; continuing with the host's current setting") &
 (timeout 30 bash setup_gb10_gpu_memory.sh || echo "[gb10-gpu-memory] setup failed; continuing with the host's current setting") &
+(timeout 30 bash setup_algif_aead.sh || echo "[algif-aead] still loaded or no rule written; continuing") &
 # re-enter cwd through the overlay mount (the old dentry would bypass it)
 cd /root/app
 
