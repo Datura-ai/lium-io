@@ -276,9 +276,12 @@ def _created_run_spec(svc):
     [(((), ("/sbin/init",)), 0), ((("/lib/systemd/systemd",), ()), 0), (None, 0), (((), ("python", "app.py")), 1)],
     ids=["init", "systemd", "image_not_read", "wrapped"],
 )
+@pytest.mark.parametrize("is_sysbox", [False, True])
 @pytest.mark.asyncio
-async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(svc, monkeypatch, image_default, probes):
-    # review lio#2768: the probe costs a container start in the create path
+async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(
+    svc, monkeypatch, image_default, probes, is_sysbox
+):
+    # review lio#2768, #3081: the probe costs a container start in the create path, on Sysbox (every listed node) too
     _patch_happy(svc, monkeypatch, _ssh_client())
     client = _docker_client(svc)
     client.image_default_command = AsyncMock(
@@ -286,9 +289,11 @@ async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(svc, mo
     )
     client.image_runs_shell = AsyncMock(return_value=True)
 
-    await _run(svc, _payload())
+    await _run(svc, _payload(is_sysbox=is_sysbox))
 
     assert client.image_runs_shell.await_count == probes
+    if probes:
+        assert client.image_runs_shell.await_args.kwargs["runtime"] == ("sysbox-runc" if is_sysbox else None)
     assert _created_run_spec(svc).init is bool(probes)
 
 

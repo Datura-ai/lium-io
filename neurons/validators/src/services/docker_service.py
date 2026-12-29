@@ -15030,6 +15030,7 @@ class DockerService:
                     quote_socket=quote_socket,
                     image_command_fallback=image_command_fallback,
                     image_default_command=image_default_command,
+                    # every listed node runs Sysbox: nearly every customer create waits here (log "Shell probe took")
                     image_runs_shell=(
                         bool(_start_command_to_wrap(payload, custom_options, image_default_command))
                         and await docker_client.image_runs_shell(
