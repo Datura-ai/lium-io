@@ -531,6 +531,10 @@ class VerificationStartedResponse(BaseModel):
     recorded: int
 
 
+class DefaultJobPauseResponse(BaseModel):
+    paused: bool
+
+
 class FillerRunActiveResponse(BaseModel):
     active: bool
     executor_id: str | None = None  # DAH-2757: the executor the run belongs to, as for the pod above
