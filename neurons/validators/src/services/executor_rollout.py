@@ -842,7 +842,7 @@ def kept_result_stands_in(
     change. Anything else is withheld: never scored or paid.
     DAH-7343, the one exception: a run stopped for a renter's create on a node the snapshot has idle is scored as the
     snapshot scores every other node, idle for the whole cycle, so the idle pass of the cycle before stands in. Only
-    when the cycle-end read lists the rental and does not have it as the provider's own; else the run is withheld.
+    when the cycle-end read has the node rented and not as the provider's own; else the run is withheld.
     `rental_at_start` / `rental_at_end` are the node's own rentals (rental_owned_by), None for none."""
     if previous is None or previous.rental_pod_ids is None:
         return False
@@ -945,7 +945,11 @@ async def carry_renter_gpu_reset_results(
                     "carried_for_renter_gpu_reset": True,
                     # a create stop does not keep the miner active, carried or withheld
                     "carried_for_rental_change": idle_for_the_cycle,
-                    "nvidia_driver_version": held.nvidia_driver_version or previous.nvidia_driver_version,
+                    "nvidia_driver_version": (idle_for_the_cycle and held.nvidia_driver_version)
+                    or previous.nvidia_driver_version,
+                    # what this run saw of the node's pods, published without a spec (publish_cycle_specs)
+                    "pod_states": held.pod_states,
+                    "check_started_at": held.check_started_at,
                     **{field: getattr(held, field) for field in _FRESH_PAY_FIELDS},
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held

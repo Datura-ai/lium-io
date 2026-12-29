@@ -118,6 +118,9 @@ class WavePublisher:
                 await self.spec_publisher.publish_machine_specs(
                     specs_to_publish(results), miner_hotkey, miner_coldkey
                 )
+                for result in results:
+                    if result.carried_for_renter_gpu_reset:
+                        await self.spec_publisher.publish_pod_states(result, miner_hotkey)
                 # an unpublished duplicate copy is still handled by this cycle: the
                 # express lane must not run it as a new node
                 published_executor_ids.extend(

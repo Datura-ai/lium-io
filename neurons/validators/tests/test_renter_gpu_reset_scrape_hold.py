@@ -21,7 +21,7 @@ from incentive.split_portions import expand_split_portions
 from tests.helpers import scoring_rates
 from services.docker_service import DockerService
 from core.config import settings
-from core.wave_publisher import specs_to_publish
+from core.wave_publisher import WavePublisher, specs_to_publish
 from services.executor_rollout import (
     ExecutorRolloutTracker,
     _idle_passes,
@@ -808,6 +808,48 @@ async def test_a_carried_create_stop_takes_the_driver_version_this_run_read(held
 
     assert job_results["5Miner"][0].carried_for_renter_gpu_reset is True
     assert job_results["5Miner"][0].nvidia_driver_version == expected_driver
+
+
+@pytest.mark.asyncio
+async def test_a_carried_no_task_time_run_keeps_the_driver_version_it_was_scored_with():
+    service = _redis_service()
+    idle_pass = _idle_scored("node-1")
+    idle_pass.nvidia_driver_version = "580.1"
+    await remember_rented_scored_results({"5Miner": [idle_pass]}, service, job_block=PREV_BLOCK)
+    held = _no_task_time("node-1")
+    held.nvidia_driver_version = "590.1"
+    job_results = {"5Miner": [held]}
+
+    await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, _listed(), job_block=JOB_BLOCK)
+
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is True
+    assert job_results["5Miner"][0].nvidia_driver_version == "580.1"
+
+
+@pytest.mark.asyncio
+async def test_a_carried_create_stop_publishes_the_pod_states_of_this_run_and_no_spec():
+    service = _redis_service()
+    idle_pass = _idle_scored("node-1")
+    idle_pass.check_started_at = datetime(2026, 12, 1, tzinfo=UTC)
+    await remember_rented_scored_results({"5Miner": [idle_pass]}, service, job_block=PREV_BLOCK)
+    held = _stopped_for_a_renters_create("node-1")
+    held.check_started_at = datetime(2026, 12, 2, tzinfo=UTC)
+    held.pod_states = [
+        PodContainerState(pod_id="pod-gone", container_state=ContainerState.ABSENT, observed_at=datetime.now(UTC))
+    ]
+    job_results = {"5Miner": [held]}
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK
+    )
+    spec_publisher = MagicMock(publish_machine_specs=AsyncMock(), publish_pod_states=AsyncMock())
+
+    await WavePublisher(spec_publisher, {}).publish_cycle_specs(job_results, {"5Miner": "5Cold"})
+
+    spec_publisher.publish_machine_specs.assert_awaited_once_with([], "5Miner", "5Cold")
+    [(published, miner_hotkey)] = [call.args for call in spec_publisher.publish_pod_states.await_args_list]
+    assert miner_hotkey == "5Miner"
+    assert [state.pod_id for state in published.pod_states] == ["pod-gone"]
+    assert published.check_started_at == held.check_started_at
 
 
 @pytest.mark.asyncio
