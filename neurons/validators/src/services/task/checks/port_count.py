@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from services.const import MIN_PORT_COUNT
-from services.port_utils import DEFAULT_PORT_RANGE_TEXT
+from services.port_utils import DEFAULT_PORT_RANGE, DEFAULT_PORT_RANGE_TEXT
 
 from ..availability import AVAILABILITY_CATEGORY, ReachSource, ReachTarget
 from ..messages import PortConnectivityMessages, PortCountMessages as Msg, render_message
@@ -119,6 +119,17 @@ def ports_answered_text(state: ContextState, port_count: int, required: int) -> 
             f"{port_count} of {required} required available."
         )
     return f"{port_count} renting ports answered, {required} required."
+
+
+def port_shortfall_remediation(state: ContextState) -> str:
+    if state.specs.get("port_range") or declares_port_mappings(state.specs.get("port_mappings")):
+        return Msg.INSUFFICIENT_PORTS.remediation
+    # the node declares nothing: "widen the range" would send its owner to a setting that is not there
+    return (
+        f"RENTING_PORT_RANGE is not set, so Lium tried the ports from {DEFAULT_PORT_RANGE[0]} up. Set it in "
+        "neurons/executor/.env to the ports your router or firewall opens for this server (two servers behind one "
+        "IP address need different ports), then run `docker compose restart executor-runner` in neurons/executor."
+    )
 
 
 def hidden_from_renters_text(available_port_count: int) -> str:
@@ -298,7 +309,7 @@ class PortCountCheck:
                     "the validator retries every cycle; a host reboot frees them at once."
                 )
                 if orphaned
-                else f"{ports_answered_text(updated_state, port_count, MIN_PORT_COUNT)} {Msg.INSUFFICIENT_PORTS.remediation}",
+                else f"{ports_answered_text(updated_state, port_count, MIN_PORT_COUNT)} {port_shortfall_remediation(updated_state)}",
             )
             return CheckResult(
                 passed=False,

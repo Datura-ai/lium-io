@@ -618,6 +618,25 @@ async def test_ports_held_by_our_filler_are_not_reported_as_answering(context_fa
         f"0 renting ports answered, 2 held by Lium's Default Job: 2 of {MIN_PORT_COUNT} required available."
     )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared", "advice"),
+    [
+        ({}, "RENTING_PORT_RANGE is not set, so Lium tried the ports from 20000 up."),
+        ({"port_range": "41000-41100"}, "Widen RENTING_PORT_RANGE"),
+        ({"port_mappings": "[[40001, 50001]]"}, "Widen RENTING_PORT_RANGE"),
+    ],
+)
+async def test_a_node_without_a_port_range_is_told_to_set_one(context_factory, declared, advice):
+    ctx = context_factory(state=build_state(verified_port_count=0, specs={"verified_ports": [], **declared}))
+
+    result = await PortCountCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.remediation.startswith(f"0 renting ports answered, {MIN_PORT_COUNT} required. {advice}")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rental, ports, expected",
