@@ -1402,7 +1402,15 @@ async def test_delete_helpers_call_sdk_volume_apis():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("repo_tags", "expect_removed"), [([], True), (["daturaai/pytorch:latest"], False)])
+@pytest.mark.parametrize(
+    ("repo_tags", "expect_removed"),
+    [
+        ([], True),
+        (["python@sha256:abc"], True),
+        (["daturaai/pytorch:latest"], False),
+        (["python@sha256:abc", "python:3"], False),
+    ],
+)
 async def test_an_image_is_removed_by_id_only_once_no_tag_names_it(repo_tags, expect_removed):
     api_client = FakeApiClient()
     api_client.repo_tags = repo_tags

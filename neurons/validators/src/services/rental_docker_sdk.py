@@ -1337,7 +1337,8 @@ class RentalDockerSdkClient:
             image = await _in_docker_thread(self._api_client.inspect_image, image_id)
         except Exception as exc:
             raise RentalDockerOperationError(_wrap_error_message("Docker SDK inspect image failed", exc)) from exc
-        if image.get("RepoTags"):
+        # Docker's containerd image store lists an image pulled by digest here too, as name@sha256:…
+        if any("@" not in name for name in image.get("RepoTags") or []):
             return False
         await self._call_api(image_id, operation_label="remove image", api_method=self._api_client.remove_image)
         return True
