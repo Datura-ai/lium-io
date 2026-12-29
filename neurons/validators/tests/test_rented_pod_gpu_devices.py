@@ -1,6 +1,7 @@
 """A rented pod whose own container holds fewer GPU device nodes than it rents is a GPU drop, while the host's scrape
 lists every card (dogfood 2 Dec 2026: nvidia-smi in the pod listed 0 GPUs through 8 rented cycles that passed)."""
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -192,6 +193,32 @@ async def test_a_card_back_after_an_unanswered_report_ends_its_loss_at_the_read_
     for post in (back, retry):
         assert post["missing_uuids"] == UUIDS[:1] and post["first_seen_at"] == both["first_seen_at"]
         assert both["observed_at"] < before <= post["observed_at"] == back["observed_at"] <= after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_read, left", [(SHORT, UUIDS[:1]), (FULL, [])])
+async def test_a_card_back_after_a_shutdown_cut_the_report_off_ends_its_loss_at_the_read_that_shows_it(
+    context_factory, next_read, left
+):
+    services, healthy = _services(), _report("ok", flags=[])
+    report = services.backend.report_rented_gpu_drop
+    assert await _split_cycle(context_factory, services, FakeSSH(NONE_LEFT), healthy) == []
+    report.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await _split_cycle(context_factory, services, FakeSSH(NONE_LEFT), healthy)
+    lost = report.await_args.kwargs
+    assert lost["missing_uuids"] == UUIDS[:2]
+    report.side_effect = None
+    rented_gpu_drop._LOCAL_MARKS.clear()  # the next process knows only what Redis holds
+
+    before = datetime.now(UTC).isoformat()
+    [back] = await _split_cycle(context_factory, services, FakeSSH(next_read), healthy)
+    after = datetime.now(UTC).isoformat()
+
+    # the backend may have booked `lost`
+    assert (back["state"], back["missing_uuids"]) == ("fault" if left else "recovered", left)
+    assert back["first_seen_at"] == lost["first_seen_at"] == lost["observed_at"]
+    assert lost["observed_at"] < before <= back["observed_at"] <= after
 
 
 @pytest.mark.asyncio

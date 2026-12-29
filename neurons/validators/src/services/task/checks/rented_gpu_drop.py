@@ -865,11 +865,15 @@ class RentedGpuDropCheck:
                     # no read of the pod's devices is no proof they are back. From a scrape older than the newest it has,
                     # the backend adds the card's fault and leaves the lost count, so no credit ends or starts later
                     observed_at = (datetime.fromisoformat(mark.first_seen_at) - timedelta(microseconds=1)).isoformat()
+                mark = replace(mark, short_sent=mark.short_sent or device_loss)
+                # the backend may record the report although a shutdown cuts off its answer: what Redis then holds is a
+                # report without an answer
+                await self._save(ctx, pod.pod_id, mark.after_answer(None, evidence), redis_ok)
                 answer = await self._post(
                     ctx, pod, STATE_FAULT, mark, drop, rented_total, nvml_count, observed_at
                 )
                 posted = True
-                mark = replace(mark.after_answer(answer, evidence), short_sent=mark.short_sent or device_loss)
+                mark = mark.after_answer(answer, evidence)
             if not held and (mark.reported if device_loss else not listed_only):
                 # acknowledged, or a host loss with a credit of its own: what changes later counts from its own scrape
                 mark = replace(mark, short_since=None)
