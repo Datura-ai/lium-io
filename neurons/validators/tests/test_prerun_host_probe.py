@@ -50,6 +50,7 @@ from services.host_memory_guard import host_memory_guard_script
 from services.image_flatten import flatten_wait_command
 from services.nvidia_devices import (
     HOST_PROC_GPU_INFO_CMD,
+    LINK_GPUS_CMD,
     MissingRentedGpuError,
     build_gpu_docker_config_for_executor,
     shared_device_nodes_command,
@@ -181,13 +182,10 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
     whole = shared_device_nodes_command(is_whole_host_rental=True)
     tail = shared_device_nodes_command(is_whole_host_rental=True, whole_host_only=True)
     assert "/dev/infiniband" not in partial and "nvidia-caps" not in partial
-    assert (
-        "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
-        and "find /dev/nvidia-caps-imex-channels" in whole
-    )
+    assert "/dev/infiniband" in whole and "find /dev/nvidia-caps-imex-channels" in whole
     assert "nvswitch" not in partial and "/dev/nvidia-nvlink" not in partial
     assert "/dev/nvidia-nvswitchctl" in tail and "/dev/nvidia-nvlink" in tail
-    assert "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do" in tail
+    assert "$rdma_globs; do" in tail
     assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
@@ -315,22 +313,22 @@ async def test_a_slow_host_listing_is_ended_on_the_host_and_the_probe_falls_back
 @pytest.mark.asyncio
 async def test_gpu_config_with_probe_matches_live_partial_rental():
     proc = "GPU-1, 0\nGPU-2, 1\n"
-    live = _ssh(_ssh_result(stdout=proc), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
+    live = _ssh(_ssh_result(stdout=proc), _ssh_result(), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
     from_live = await build_gpu_docker_config_for_executor(live, ["GPU-2"])
     probe = _probe(
         gpu_minor_map_stdout=proc,
         shared_nodes=("/dev/nvidiactl", "/dev/nvidia-uvm"),
         shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
-    probed = _ssh()
+    probed = _ssh(_ssh_result())
     from_probe = await build_gpu_docker_config_for_executor(probed, ["GPU-2"], host_probe=probe)
     assert from_probe == from_live
     assert [d.path_on_host for d in from_probe.device_mounts] == [
-        "/dev/nvidia1",
+        "/dev/lium-gpu/GPU-2",
         "/dev/nvidiactl",
         "/dev/nvidia-uvm",
     ]
-    assert len(_cmds(live)) == 2 and _cmds(probed) == []
+    assert len(_cmds(live)) == 3 and _cmds(probed) == [LINK_GPUS_CMD]
 
 
 @pytest.mark.asyncio
@@ -353,6 +351,8 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
     ]
     assert [d.path_on_host for d in by_uuid.device_mounts] == expected
     assert [d.path_on_host for d in whole_node.device_mounts] == expected
+    default_job = await build_gpu_docker_config_for_executor(ssh, None, host_probe=probe, rdma=False)
+    assert [d.path_on_host for d in default_job.device_mounts] == [n for n in expected if "infiniband" not in n]
     assert _cmds(ssh) == []
 
 
@@ -389,6 +389,16 @@ async def test_create_container_without_an_encrypted_volume_probes_without_the_l
     svc.probe_prerun_host.assert_awaited_once()
     assert svc.probe_prerun_host.await_args.kwargs["with_label"] is False
     svc._image_has_encrypted_volume_label.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
+async def test_create_container_asks_for_rdma_devices_for_a_rental_only(svc_fixture, monkeypatch, kind):
+    from services import docker_service as ds
+
+    _wire(svc_fixture, monkeypatch, _deploy_ssh_client(), probe_result=_probe())
+    await _run_create_container(svc_fixture, _deploy_payload(workload_kind=kind))
+    assert ds.build_gpu_docker_config_for_executor.await_args.kwargs["rdma"] is (kind == WorkloadKind.CUSTOMER_RENTAL)
 
 
 def _wire(svc, monkeypatch, ssh_client, *, probe_result):

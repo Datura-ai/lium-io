@@ -3181,6 +3181,7 @@ async def test_a_remount_within_the_start_second_still_leaves_a_window(svc, tmp_
     docker = tmp_path / "docker"
     docker.write_text(f'#!/bin/sh\necho "cid 0 {time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now))}.010Z"\n')
     docker.chmod(0o755)
+    await asyncio.sleep(0.02)  # past the .010 of the start, also when `now` has just begun
 
     subprocess.run(["sh", "-c", record.replace("/usr/bin/docker", str(docker))], check=True)
 

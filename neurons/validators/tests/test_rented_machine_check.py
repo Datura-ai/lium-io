@@ -13,11 +13,13 @@ import pytest
 from helpers import FakeRedis, build_context_config, build_services, build_state
 import neurons.validators.src.services.task.checks.rented_machine as rented_machine_module
 from neurons.validators.src.core.docker_utils import DockerCommand, _collect_host_context
+from neurons.validators.src.services.task.checks import MachineSpecScrapeCheck
 from neurons.validators.src.services.task.checks.rented_machine import (
     FOREIGN_POD_KEY_BODIES,
     RENTAL_STATE_UNKNOWN_MAX_HELD,
     RENTAL_STATE_UNKNOWN_PREFIX,
     HalfStartedStopRetryCheck,
+    MissingGpuLinkCheck,
     TenantEnforcementCheck,
     _collect_pod_diagnostics,
     _penalty_evidence_from_diagnostics,
@@ -25,7 +27,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
 from neurons.validators.src.services.const import POD_CONTAINER_NAME_GRACE_MINUTES
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages as Msg
 from neurons.validators.src.services.docker_service import DockerService
-from neurons.validators.src.services.task.pipeline import Context
+from neurons.validators.src.services.task.pipeline import Context, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from protocol.vc_protocol.compute_requests import MaintenanceWindow, RentedExecutor, RentedExecutorsResponse, RentedPod
@@ -1554,6 +1556,111 @@ def test_pending_half_started_stops_are_retried_before_any_check_that_can_halt_t
     at = next(i for i, check in enumerate(checks) if isinstance(check, HalfStartedStopRetryCheck))
     assert not any(getattr(check, "fatal", True) for check in checks[:at])
     assert not any(isinstance(check, HalfStartedStopRetryCheck) for check in PipelineFactory.build_dry_run_checks())
+
+
+NO_LINK = "error gathering device information while adding custom device \"/dev/lium-gpu/GPU-a\": no such file or directory"
+
+
+class _RebootedNodeSSH:
+    """A node after a reboot: every container Docker refused for its missing GPU link, by name."""
+
+    def __init__(self, errors: dict[str, str]):
+        self.errors, self.commands = errors, []
+
+    async def run(self, command: str, **_):
+        self.commands.append(command)
+        rows = [f"/{name} 2026-12-28T21:00:00Z {json.dumps(error)}" for name, error in self.errors.items()]
+        return SimpleNamespace(exit_status=0, stdout="\n".join(rows) if " inspect " in command else "", stderr="")
+
+
+def _rebooted_node(context_factory, ssh, docker):
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    backend = DummyBackendClient(active=True, local_volume_path="/root")
+    ctx = build_recovery_context(context_factory, ssh, docker, backend=backend, redis=_recovery_redis(lock, {}))
+    ctx.state.rented_data.executors = build_rented_data(
+        "executor-123", {"containers": [{"name": f"pod_pod-{n}", "pod_id": f"pod-{n}"} for n in (1, 2)]}
+    ).executors
+    ctx.state.rented_data.all_filler_containers_by_executor = {"executor-123": ["filler_job-1"]}
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_maintenance", [False, True])
+@pytest.mark.parametrize("first", ["fails", "hangs", "raises"])
+async def test_a_pod_that_does_not_start_keeps_no_other_container_without_its_gpu_link_down(
+    context_factory, monkeypatch, first, in_maintenance
+):
+    # DAH-8897 review: the pod loop ends at the first pod it cannot recover, recovers none in a maintenance window and
+    # never starts a Default Job
+    monkeypatch.setattr(rented_machine_module, "_RECOVERY_DEADLINE_SEC", 0.05)
+    ssh = _RebootedNodeSSH({"pod_pod-1": NO_LINK, "pod_pod-2": NO_LINK, "filler_job-1": NO_LINK})
+    docker = AsyncMock()
+
+    async def recover(*, pod_id, **_):
+        if pod_id == "pod-1":
+            if first == "hangs":
+                await asyncio.sleep(60)
+            if first == "raises":
+                raise RuntimeError("no space left on device")
+        return pod_id == "pod-2"
+
+    docker.recover_pod_after_stale_vloopback_mount.side_effect = recover
+    ctx = _rebooted_node(context_factory, ssh, docker)
+    if in_maintenance:
+        start = datetime.now(UTC) - timedelta(hours=1)
+        ctx.state.rented_data.maintenance_windows_by_executor = {
+            "executor-123": MaintenanceWindow(starting_at=start, expiring_at=start + timedelta(hours=6))
+        }
+        ctx.state.rented_data.maintenance_executor_ids = ["executor-123"]
+
+    result = await MissingGpuLinkCheck().run(ctx)
+
+    assert result.passed and not result.halt
+    assert result.event.what_we_saw["started_containers"] == ["pod_pod-2", "filler_job-1"]
+    recovered = docker.recover_pod_after_stale_vloopback_mount.await_args_list[1].kwargs
+    assert (recovered["container_error"], recovered["local_volume_path"]) == (json.dumps(NO_LINK), "/root")
+    assert ctx.services.backend.host_reboot_recoveries == [("pod-2", "2026-12-28T21:00:00Z")]
+    # the links first, then the starts
+    assert "/dev/lium-gpu" in ssh.commands[1] and ssh.commands[2] == "/usr/bin/docker start filler_job-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["another_error", "rental_ended", "create_in_flight"])
+async def test_only_a_live_rental_without_its_gpu_link_is_started(context_factory, case):
+    # a renter's own stop has an empty error; an ended rental or one a create is running for is not ours to start
+    ssh = _RebootedNodeSSH({"pod_pod-1": "" if case == "another_error" else NO_LINK})
+    docker = AsyncMock()
+    ctx = _rebooted_node(context_factory, ssh, docker)
+    ctx.services.backend.active = case != "rental_ended"
+    ctx.services.redis.backend_create_inflight = AsyncMock(return_value=case == "create_in_flight")
+
+    result = await MissingGpuLinkCheck().run(ctx)
+
+    assert result.passed and result.event.what_we_saw["started_containers"] == []
+    docker.recover_pod_after_stale_vloopback_mount.assert_not_awaited()
+
+
+@pytest.mark.parametrize("build", [PipelineFactory.build_checks, PipelineFactory.build_fast_path_checks])
+@pytest.mark.asyncio
+async def test_reboot_recovery_runs_even_when_scrape_fails(context_factory, build):
+    ssh = _RebootedNodeSSH({"pod_pod-1": NO_LINK, "filler_job-1": NO_LINK})
+    docker = AsyncMock()
+    docker.recover_pod_after_stale_vloopback_mount.return_value = True
+    ctx = _rebooted_node(context_factory, ssh, docker)
+    # Keep the factory order. The context has no validator key for the scrape.
+    checks = [check for check in build() if isinstance(check, (MissingGpuLinkCheck, MachineSpecScrapeCheck))]
+
+    ok, events, _ = await Pipeline(checks, AsyncMock()).run(ctx)
+
+    assert not ok and events[-1].check_id == MachineSpecScrapeCheck.check_id
+    assert events[0].what_we_saw["started_containers"] == ["pod_pod-1", "filler_job-1"]
+
+
+@pytest.mark.parametrize("build", [PipelineFactory.build_checks, PipelineFactory.build_fast_path_checks])
+def test_missing_gpu_links_are_made_before_a_pod_is_judged_and_never_in_a_dry_run(build):
+    names = [type(check).__name__ for check in build()]
+    assert names.index("MissingGpuLinkCheck") < names.index("RentedGpuDropCheck")
+    assert "MissingGpuLinkCheck" not in [type(check).__name__ for check in PipelineFactory.build_dry_run_checks()]
 
 
 @pytest.mark.parametrize("stop_outcome", ["failed", "unknown"])
