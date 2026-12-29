@@ -2349,7 +2349,7 @@ def test_backup_keeps_its_snapshot_during_lock_cleanup(monkeypatch: pytest.Monke
     assert (result.result_quality, result.exit_code) == (OperationResultQuality.PARTIAL, 128 + signal.SIGTERM)
 
 
-@pytest.mark.parametrize("listing", ["saved", "not-saved", "refused", "stalled"])
+@pytest.mark.parametrize("listing", ["saved", "saved-then-stalled", "saved-then-failed", "cut-off", "not-saved", "refused", "stalled"])
 def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
     monkeypatch: pytest.MonkeyPatch, listing: str
 ) -> None:
@@ -2379,6 +2379,9 @@ def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
     saved = [{"id": SNAPSHOT_ID, "summary": {"files_new": 3, "total_files_processed": 7, "total_bytes_processed": 9}}]
     answers = {
         "saved": ["echo", json.dumps(saved)],
+        "saved-then-stalled": ["sh", "-c", 'echo "$0"; exec sleep 20', json.dumps(saved)],
+        "saved-then-failed": ["sh", "-c", 'echo "$0"; exit 1', json.dumps(saved)],
+        "cut-off": ["sh", "-c", 'printf %s "$0"; exec sleep 20', json.dumps(saved)[:-5]],
         "not-saved": ["echo", "[]"],
         "refused": ["false"],
         "stalled": ["sleep", "20"],
@@ -2389,7 +2392,7 @@ def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
     monkeypatch.setattr(runner, "_restic_command", lambda arguments: asked.append(arguments) or answers[listing])
     monkeypatch.setattr(Path, "read_text", lambda path: "" if "status" in output.getvalue() else CONTAINER_ID)
 
-    if listing == "saved":
+    if listing.startswith("saved"):
         result = runner._backup()
         assert (result.status, result.result_quality) == ("COMPLETED", OperationResultQuality.PARTIAL)
         assert result.snapshot_id == SNAPSHOT_ID

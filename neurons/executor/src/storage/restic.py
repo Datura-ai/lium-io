@@ -642,14 +642,17 @@ class ResticStorageRunner:
     def _saved_snapshot(self) -> Mapping[str, object] | None:
         """restic saves the snapshot before it prints the summary: one stopped in between is found by its tag"""
         tag = f"lium-operation:{self._operation.operation_id}"
+        command = self._restic_command(["snapshots", "--json", "--tag", tag])
         try:
-            listing = self._supervised_run(
-                self._restic_command(["snapshots", "--json", "--tag", tag]), timeout=SAVED_SNAPSHOT_LOOKUP_SECONDS
-            )
-            snapshots = json.loads(listing.stdout) if listing.returncode == 0 else None
-        except (subprocess.TimeoutExpired, json.JSONDecodeError):
-            snapshots = None
-        if not snapshots:
+            printed = self._supervised_run(command, timeout=SAVED_SNAPSHOT_LOOKUP_SECONDS).stdout
+        except subprocess.TimeoutExpired as late:
+            printed = late.stdout
+        # a printed list counts however restic ended: removing its lock afterwards can fail or hang
+        try:
+            snapshots = json.loads(printed or "")
+        except ValueError:
+            return None
+        if not snapshots or not isinstance(snapshots, list):
             return None
         saved = snapshots[-1]
         summary = {**(saved.get("summary") or {}), "message_type": "summary", "snapshot_id": saved["id"]}
