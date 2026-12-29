@@ -6,6 +6,8 @@ from redis.exceptions import RedisError
 from services.gpu_spec_table import H100_PCIE, H100_SXM, normalize_gpu_model
 from services.redis_service import GPU_ANCHOR_KEY, GPUS_TAKEN_OUT_PREFIX, RedisWrites
 
+from core.config import settings
+
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import has_live_rental
@@ -37,13 +39,26 @@ async def cards_taken_out(ctx: Context, anchor: list[str], current: list[str]) -
     out. Without that word a missing card is a dropout. A card put back later is an added one (`cards_added`)."""
     if not current or not set(current) < set(anchor) or has_live_rental(ctx):
         return False
+    from .rented_gpu_drop import judge_rented_gpus
+
+    # the loss hold's own judgement of the scrape: a set it rejects never takes the provider's word
+    if judge_rented_gpus(
+        rented_gpu_count=None,
+        anchor_uuids=[],
+        nvml_count=ctx.state.gpu_count or 0,
+        listed_uuids=current,
+        listed_count=len(current),
+        scrape_error=(ctx.state.specs or {}).get("gpu_scrape_error"),
+    ):
+        return False
     key = f"{GPUS_TAKEN_OUT_PREFIX}:{ctx.executor.uuid}"
     left = ",".join(current)
     try:
         approval = await ctx.services.redis.get(key)
         if approval in ("1", b"1"):
-            # the provider's word covers the first smaller set seen, through the reset and re-anchor, and no other
-            await ctx.services.redis.write_atomically(RedisWrites().set(key, left, keepttl=True))
+            # the provider's word covers the first clean smaller set seen live, through the reset and re-anchor
+            if not settings.DRY_RUN:
+                await ctx.services.redis.write_atomically(RedisWrites().set(key, left, keepttl=True))
             return True
         return approval in (left, left.encode())
     except (RedisError, OSError):

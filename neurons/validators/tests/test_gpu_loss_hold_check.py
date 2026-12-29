@@ -245,6 +245,29 @@ async def test_cards_the_provider_took_out_end_the_hold_of_an_idle_node_and_the_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [{"count": 3}, {"count": 2, "scrape_error": "NVMLError(999)"}])
+async def test_only_a_clean_live_scrape_binds_the_gpu_removal_confirmation(context_factory, fault):
+    redis = FakeRedis()
+    key = f"gpu_set:taken_out:{default_executor().uuid}"
+    redis.store[key] = "1"
+    faulty = _ctx(context_factory, redis, pods=(), listed=UUIDS[:2], **fault)
+    assert _hidden(await GpuLossHoldCheck().run(faulty))
+    assert not (await GpuFingerprintCheck().run(faulty)).passed
+    assert redis.store[key] == "1"
+
+    dry = _ctx(context_factory, redis, pods=(), listed=UUIDS[:2], count=2)
+    with patch.object(gpu_loss_hold.settings, "DRY_RUN", True):
+        assert (await GpuLossHoldCheck().run(dry)).passed
+        assert (await GpuFingerprintCheck().run(dry)).updates["gpu_reanchor"]
+    assert redis.store[key] == "1"
+
+    live = _ctx(context_factory, redis, pods=(), listed=UUIDS[:3], count=3)
+    assert (await GpuLossHoldCheck().run(live)).passed
+    assert redis.store[key] == ",".join(UUIDS[:3])
+    assert (await GpuFingerprintCheck().run(live)).updates["gpu_reanchor"]
+
+
+@pytest.mark.asyncio
 async def test_a_dropout_keeps_the_node_hidden_while_cards_are_missing_with_no_timer(context_factory):
     """Regression: a node hidden for a fixed window, or listed again because a window ran out while a card was
     still missing."""
