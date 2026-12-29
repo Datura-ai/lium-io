@@ -402,7 +402,8 @@ def _with_board_part_numbers(ctx: Context, hw_by_uuid: dict[str, dict]) -> dict:
         return {}
     # lium-platform drops this key until ReportedGpuDetail declares it (lium-platform#4929), so it can be sent first.
     details = [
-        {**detail, "board_part_number": hw_by_uuid[detail["uuid"]]["board_part"]}
+        # NVML reports success with an empty string on a card without one
+        {**detail, "board_part_number": hw_by_uuid[detail["uuid"]]["board_part"] or None}
         if isinstance(detail, dict) and str(detail.get("uuid")) in hw_by_uuid
         else detail
         for detail in gpu["details"]

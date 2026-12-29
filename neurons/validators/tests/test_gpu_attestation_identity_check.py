@@ -556,14 +556,15 @@ async def test_every_uuid_new_in_the_same_slots_is_a_swap(context_factory):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("second_name", ["H100", "H200"], ids=["passes", "passes with a shadow finding"])
-async def test_the_board_part_number_goes_out_with_the_gpu_details(context_factory, second_name):
+@pytest.mark.parametrize("no_board_part", [None, ""])
+async def test_the_board_part_number_goes_out_with_the_gpu_details(context_factory, second_name, no_board_part):
     ca = FakeCa()
     names = {"GPU-a": "H100", "GPU-b": second_name}
     details = [{"uuid": uuid, "name": name, "capacity": 81559} for uuid, name in names.items()]
     ctx = _ctx(
         context_factory,
         ca,
-        lambda n: [_hw("GPU-a"), {**_hw("GPU-b"), "board_part": None}],
+        lambda n: [_hw("GPU-a"), {**_hw("GPU-b"), "board_part": no_board_part}],
         gpus=("GPU-a", "GPU-b"),
         details=details,
         specs={"os": "Ubuntu", "gpu": {"count": 2, "details": details}},
