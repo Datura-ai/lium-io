@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from tenacity import wait_none
 
 from protocol.vc_protocol.compute_requests import (
+    DefaultJobPauseResponse,
     FillerRunActiveResponse,
     PodRentalActiveResponse,
     RentedExecutorsResponse,
@@ -875,3 +876,20 @@ async def test_a_short_read_does_not_wait_behind_the_health_checks(reset_session
         await asyncio.gather(*checks)
         await BackendClient.close_session()
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_pause_default_job_posts_to_the_node_and_reads_the_answer(client):
+    client._signed_request = AsyncMock(return_value=DefaultJobPauseResponse(paused=True))
+
+    answer = await client.pause_default_job(
+        miner_hotkey="5MinerA", executor_uuid="11111111-1111-1111-1111-111111111111"
+    )
+
+    assert answer.paused is True
+    client._signed_request.assert_awaited_once_with(
+        "POST",
+        "/internal/executors/11111111-1111-1111-1111-111111111111/default-job/pause?miner_hotkey=5MinerA",
+        DefaultJobPauseResponse,
+        timeout=10,
+    )
