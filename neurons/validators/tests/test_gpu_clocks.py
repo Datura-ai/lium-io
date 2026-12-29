@@ -15,6 +15,7 @@ import time
 from unittest.mock import AsyncMock
 
 import pytest
+from services.container_service import ContainerService
 from payload_models.payloads import GpuResetErrorCode
 from services.gpu_clocks import (
     PER_RESET_TIMEOUT_SECONDS,
@@ -22,6 +23,7 @@ from services.gpu_clocks import (
     clamp_range,
     clock_locked_gpu_uuids,
     lock_pod_gpu_clocks,
+    relock_filler_gpu,
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
@@ -248,9 +250,17 @@ async def test_a_lock_whose_answer_was_lost_and_whose_reset_failed_keeps_its_rec
 
 
 @pytest.mark.asyncio
-async def test_no_supported_clocks_fails_without_running_lgc_and_leaves_no_lock_record():
+async def test_a_gpu_that_lists_no_supported_clocks_is_locked_to_the_range_asked_for():
+    host = FakeHost(supported="[N/A]\n")  # a GB10
+    report, _ = await _lock(host, lo=300, hi=1800, indices=[0])
+    assert report.ok and [(g.applied_min_mhz, g.applied_max_mhz) for g in report.gpus] == [(300, 1800)]
+    assert f"nvidia-smi -i {U[1]} -lgc 300,1800" in host.commands
+
+
+@pytest.mark.asyncio
+async def test_no_supported_clocks_and_an_open_range_fails_without_running_lgc_and_leaves_no_lock_record():
     host = FakeHost(supported="", rgc_exit=3)
-    report, redis = await _lock(host)
+    report, redis = await _lock(host, hi=None)
     assert not report.ok and not any(" -lgc" in c for c in host.commands)
     # nothing was changed, so nothing for a create to refuse on, even where -rgc is unsupported too (exit 3)
     assert not any(k.startswith("gpu_clock_lock:") for k in redis.store)
@@ -378,7 +388,7 @@ async def test_a_stalled_reset_is_killed_on_the_host_and_every_other_line_still_
     would touch the marker 3 s in), and none is alive when the call returns. Prod 25 Nov: a hung -rgc is bounded too."""
     marker, pids = tmp_path / "still-running", tmp_path / "pids"
     trap = 'trap "" TERM\n' if ignores_term else ""
-    env = _fake_nvidia_smi(tmp_path, f'[ "$3" = {stalls} ] || exit 0\necho $$ >> {pids}\n{trap}sleep 3\ntouch {marker}\n')
+    env = _fake_nvidia_smi(tmp_path, f'[ "$3" = {stalls} ] || exit 0\necho $$ >> {pids}\n{trap}sleep 3\nexec touch {marker}\n')
     if child_only_timeout:
         (tmp_path / "timeout").write_text(_CHILD_ONLY_TIMEOUT)
         (tmp_path / "timeout").chmod(0o755)
@@ -402,7 +412,7 @@ async def test_a_stalled_reset_is_killed_on_the_host_and_every_other_line_still_
     started = [int(pid) for pid in pids.read_text().split()]
     assert len(started) == 2  # the stalled reset on both GPUs
     assert [pid for pid in started if _alive(pid)] == [], "an nvidia-smi was still running when the call returned"
-    await asyncio.sleep(4 - elapsed)
+    # exec keeps touch on the recorded PID. An orphaned sleep cannot create the marker on its own.
     assert not marker.exists(), "an nvidia-smi outlived the call"
 
 
@@ -434,12 +444,12 @@ async def test_an_answered_failed_or_not_found_application_or_memory_reset_keeps
 @pytest.mark.parametrize("app_mem_exit", [None, 137, 124], ids=["no-line", "killed-gnu", "killed-uutils"])
 @pytest.mark.parametrize("rgc_exit", [0, 3, 4])
 @pytest.mark.parametrize("recorded", [False, True])
-async def test_an_application_or_memory_reset_that_gave_no_answer_refuses_the_create_only_on_a_recorded_gpu(
+async def test_an_application_or_memory_reset_that_gave_no_answer_refuses_the_create_on_every_gpu(
     app_mem_exit, rgc_exit, recorded, caplog
 ):
-    """Any clock reset that gave no answer (graphics, application or memory) leaves the GPU's clocks unknown: a GPU with
-    a lock record refuses the create and keeps its record; one without is logged per GPU and the create goes on (review
-    6076421144, staged until a week of 8-GPU creates is read)."""
+    """Any clock reset that gave no answer (graphics, application or memory) leaves the GPU's clocks unknown: the create
+    is refused on that GPU with or without a lock record (a recorded one keeps its record), and an unrecorded one is
+    also logged per GPU."""
     host, redis = FakeHost(rgc_exit=rgc_exit, app_mem_exit=app_mem_exit), FakeRedis()
     if recorded:
         redis.store[f"gpu_clock_lock:{U[0]}"] = json.dumps({"pod_id": "old"})
@@ -447,7 +457,7 @@ async def test_an_application_or_memory_reset_that_gave_no_answer_refuses_the_cr
         refused = await reset_leftover_clock_locks(
             host, redis, [U[0], U[1]], keep_pod_id="pod9", purpose="create", node_id="node7"
         )
-    assert refused == ([U[0]] if recorded else [])
+    assert refused == [U[0], U[1]]
     assert (f"gpu_clock_lock:{U[0]}" in redis.store) == recorded
     logged = [r.getMessage() for r in caplog.records if "reset_no_answer_unrecorded" in r.getMessage()]
     assert len(logged) == (1 if recorded else 2)
@@ -469,6 +479,36 @@ async def test_the_validation_check_keeps_mains_rule_an_unanswered_application_o
     host.rgc_exit = 1  # an answered -rgc failure still fails it
     redis.store[f"gpu_clock_lock:{U[0]}"] = json.dumps({"pod_id": "old"})
     assert await reset_leftover_clock_locks(host, redis, [U[0], U[1]]) == [U[0], U[1]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("purpose", "refused"), [("check", []), ("create", [U[0], U[1]])])
+async def test_an_unrecorded_gpu_whose_rgc_gave_no_answer_fails_a_create_but_not_the_validation_check(purpose, refused):
+    assert await reset_leftover_clock_locks(FakeHost(rgc_exit=None), FakeRedis(), [U[0], U[1]], purpose=purpose) == refused
+
+
+@pytest.mark.asyncio
+async def test_a_reset_call_no_gpu_answered_runs_once_more_before_the_create_is_refused():
+    """Review (lio#2657): one dropped connection does not refuse the create on a healthy node."""
+    host = FakeHost(rgc_exit=None)
+    run = host.run
+
+    async def drop_once(cmd, **kwargs):
+        result = await run(cmd, **kwargs)
+        if " -rgc " in cmd:
+            host.rgc_exit = 0
+        return result
+
+    host.run = drop_once
+    assert await reset_leftover_clock_locks(host, FakeRedis(), [U[0], U[1]], purpose="create") == []
+    assert sum(" -rgc " in cmd for cmd in host.commands) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reset_call_some_gpu_answered_is_not_run_again():
+    host = FakeHost(rgc_exit=None, answered=[U[0]])
+    assert await reset_leftover_clock_locks(host, FakeRedis(), [U[0], U[1]], purpose="create") == [U[1]]
+    assert sum(" -rgc " in cmd for cmd in host.commands) == 1
 
 
 @pytest.mark.asyncio
@@ -508,9 +548,11 @@ async def test_every_create_reset_logs_one_outcome_line(rgc_exit, app_mem_exit, 
     host, redis = FakeHost(rgc_exit=rgc_exit, app_mem_exit=app_mem_exit), FakeRedis()
     with caplog.at_level("INFO", logger="services.gpu_clocks"):
         await reset_leftover_clock_locks(host, redis, [U[0], U[1]], keep_pod_id="pod9", purpose="create")
-    (line,) = [r.getMessage() for r in caplog.records if "reset_outcome" in r.getMessage()]
-    assert line.startswith(f"gpu_clock_action=reset_outcome purpose=create pod=pod9 gpus=2 {counts} ")
-    assert caplog.text.count("gpu_clock_action=rac_rmc_failed") == warned
+    lines = [r.getMessage() for r in caplog.records if "reset_outcome" in r.getMessage()]
+    calls = 2 if rgc_exit in (None, 137, 124) else 1  # a call no GPU answered runs once more (review lio#2657)
+    assert len(lines) == calls
+    assert all(line.startswith(f"gpu_clock_action=reset_outcome purpose=create pod=pod9 gpus=2 {counts} ") for line in lines)
+    assert caplog.text.count("gpu_clock_action=rac_rmc_failed") == warned * calls
 
 
 @pytest.mark.asyncio
@@ -915,14 +957,12 @@ async def test_the_clock_lock_mark_declines_a_second_operation_but_skips_no_chec
 
 def test_a_lock_that_never_reached_the_executor_answers_with_a_clocks_result():
     from payload_models.payloads import FailedContainerErrorCodes, LockPodGpuClocksRequest, PodGpuClocksResult
-    from services.miner_service import MinerService
 
     payload = LockPodGpuClocksRequest(
         miner_hotkey="hk", executor_id="ex", pod_id="pod1", container_name=NAME, gpu_uuids=U[:2],
         min_mhz=1200, max_mhz=1500, request_id="r1",
     )
-    service = MinerService.__new__(MinerService)
-    busy = service._handle_container_error(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
+    busy = ContainerService.container_error_reply(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
     assert isinstance(busy, PodGpuClocksResult) and busy.request_id == "r1" and not busy.ok
     assert busy.error_code == GpuResetErrorCode.OperationInProgress
 
@@ -1293,3 +1333,131 @@ async def test_a_stale_lock_replaced_by_a_new_renters_lock_before_its_reset_is_l
     redis.store[f"gpu_clock_lock:{U[0]}"] = sampled  # still A's: reset as before
     assert await reset_leftover_clock_locks(host, redis, [U[0]], expected={U[0]: sampled}) == []
     assert _reset_uuids(host.commands[0]) == [U[0]] and f"gpu_clock_lock:{U[0]}" not in redis.store
+
+
+def _filler_payload(**kw):
+    from payload_models.payloads import ContainerCreateRequest, WorkloadKind
+
+    return ContainerCreateRequest.model_construct(**{
+        "pod_id": "run1", "gpu_uuids": U[:1], "miner_hotkey": "hk", "executor_id": "ex",
+        "workload_kind": WorkloadKind.FILLER, "gpu_power_limits": [], **kw,
+    })
+
+
+def _service_on(host, redis, monkeypatch):
+    import services.docker_service as ds
+
+    service, _gates, _started = _service_with_gated_steps([])
+    service.redis_service = redis
+    monkeypatch.setattr(ds, "SSHCommandRunner", lambda *_a, **_kw: host)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_pearl_on_a_gpu_without_a_power_limit_runs_under_a_clock_lock_its_delete_resets(monkeypatch):
+    host, redis = FakeHost(supported="[N/A]\n"), FakeRedis()  # a GB10 lists no supported clocks
+
+    await _service_on(host, redis, monkeypatch)._lock_clocks_of_uncapped_filler_gpus(None, _filler_payload())
+
+    assert [c for c in host.commands if " -lgc " in c] == [f"nvidia-smi -i {U[0]} -lgc 300,1800"]
+    assert await reset_pod_clock_locks(host, redis, "run1", "hk", "ex") == 1
+    assert _reset_uuids(host.commands[-1]) == [U[0]] and redis.store == {}
+
+
+@pytest.mark.asyncio
+async def test_pearl_never_starts_when_the_clock_lock_of_an_uncapped_gpu_is_refused(monkeypatch):
+    service = _service_on(FakeHost(lgc_exit=4), FakeRedis(), monkeypatch)
+
+    with pytest.raises(RuntimeError, match="refusing to start PEARL filler uncapped"):
+        await service._lock_clocks_of_uncapped_filler_gpus(None, _filler_payload())
+
+
+@pytest.mark.asyncio
+async def test_a_power_capped_filler_another_job_and_a_rental_get_no_clock_lock(monkeypatch):
+    from payload_models.payloads import GpuPowerLimit, WorkloadKind
+
+    host = FakeHost()
+    service = _service_on(host, FakeRedis(), monkeypatch)
+    for other in (
+        {"gpu_power_limits": [GpuPowerLimit(gpu_uuid=U[0], watts=300)]},
+        {"gpu_power_limits": None},
+        {"workload_kind": WorkloadKind.CUSTOMER_RENTAL},
+    ):
+        await service._lock_clocks_of_uncapped_filler_gpus(None, _filler_payload(**other))
+
+    assert host.commands == []
+
+
+def _with_create_lock(redis, *, free: bool = True):
+    lock = AsyncMock(acquire=AsyncMock(return_value=free))
+    redis.executor_create_lock = lambda executor_id: lock
+    return lock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("clock", "relocked"), [(1794, False), (2093, True)])
+async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_dropped_it(context_factory, clock, relocked):
+    from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+    from services.task.checks.gpu_clock_lock import GpuClockLockCheck
+
+    from tests.helpers import build_services
+
+    redis, host = FakeRedis(), FakeHost()
+    _with_create_lock(redis)
+    key = f"gpu_clock_lock:{U[0]}"
+    redis.store[key] = record = json.dumps(
+        {"pod_id": "run1", "miner_hotkey": "hk", "executor_id": "ex", "locked_at": 0, "min_mhz": 300, "max_mhz": 1800}
+    )
+
+    def ctx():
+        base = context_factory()
+        rented = RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={base.executor.uuid: ["filler_run1"]})
+        rows = [{"uuid": U[0], "graphics_speed": clock}]
+        return context_factory(
+            state=build_state(gpu_details=rows, rented_data=rented), services=build_services(redis=redis), runner=host
+        )
+
+    assert (await GpuClockLockCheck().run(ctx())).passed
+    assert (f"nvidia-smi -i {U[0]} -lgc 300,1800" in host.commands) is relocked
+    assert not any("-rgc" in c for c in host.commands) and redis.store[key] == record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create_running", [False, True])
+async def test_a_relock_runs_under_the_nodes_create_lock_and_leaves_the_gpu_to_a_running_create(create_running):
+    host, redis = FakeHost(), FakeRedis()
+    lock = _with_create_lock(redis, free=not create_running)
+    redis.store[f"gpu_clock_lock:{U[0]}"] = raw = json.dumps(
+        {"pod_id": "run1", "executor_id": "ex", "min_mhz": 300, "max_mhz": 1800}
+    )
+    run = host.run
+
+    async def run_under_the_lock(cmd, **kw):
+        lock.acquire.assert_awaited_once_with(blocking=False)
+        lock.release.assert_not_awaited()
+        return await run(cmd, **kw)
+
+    host.run = run_under_the_lock
+    await relock_filler_gpu(host, redis, U[0], raw)
+
+    assert any(" -lgc " in c for c in host.commands) is not create_running
+    assert lock.release.await_count == int(not create_running)
+
+
+@pytest.mark.asyncio
+async def test_a_relock_that_meets_the_fillers_delete_is_reset_again():
+    host, redis = FakeHost(), FakeRedis()
+    _with_create_lock(redis)
+    key = f"gpu_clock_lock:{U[0]}"
+    redis.store[key] = raw = json.dumps({"pod_id": "run1", "executor_id": "ex", "min_mhz": 300, "max_mhz": 1800})
+    run = host.run
+
+    async def the_delete_drops_the_record(cmd, **kw):
+        if " -lgc " in cmd:
+            del redis.store[key]
+        return await run(cmd, **kw)
+
+    host.run = the_delete_drops_the_record
+    await relock_filler_gpu(host, redis, U[0], raw)
+
+    assert _reset_uuids(host.commands[-1]) == [U[0]]

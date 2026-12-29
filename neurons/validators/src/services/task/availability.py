@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+from services.node_check_locks import NodeOfMiner
 from services.task.models import AVAILABILITY_CATEGORY, JobResult, ValidationEvent, build_msg
 
 
@@ -37,6 +38,8 @@ class ReachTarget(StrEnum):
     EXECUTOR_PORTS = "executor_ports"
     # The node as a whole: a fatal check failed (failed_check_event).
     NODE = "node"
+    # The internet, from a container on the node (ContainerOutboundCheck).
+    INTERNET = "internet"
 
 
 # The longest peer-supplied text a reading may keep: the node writes it, the portal shows it.
@@ -79,6 +82,16 @@ class AvailabilityErrorCode(StrEnum):
     NODE_ACCOUNT_UNVERIFIED = "NODE_ACCOUNT_UNVERIFIED"
     # DAH-7041: the host answered a kernel.pid_max the create refuses every rental on (HostPidMaxCheck).
     HOST_PID_MAX_UNUSABLE = "HOST_PID_MAX_UNUSABLE"
+    # DAH-6855: an executor that applies the rental egress rules itself runs a rental network without them.
+    RENTAL_EGRESS_RULES_MISSING = "RENTAL_EGRESS_RULES_MISSING"
+    # the host's lium-rentals network is one the create refuses every rental on (RentalNetworkCheck).
+    RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
+    # the host answered net.ipv4.ip_forward=0: no pod on it reaches the network (HostIpForwardCheck).
+    HOST_IP_FORWARD_DISABLED = "HOST_IP_FORWARD_DISABLED"
+    # a rented host whose Sysbox is below SYSBOX_MIN_VERSION, with the switch on (SysboxRequiredCheck)
+    SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
+    # a confirmed outbound outage from a container on the node's own rental network (ContainerOutboundCheck)
+    NO_OUTBOUND_INTERNET = "NO_OUTBOUND_INTERNET"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -95,10 +108,21 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.NODE_ACCOUNT_MISMATCH,
         # the host's own answer to the read, never a read that got none
         AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE,
+        # read back off the host's own iptables after the executor had to apply them (RentalEgressGuardCheck)
+        AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
+        AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
+        AvailabilityErrorCode.HOST_IP_FORWARD_DISABLED,
+        # the Sysbox version the node itself reported
+        AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }
 )
+
+
+# DAH-8541: the driver hold of a rented node below the floor. The backend refuses new rentals on it at once and leaves
+# the running ones, their score and the node's heartbeat alone.
+APPLIES_WHEN_FREE = "applies_when_free"
 
 
 def _is_the_nodes_own_fault(error: dict[str, Any]) -> bool:
@@ -308,7 +332,10 @@ def build_executor_unreachable_by_miner_event(
                 "that `timedatectl status` shows the clock synchronized."
             )
         else:
-            remediation = "Check the executor's log for why it refused the /upload_ssh_key request."
+            remediation = (
+                f"The executor answered: {refusal}. Its log has the cause: run "
+                "`docker logs --tail 200 executor-executor-1` on the machine and look for /upload_ssh_key."
+            )
         return build_availability_event(
             code=AvailabilityErrorCode.EXECUTOR_UNREACHABLE_BY_MINER,
             reach_source=ReachSource.MINER,
@@ -325,8 +352,11 @@ def build_executor_unreachable_by_miner_event(
         event_text="Miner could not reach this node to install the validator's key",
         impact="Score 0 for this cycle; the node is hidden from the market until a cycle reaches it.",
         remediation=(
-            "Check that the executor is running and that its API port accepts the miner's "
-            "/upload_ssh_key request."
+            "Nothing answered at the IP and port registered for this node. On the machine, `docker ps` must show the "
+            "executor container up and publishing the registered port (`EXTERNAL_PORT` in `.env`). Then run "
+            "`curl -i http://<registered IP>:<registered port>/` from another machine: any HTTP answer, even an "
+            "error, means the port is open; no answer means the IP is wrong, or a firewall or a missing router port "
+            "forward blocks it."
         ),
         what_we_saw={"executor_uuid": executor_uuid, "miner_hotkey": miner_hotkey},
     )
@@ -348,7 +378,7 @@ def is_our_own_outage(unreachable_count: int, checked_count: int) -> bool:
     return unreachable_count / checked_count > FLEET_SHARE_THAT_MEANS_OUR_OWN_OUTAGE
 
 
-def _is_the_validators_own_reading(job_result: JobResult) -> bool:
+def _is_the_validators_own_reading(job_result: JobResult, count_kept: bool = False) -> bool:
     """False for a result the validator wrote without contacting the node.
 
     A RENTED_EXECUTOR_NOT_LISTED row (DAH-3558) is the miner's answer, not a connect the validator
@@ -358,13 +388,18 @@ def _is_the_validators_own_reading(job_result: JobResult) -> bool:
     """
     errors = job_result.availability_errors
     if errors is None:
-        return False
+        # a run that reached the node but keeps the stored list (it stopped before the hold re-reads) still read it.
+        # Counted only at cycle end (count_kept): in the early tally it would make the share look trusted during our
+        # own outage, and a node published early stays hidden after the cycle
+        return count_kept and job_result.reached_the_node
     return not errors or any(error.get("reach_source") != ReachSource.MINER for error in errors)
 
 
-def _checked_and_unreachable(job_results: list[JobResult]) -> tuple[list[JobResult], list[JobResult]]:
+def _checked_and_unreachable(
+    job_results: list[JobResult], count_kept: bool = False
+) -> tuple[list[JobResult], list[JobResult]]:
     """The two sides of the outage share: the validator's own readings, and those that failed at the connect."""
-    checked_results = [result for result in job_results if _is_the_validators_own_reading(result)]
+    checked_results = [result for result in job_results if _is_the_validators_own_reading(result, count_kept)]
     # the node's own faults are never our outage: not counted in the share
     unreachable_results = [
         result
@@ -374,6 +409,12 @@ def _checked_and_unreachable(job_results: list[JobResult]) -> tuple[list[JobResu
     return checked_results, unreachable_results
 
 
+def _has_a_finding(errors: list[dict] | None) -> bool:
+    """An entry the node takes only once free is no finding of this cycle: a list of only those must never replace the
+    stored list (DAH-8541)."""
+    return any(error.get(APPLIES_WHEN_FREE) is not True for error in errors or [])
+
+
 def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) -> int:
     """Report nothing about reachability when the cycle looks like our own outage.
 
@@ -381,7 +422,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
     trusted and every result keeps what it found. Only the validator's own readings count and
     are silenced (``_is_the_validators_own_reading``).
     """
-    checked_results, unreachable_results = _checked_and_unreachable(job_results)
+    checked_results, unreachable_results = _checked_and_unreachable(job_results, count_kept=True)
     if not is_our_own_outage(len(unreachable_results), len(checked_results)):
         return 0
     for result in checked_results:
@@ -390,7 +431,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
         own_fault_entries = [
             error for error in result.availability_errors or [] if _is_the_nodes_own_fault(error)
         ]
-        result.availability_errors = own_fault_entries or None
+        result.availability_errors = own_fault_entries if _has_a_finding(own_fault_entries) else None
     return len(checked_results)
 
 
@@ -403,38 +444,70 @@ class RunningOutageTally:
     our own outage. A result from another job_batch_id is ignored. The cycle starts a fresh one.
     """
 
-    def __init__(self, job_batch_id: str, rented_executor_ids: frozenset[str] = frozenset()):
+    def __init__(
+        self, job_batch_id: str, rented_executor_ids: frozenset[str] = frozenset(), rollout_digest: str | None = None
+    ):
         self.job_batch_id = job_batch_id
+        # DAH-6951: the executor image digest the rollout tracker knew at cycle start; a registry digest other than
+        # it means a push landed in this cycle and its end opens a rollout window. None: no digest to compare with,
+        # or the tracker would open no window on a push this cycle (one opened too recently, or grace off)
+        self.rollout_digest = rollout_digest
+        self.rollout_began = False
         # the backend's rented list at cycle start: a failure is built before the result knows its rentals
         self.rented_executor_ids = rented_executor_ids
-        self.checked_count = 0
-        self.unreachable_count = 0
-        # executor uuids published early this cycle
-        self.published_early: set[str] = set()
+        # each node's newest reading, so an express check of a node the wave has counted replaces it
+        self._is_unreachable_by_node: dict[NodeOfMiner, bool] = {}
+        self._newest_run_id_by_node: dict[NodeOfMiner, int] = {}
+        # nodes published early this cycle
+        self.published_early: set[NodeOfMiner] = set()
 
-    def add(self, job_results: list[JobResult]) -> list[JobResult]:
+    @property
+    def checked_count(self) -> int:
+        return len(self._is_unreachable_by_node)
+
+    @property
+    def unreachable_count(self) -> int:
+        return sum(self._is_unreachable_by_node.values())
+
+    def add(
+        self, job_results: list[JobResult], miner_hotkey: str, *, include_rented: bool = False
+    ) -> list[JobResult]:
         """Count one miner's results; return those that may be published now (none while the share is untrusted)."""
         checked, unreachable = _checked_and_unreachable(
-            [result for result in job_results if result.job_batch_id == self.job_batch_id]
+            [
+                result
+                for result in job_results
+                if result.job_batch_id == self.job_batch_id and not self._is_older_than_counted(result, miner_hotkey)
+            ]
         )
-        self.checked_count += len(checked)
-        self.unreachable_count += len(unreachable)
+        for is_unreachable, results in ((False, checked), (True, unreachable)):
+            for result in results:
+                node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+                self._is_unreachable_by_node[node] = is_unreachable
+                if result.run_id is not None:
+                    self._newest_run_id_by_node[node] = result.run_id
         if self.checked_count < SMALLEST_FLEET_THAT_CAN_SHOW_AN_OUTAGE or is_our_own_outage(
             self.unreachable_count, self.checked_count
         ):
             return []
-        # DAH-5635: a rented node waits for the cycle, so its pod's reboot streak counts once
+        # DAH-5635: a rented node the wave checked waits for the cycle, so its pod's reboot streak counts once
         return [
             result
             for result in checked
-            if result.availability_errors
+            if _has_a_finding(result.availability_errors)
             and not result.is_successful
-            and not result.is_rented
-            and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
+            and (
+                include_rented
+                or not (result.is_rented or str(result.executor_info.uuid).lower() in self.rented_executor_ids)
+            )
         ]
 
+    def _is_older_than_counted(self, result: JobResult, miner_hotkey: str) -> bool:
+        node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+        return result.run_id is not None and result.run_id < self._newest_run_id_by_node.get(node, 0)
+
     def restore_published_early(
-        self, job_results: list[JobResult], published_before: dict[str, list[dict]]
+        self, job_results: list[JobResult], published_before: dict[str, list[dict]], miner_hotkey: str
     ) -> None:
         """After the cycle-end silencer fired: a node published early gets back the list the last cycle
         published for it (published_before), so a node hidden before this cycle stays hidden and one
@@ -443,7 +516,7 @@ class RunningOutageTally:
         """
         for result in job_results:
             uuid = str(result.executor_info.uuid)
-            if uuid not in self.published_early:
+            if NodeOfMiner.of(miner_hotkey, uuid) not in self.published_early:
                 continue
             before = published_before.get(uuid.lower())
             if before is None:
@@ -454,8 +527,19 @@ class RunningOutageTally:
 
 # DAH-5395: the failure reasons that hide the node at once. Any other failed run keeps the backend's usual rule.
 # RENTAL_PROBE_NOT_YET_PROVEN (DAH-7044): a node is first listed by a rental probe that passed.
+# EXECUTOR_IMAGE_UNOFFICIAL: only a free node fails it (a rented one passes), and it must take no new rental until the
+# image can be confirmed; the backend's own rule takes a free node off only for an outdated image.
 REASONS_THAT_HIDE_AT_ONCE = frozenset(
-    {"GPU_DETAILS_MISMATCH", "GPU_UUID_CHANGED", "LOGIN_USER_NOT_ROOT", "NVLINK_FAULT", "RENTAL_PROBE_NOT_YET_PROVEN"}
+    {
+        "EXECUTOR_IMAGE_UNOFFICIAL",
+        "GPU_DETAILS_MISMATCH",
+        "GPU_UUID_CHANGED",
+        "LOGIN_USER_NOT_ROOT",
+        "NVLINK_FAULT",
+        "NVIDIA_DRIVER_BELOW_MINIMUM",
+        "RECLAIMABLE_SECURE_REJECTED",
+        "RENTAL_PROBE_NOT_YET_PROVEN",
+    }
 )
 
 
@@ -464,19 +548,64 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # mismatch not confirmed)
 # (DAH-7044: an unreadable rental-probe record, or a probe the validator cannot run for a reason on its own side,
 # neither lists an unproven node nor hides a proven one)
+# (GPU_FOREIGN_PROCESS: the GPU usage check is fatal and runs before the later checks re-read the stored holds)
+# (GPU_LOST_CARDS_WITHHELD: a pod's new cards withheld stops the run where an unread pod does)
+# (GPU_REANCHOR_REFUSED: a refused re-anchor stops the run before the stored checks)
 REASONS_THAT_KEEP_STORED = frozenset(
-    {"GPU_LOST_POD_UNREAD", "NVML_DIGEST_UNREAD", "RENTAL_PROBE_PROOF_UNREADABLE", "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR"}
+    {
+        "GPU_FOREIGN_PROCESS",
+        "GPU_LOST_CARDS_WITHHELD",
+        "GPU_LOST_POD_UNREAD",
+        "GPU_REANCHOR_REFUSED",
+        "NVML_DIGEST_UNREAD",
+        "RENTAL_PROBE_PROOF_UNREADABLE",
+        "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR",
+    }
 )
+
+
+# A check that could not read the state its availability error depends on: an empty list would clear an error it may
+# still hold, so a run with one of these and no error of its own keeps what the backend stored, passing or not.
+REASONS_STATE_UNREAD = frozenset({"CONTAINER_OUTBOUND_STATE_UNREAD"})
 
 
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
-    REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
+    REASONS_THAT_KEEP_STORED, or with an event in REASONS_STATE_UNREAD, sends None when it found none, so the backend
+    keeps what it stored."""
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
         return errors or None
+    if any(e.reason_code in REASONS_STATE_UNREAD for e in events):
+        return errors or None
     return errors
+
+
+def is_partial_report(result: JobResult) -> bool:
+    """The backend's test for a report whose list replaces only the reason codes it carries (its
+    is_partial_availability_report): a run ended by a reason in REASONS_THAT_KEEP_STORED, or an unscored run whose
+    own session closed in the port check."""
+    event = result.validation_event
+    if event is None:
+        return False
+    return event.reason_code in REASONS_THAT_KEEP_STORED or (
+        result.scored_at is None
+        and event.check_id == "executor.validate.port_connectivity"
+        and event.reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE"
+    )
+
+
+def list_after_report(sent: list[dict], before: list[dict] | None, partial: bool) -> list[dict] | None:
+    """The node's list on the backend after this report, which is what the outage restore puts back. A partial
+    report keeps the last list's entries for every reason code it does not carry; with no last list known, the
+    backend's list is unknown (None)."""
+    if not partial:
+        return list(sent)
+    if before is None:
+        return None
+    codes = {error.get("reason_code") for error in sent}
+    return list(sent) + [error for error in before if error.get("reason_code") not in codes]
 
 
 def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEvent | None:
@@ -496,7 +625,6 @@ def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEve
         reach_target=ReachTarget.NODE,
         event_text="The node failed a verification check",
         impact="Hidden and takes no new rentals until a check passes; a rental already on it is not touched",
-        remediation="See the failed check's message for the cause. The node is listed again on the first check "
-        "that passes.",
+        remediation=f"{last_event.remediation} The node is listed again on the first check that passes.".lstrip(),
         what_we_saw={"failed_check": last_event.check_id, "failed_reason": last_event.reason_code},
     )

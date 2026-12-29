@@ -61,6 +61,7 @@ async def kernel_gpu_view_with_source(ctx: Context) -> KernelGpuViews:
             state.kernel_gpu_foreign_mounts,
             state.kernel_gpu_minors,
             state.kernel_gpu_pcis,
+            state.kernel_gpu_read_failed,
         )
         container = KernelGpuView(state.container_kernel_gpu_uuids, state.container_kernel_gpu_foreign_mounts)
         return KernelGpuViews(view, state.kernel_gpu_view_source, container, state.host_all_kernel_gpu_uuids)
@@ -147,6 +148,7 @@ class BannedProviderCheck:
                 ctx.state,
                 kernel_gpu_uuids=kernel_uuids,
                 kernel_gpu_uuids_read_attempted=True,
+                kernel_gpu_read_failed=view.read_failed,
                 kernel_gpu_foreign_mounts=foreign_mounts,
                 kernel_gpu_view_source=source,
                 container_kernel_gpu_uuids=container.uuids,

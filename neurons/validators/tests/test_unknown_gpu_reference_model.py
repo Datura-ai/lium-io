@@ -56,7 +56,8 @@ def test_every_candidate_is_a_scored_model_with_the_registry_sizes():
         assert model in GPU_MODEL_RATES
         reference_sizes_mb = set(GPU_VRAM_SIZES_MB[model]) - MOD_ONLY_SIZES_MB.get(model, set())
         assert sorted(size * 1024 for size in sizes_gb) == sorted(reference_sizes_mb)
-    assert set(GPU_MODEL_RATES) <= set(GPU_REFERENCE_TABLE)
+    # DAH-5863: the GB10 is scored but never a reference: its unified memory says nothing about a discrete card's
+    assert set(GPU_MODEL_RATES) - set(GPU_REFERENCE_TABLE) == {"NVIDIA GB10"}
 
 
 @pytest.mark.parametrize("vram_mb", [8000, 15352, 23028, 46068, 81559, 140000, 183359, 275040])
@@ -234,7 +235,7 @@ async def test_the_result_is_scored_as_the_reference_and_keeps_the_card_name_in_
         "unknown": [_make_pcc_job("unknown", result.gpu_model, 1)],
         "honest": [_make_pcc_job("honest", reference, 1)],
     }
-    await _run_with_production_config(jobs)
+    _run_with_production_config(jobs)
     unknown, honest = jobs["unknown"][0], jobs["honest"][0]
     assert unknown.eligible_for_rental_share is honest.eligible_for_rental_share
     assert unknown.effective_rate == honest.effective_rate

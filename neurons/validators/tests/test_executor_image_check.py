@@ -13,11 +13,14 @@ from services.executor_image_policy import (
     ImageVerdict,
 )
 from services.default_docker_image_digest_service import executor_build_published as real_executor_build_published
+from services.task.availability import run_availability_errors
 from services.task.checks.executor_image import ExecutorImageCheck
+from services.task.checks.finalize import FinalizeCheck
+from services.task.checks.score import ScoreCheck
 from services.task.messages import ExecutorImageMessages as Msg
 from services.task.score_calculator import calculate_scores
 
-from tests.helpers import build_context_config, build_state, make_context
+from tests.helpers import build_context_config, build_services, build_state, make_context
 
 EXECUTOR_DIGEST = f"sha256:{'a' * 64}"
 STALE_DIGEST = f"sha256:{'c' * 64}"
@@ -97,19 +100,25 @@ async def test_rented_outdated_executor_passes_and_keeps_its_incentive():
 @pytest.mark.asyncio
 async def test_unobservable_executor_digest_is_unofficial(no_registry_lookup_for_executor_build):
     no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
-    context = make_context(
+    ctx = make_context(
         config=build_context_config(executor_image_snapshot=policy()),
-        state=build_state(
-            specs={"docker": {"containers": []}},
-            rented_data=rented_data(),
-        ),
+        services=build_services(score_calculator=calculate_scores),
+        state=build_state(gpu_model="NVIDIA H200", specs={"docker": {"containers": []}}, rented_data=rented_data()),
+        collateral_deposited=True,
+        rented=True,
     )
 
-    result = await ExecutorImageCheck().run(context)
+    result = await ExecutorImageCheck().run(ctx)
 
     assert result.passed is True  # rented: the rental stays, the score path zeroes the incentive
     assert result.updates["state"].executor_image_report.status is ImageVerdict.UNOFFICIAL
     assert result.event.reason_code == "EXECUTOR_IMAGE_UNOFFICIAL"
+    # the final result tells the provider the image was unverified, never outdated
+    for check in (ScoreCheck(), FinalizeCheck()):
+        ctx = ctx.model_copy(update=result.updates)
+        result = await check.run(ctx)
+    assert "could not be verified" in result.event.remediation
+    assert "outdated" not in result.event.remediation
 
 
 def test_score_calculator_zeroes_an_outdated_free_node():
@@ -210,14 +219,17 @@ async def test_an_older_published_build_fails_only_a_free_node(no_registry_looku
 
 @pytest.mark.asyncio
 async def test_current_build_needs_no_registry_lookup(no_registry_lookup_for_executor_build):
+    bound = specs()
+    bound["docker"]["containers"].append({"container_id": "other-id", "digest": STALE_DIGEST, "name": "x-executor-2"})
     context = make_context(
         config=build_context_config(executor_image_snapshot=policy()),
-        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
+        state=build_state(specs=bound, rented_data=SimpleNamespace(executors={})),
     )
 
     result = await ExecutorImageCheck().run(context)
 
     assert result.passed is True
+    assert result.updates["state"].executor_image_report.status is ImageVerdict.CURRENT
     no_registry_lookup_for_executor_build.assert_not_awaited()
 
 
@@ -300,3 +312,93 @@ def test_only_an_outdated_image_text_says_a_rented_node_keeps_its_incentive():
     assert "keeps its rental and incentive" in outdated_image_remediation("executor:latest", "OUTDATED")
     unofficial = outdated_image_remediation("executor:latest", "UNOFFICIAL")
     assert "incentive" not in unofficial and unofficial.endswith("stopped-updating.")
+
+
+LOOKALIKE = {"container_id": "lookalike-id", "digest": EXECUTOR_DIGEST, "name": "x-executor-1"}
+
+
+# the scrape binds the executor to the container it runs in; another container's image never stands in for it, and a
+# free node that fails on it is hidden at once, not left rentable until a sweep
+@pytest.mark.parametrize("docker_fields", [{"container_id": ""}, {"container_id": "agent-id"}, {}])
+@pytest.mark.asyncio
+async def test_a_current_image_in_another_container_never_reads_current(
+    docker_fields, no_registry_lookup_for_executor_build
+):
+    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
+    node_specs = {"docker": {**docker_fields, "containers": [LOOKALIKE]}}
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=node_specs, rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+    hidden = run_availability_errors(False, [result.event])
+
+    assert result.passed is False
+    assert result.updates["state"].executor_image_report.status is ImageVerdict.UNOFFICIAL
+    assert [e["what_we_saw"]["failed_reason"] for e in hidden] == ["EXECUTOR_IMAGE_UNOFFICIAL"]
+
+
+@pytest.mark.asyncio
+async def test_an_unbound_executor_is_told_its_image_could_not_be_verified(no_registry_lookup_for_executor_build):
+    # same hiding verdict as an unofficial build, but nothing showed a mismatch, so the text says the image was not read
+    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs={"docker": {"containers": []}}, rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert result.passed is False
+    assert result.event.reason_code == "EXECUTOR_IMAGE_UNOFFICIAL"
+    assert result.event.event == Msg.UNVERIFIED.event
+    assert result.event.remediation == Msg.UNVERIFIED.remediation
+    assert "not running the current" not in result.event.remediation
+
+
+def test_an_unbound_executors_incentive_line_says_its_image_could_not_be_verified():
+    # the no-pay line carries the event's text: an unread image is unverified, not shown to be another build
+    from incentive.miner_incentive_log import MinerLogLine
+
+    report = {"status": "UNOFFICIAL", "observed_digest": None, "expected_ref": "executor:latest"}
+    result = SimpleNamespace(
+        executor_info=SimpleNamespace(uuid="node"), gpu_model="NVIDIA H200", gpu_count=1, executor_image_report=report
+    )
+
+    line = MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"])
+
+    assert "not running the current" not in line.message
+    assert Msg.UNVERIFIED.remediation in line.message
+    # a digest that was read and is not ours keeps the unofficial text
+    report["observed_digest"] = STALE_DIGEST
+    assert "not running the current" in MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"]).message
+
+
+@pytest.mark.asyncio
+async def test_a_build_the_registry_says_we_never_published_keeps_the_unofficial_text(
+    no_registry_lookup_for_executor_build,
+):
+    no_registry_lookup_for_executor_build.return_value = False
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=specs(executor_digest=STALE_DIGEST), rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert result.event.event == Msg.UNOFFICIAL.event
+    assert "not running the current" in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_a_cvm_skip_still_sends_an_empty_list():
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
+        tdx_attestation_passed=True,
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert run_availability_errors(True, [result.event]) == []

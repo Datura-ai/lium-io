@@ -8,6 +8,7 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 import asyncssh
 
 from core.config import settings
+from core.log_message import _m as _m, _StructuredMessage as _StructuredMessage, get_extra_info as get_extra_info
 
 # Create a ContextVar to hold the context information
 context = contextvars.ContextVar("context", default="TaskService")
@@ -120,22 +121,6 @@ def wait_for_services_sync(timeout=30):
                 raise e
             logger.warning("Waiting for services to be available...")
             time.sleep(1)
-
-
-def get_extra_info(extra: dict) -> dict:
-    try:
-        task = asyncio.current_task()
-        coro_name = task.get_coro().__name__ if task else "NoTask"
-        task_id = id(task) if task else "NoTaskID"
-    except Exception:
-        coro_name = "NoTask"
-        task_id = "NoTaskID"
-    extra_info = {
-        "coro_name": coro_name,
-        "task_id": task_id,
-        **extra,
-    }
-    return extra_info
 
 
 def _apply_asyncssh_log_level(asyncssh_logger: logging.Logger | None = None) -> int:
@@ -253,26 +238,6 @@ def get_logger(name: str):
     dictConfig(LOGGING)
     logger = logging.getLogger(name)
     return logger
-
-
-class _StructuredMessage:
-    """Holds message and extra data for structured logging."""
-    def __init__(self, message: str, extra: dict = None):
-        self.message = message
-        self.extra = extra or {}
-
-    def __str__(self):
-        # Just return the message for JSON formatter (extra is extracted separately)
-        return self.message
-
-    def to_full_string(self) -> str:
-        """Return message with full JSON extra data for database storage."""
-        return "%s >>> %s" % (self.message, json.dumps(self.extra, default=str))
-
-
-def _m(message: str, extra: dict = None):
-    """Helper to create structured log messages."""
-    return _StructuredMessage(message, extra)
 
 
 async def retry_ssh_command(

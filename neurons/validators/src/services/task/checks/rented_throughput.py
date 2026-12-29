@@ -29,15 +29,20 @@ from ..messages import render_message, rented_throughput_remediation
 from ..pipeline import CheckResult, Context
 from ..runner import SSHCommandResult
 from .container_download_speed import (
-    _DOWNLOAD_SCRIPT,
-    _FETCH_SCRIPT,
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
+    FETCH_TIMEOUT_SECONDS,
+    LONG_MARK,
+    PATH_BEGIN,
     UPLOAD_HTTP_ERROR_READINGS_HELD,
     ContainerDownloadSpeedCheck,
     _is_slow,
     download_speed_command,
+    network_script,
     parse_download_speed,
+    parse_path,
+    path_seconds,
+    record_download,
 )
 from .rented_gpu_drop import POD_STATUS_RUNNING
 from .task_time import task_seconds_left
@@ -47,7 +52,8 @@ logger = logging.getLogger(__name__)
 DISK_PROBE_BYTES = 256 * 1024 * 1024
 DISK_TIMEOUT_SECONDS = 60
 # the 2 s busy window, the disk-pressure reading (2 s snapshots, syncfs poll cap), the disk probe (direct, then
-# buffered), both fetches and a second container start
+# buffered), both fetches and a second container start. The record-only path read (DAH-7387) is not in it: it runs
+# only when the cycle also has path_seconds() left, so it never turns a due reading into a late skip.
 COMMAND_TIMEOUT_SECONDS = 270 + SNAPSHOT_SECONDS + SYNCFS_POLL_SECONDS
 # the upload's own fetch time; it runs only while the fleet rule is enforced, so record-only it costs no cycle time
 UPLOAD_SECONDS = 30
@@ -61,8 +67,8 @@ def _with_upload() -> bool:
     return bool(settings.CONTAINER_SPEED_FLEET_RULE_ENFORCED)
 
 
-def command_timeout_seconds() -> int:
-    return COMMAND_TIMEOUT_SECONDS + (UPLOAD_SECONDS if _with_upload() else 0)
+def command_timeout_seconds(path: bool = False) -> int:
+    return COMMAND_TIMEOUT_SECONDS + (UPLOAD_SECONDS if _with_upload() else 0) + (path_seconds() if path else 0)
 
 
 def min_task_seconds_left() -> int:
@@ -73,15 +79,20 @@ LATE_SKIPS_BEFORE_VERDICT = 3
 # cycle time kept after a Redis save, to finish the cycle
 SAVE_RESERVE_SECONDS = 5
 RETRY_SECONDS = 30 * 60
+# READINGS_BEFORE_VERDICT failing readings of a side among its last WINDOW_READINGS measured ones zero the score: a
+# node that stalls on and off passes its retry and fails the next scheduled reading, which a streak a pass resets
+# never counted
 READINGS_BEFORE_VERDICT = 2
-# a failed reading older than this (its retry never ran, e.g. the node was unrented in between) does not count
-# "in a row" with the next one: RETRY_SECONDS plus LATE_SKIPS_BEFORE_VERDICT late cycles fit well inside it
+WINDOW_READINGS = 3
+# slack in the window's age bound (_window_seconds): a retry plus LATE_SKIPS_BEFORE_VERDICT late cycles fit inside it
 STREAK_GAP_SECONDS = 3 * RETRY_SECONDS
 BUSY_WINDOW_SECONDS = 2
 DISK_MARKER = "lium_disk"
 SNAP_MARKER = "lium_tp"
 _REDIS_PREFIX = "rented_throughput"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
+# renamed from "disk_failures" (still read once), so a revert starts the disk streak at zero
+_DISK_STREAK_FIELD = "disk_strikes"
 # The rented pods' own traffic while the probe measured a side (their network namespace's interfaces around the fetch
 # container, their container cgroup's io.stat around the disk container) at or above these is renter load on what the
 # probe measured. Only the pods' own counters count, so traffic the host makes anywhere else cannot excuse a slow node.
@@ -102,7 +113,8 @@ _UNSAVED: dict[str, _State] = {}
 # init's (/proc/1/net/dev), read only when /proc/1 is the host's; else no rx/tx and a slow network side is inconclusive.
 # The devices under the docker root (the probe's writable layer) are host_disk.DOCKER_ROOT_DEVICES. Then bytes
 # received and sent on the physical NICs and sectors
-# moved (and requests completed) per whole disk (/proc/diskstats is not namespaced), twice BUSY_WINDOW_SECONDS apart
+# moved (and requests completed) per docker-root device in $dv, a loop or dm device included (/proc/diskstats is
+# not namespaced; a list of whole-disk names left a loop-image docker root unmeasured), twice BUSY_WINDOW_SECONDS apart
 # before the probe, then again after the disk container and after the fetch container (throughput_command).
 _COUNTER_SNAPSHOTS = (
     # Only physical NICs (a sysfs `device` link) are counted: disjoint, so a bond, bridge, VLAN or OVS port can neither
@@ -144,11 +156,19 @@ _COUNTER_SNAPSHOTS = (
     'np=split(ph, q, " "); for (i=1; i<=np; i++) phy[q[i]]=1} '
     "NR>2 && (np ? ($1 in phy) : keep($1) && !(($1 in mst) && keep(mst[$1]))){r+=$2; t+=$10; k++} "
     'END{if (k) printf "rx=%.0f tx=%.0f", r, t}\') '
-    "io=$(awk '$3~/^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|md[0-9]+)$/{printf \"%s:%.0f:%.0f,\", $3, $6+$10, $4+$8}' "
+    "io=$(awk -v ds=\" $(echo $dv) \" 'index(ds, \" \"$3\" \"){printf \"%s:%.0f:%.0f,\", $3, $6+$10, $4+$8}' "
     '/proc/diskstats) pod=$(pods)"; }; '
     f"snap; sleep {BUSY_WINDOW_SECONDS}; snap; "
 )
 _SNAPSHOT = DOCKER_ROOT_DEVICES + _COUNTER_SNAPSHOTS
+# Passes the fetch container's output through and snaps the counters the moment its fetches are done, so the record-only
+# path read after them (pings, the long-RTT flow) stays out of the network side's interval. The snap after the container
+# still comes and is the interval's end only when the marker never printed (the container died early). One more snap
+# comes right after the long download.
+SNAP_AT_PATH = (
+    ' | while IFS= read -r l || [ -n "$l" ]; do echo "$l"; '
+    f'case "$l" in {PATH_BEGIN}|"{LONG_MARK} "*) snap;; esac; done'
+)
 # In the probe container, whose writable layer sits on the disk a renter's container writes to. O_DIRECT where the
 # filesystem takes it, else buffered with the fsync timed in; a timed-out write is the slow reading itself.
 _DISK_SCRIPT = (
@@ -163,7 +183,12 @@ _DISK_SCRIPT = (
 
 
 def throughput_command(
-    sysbox: bool, containers: list[str], *, read_pressure: bool = True, skip_under_pressure: bool = False
+    sysbox: bool,
+    containers: list[str],
+    *,
+    read_pressure: bool = True,
+    skip_under_pressure: bool = False,
+    path: bool = True,
 ) -> str:
     """The disk-pressure reading (read_pressure), the busy snapshot, then one probe container per side with the
     counters after each: what the renter's pods moved while that side was measured. The reading goes first so its
@@ -176,7 +201,8 @@ def throughput_command(
     probe = (
         download_speed_command(sysbox, _DISK_SCRIPT)
         + "; snap; "
-        + download_speed_command(sysbox, _FETCH_SCRIPT if _with_upload() else _DOWNLOAD_SCRIPT)
+        + download_speed_command(sysbox, network_script(upload=_with_upload(), path=path))
+        + (SNAP_AT_PATH if path else "")
         + "; snap"
     )
     if not read_pressure:
@@ -302,6 +328,22 @@ def _pods_moved(
     )
 
 
+def _incomplete(a: _Snap, b: _Snap, side: int, pods: int) -> bool:
+    """One of the first `pods` rented pods was not readable in both snapshots, or was reset between them."""
+    first = list(a[3].items())[:pods]
+    return sum(_both(c[side], b[3].get(pid, (None, None))[side]) for pid, c in first) < pods
+
+
+def long_read_quiet(stdout: str, pods: int, seconds: float) -> bool:
+    """The rented pods are known to have left the link alone while the long download ran for `seconds`. The download does
+    not wait for a snapshot, so all they moved since the one before its container started counts as moved during it."""
+    snaps = _parse_snaps(stdout)[0]
+    if len(snaps) < 5 or _incomplete(snaps[2], snaps[4], 0, pods):
+        return False
+    moved = _pods_moved(snaps[2], snaps[4], 0)
+    return moved is not None and max(moved) * (snaps[4][0] - snaps[2][0]) * 8 / 1e6 < DURING_NET_MBPS * seconds
+
+
 def pods_incomplete(stdout: str, pods: int) -> tuple[bool, bool]:
     """(network, disk): one of the first `pods` rented pods (the running ones, listed first) was not readable both when
     that side's measurement began and when it ended (stopped or restarted mid-probe, a counter reset, never readable,
@@ -309,13 +351,7 @@ def pods_incomplete(stdout: str, pods: int) -> tuple[bool, bool]:
     snaps, _ = _parse_snaps(stdout)
     if len(snaps) < 4:
         return pods > 0, pods > 0
-
-    def incomplete(a: _Snap, b: _Snap, side: int) -> bool:
-        first = list(a[3].items())[:pods]
-        both = [pid for pid, c in first if _both(c[side], b[3].get(pid, (None, None))[side])]
-        return len(both) < pods
-
-    return incomplete(snaps[2], snaps[3], 0), incomplete(snaps[1], snaps[2], 1)
+    return _incomplete(snaps[2], snaps[3], 0, pods), _incomplete(snaps[1], snaps[2], 1, pods)
 
 
 def pods_provenance(stdout: str) -> tuple[str | None, str | None]:
@@ -377,10 +413,26 @@ def _excuse(side: str, renter_io: bool, maybe_renter_io: bool, unsure: bool) -> 
     return "inconclusive" if maybe_renter_io or unsure else "fail"
 
 
-def _step(failures: int, side: str) -> int:
-    """One streak per side: a side that measures and passes ends its own streak whatever the other side says; no
-    verdict and inconclusive keep it."""
-    return failures + 1 if side == "fail" else (0 if side == "pass" else failures)
+def _window_seconds() -> float:
+    # a fail, its passing retry and the next scheduled reading fit inside it, so a pass between two fails erases neither
+    return 2 * settings.RENTED_THROUGHPUT_INTERVAL_HOURS * 3600 + STREAK_GAP_SECONDS
+
+
+def _slide(window: list[list], side: str, now: float) -> list[list]:
+    """One window per side: its last WINDOW_READINGS measured verdicts ([at, "fail" | "pass"]). No verdict and
+    inconclusive add nothing, so they neither strike nor pass. Entries older than _window_seconds() drop out, except
+    while the side's verdict stands; a standing verdict ends with the side's next pass, as it always has."""
+    if _fails(window) >= READINGS_BEFORE_VERDICT and side == "pass":
+        return [[now, side]]
+    if _fails(window) < READINGS_BEFORE_VERDICT:
+        window = [entry for entry in window if now - entry[0] <= _window_seconds()]
+    if side in ("fail", "pass"):
+        window = [*window, [now, side]]
+    return window[-WINDOW_READINGS:]
+
+
+def _fails(window: list[list]) -> int:
+    return sum(verdict == "fail" for _, verdict in window)
 
 
 def slow_detail(state: _State) -> str:
@@ -394,13 +446,15 @@ def slow_detail(state: _State) -> str:
         # each failed endpoint against its own minimum: an upload is judged by the upload one (lio#2411)
         mins = {"download": reading.get("min_mbps"), "upload": reading.get("min_upload_mbps", reading.get("min_mbps"))}
         kinds = sorted({"upload" if entry.split(" ", 1)[0] in _UPLOAD_NAMES else "download" for entry in slow})
+        # "measured" only over rates: an unfinished upload names no rate
+        said = " measured" if all(entry.endswith(" Mbps") for entry in slow) else ""
         if not slow or not all(mins[kind] for kind in kinds):
             parts.append("network")
         elif len({mins[kind] for kind in kinds}) == 1:
-            parts.append(f"network: {', '.join(slow)} measured, {mins[kinds[0]]:g} Mbps required")
+            parts.append(f"network: {', '.join(slow)}{said}, {mins[kinds[0]]:g} Mbps required")
         else:
             need = ", ".join(f"{mins[kind]:g} Mbps {kind}" for kind in kinds)
-            parts.append(f"network: {', '.join(slow)} measured, {need} required")
+            parts.append(f"network: {', '.join(slow)}{said}, {need} required")
     if state.disk_failures >= READINGS_BEFORE_VERDICT:
         mb, need = (reading.get("disk") or {}).get("mb_per_s"), reading.get("disk_min_mb_per_s")
         # a standing verdict can carry a later passing, excused or unjudged write; only a write this reading judged
@@ -416,6 +470,9 @@ class _State:
     failures_in_a_row: int = 0
     net_failures: int = 0
     disk_failures: int = 0
+    # each side's window (_slide); the failure counts above are its fails, kept so a revert reads a streak
+    net_window: list[list] = field(default_factory=list)
+    disk_window: list[list] = field(default_factory=list)
     reading: dict[str, Any] = field(default_factory=dict)
     measured: bool = False
     # DAH-5244: readings in a row whose probe container was left out under disk pressure; at
@@ -424,7 +481,9 @@ class _State:
     late_skips: int = 0
 
     def next_due_at(self) -> float:
-        if self.failures_in_a_row > 0 or self.reading.get("inconclusive"):
+        # a side whose last measured verdict failed is retried; an older fail still in its window keeps the usual cadence
+        last_failed = any(window and window[-1][1] == "fail" for window in (self.net_window, self.disk_window))
+        if last_failed or self.failures_in_a_row >= READINGS_BEFORE_VERDICT or self.reading.get("inconclusive"):
             return self.at + RETRY_SECONDS
         return self.at + settings.RENTED_THROUGHPUT_INTERVAL_HOURS * 3600
 
@@ -432,11 +491,17 @@ class _State:
     def from_raw(cls, raw: Any) -> _State | None:
         try:
             data = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+            at = float(data["at"])
+            net_failures = int(data.get("net_failures", 0))
+            disk_failures = int(data.get(_DISK_STREAK_FIELD, data.get("disk_failures", 0)))
             return cls(
-                at=float(data["at"]),
+                at=at,
                 failures_in_a_row=int(data.get("failures_in_a_row", 0)),
-                net_failures=int(data.get("net_failures", 0)),
-                disk_failures=int(data.get("disk_failures", 0)),
+                net_failures=net_failures,
+                disk_failures=disk_failures,
+                # a state saved before the windows: its streak's fails, all at its last reading
+                net_window=[[float(a), str(v)] for a, v in data.get("net_window", [[at, "fail"]] * net_failures)],
+                disk_window=[[float(a), str(v)] for a, v in data.get("disk_window", [[at, "fail"]] * disk_failures)],
                 reading=dict(data.get("reading") or {}),
                 measured=bool(data.get("measured")),
                 probe_skips_in_a_row=int(data.get("probe_skips_in_a_row", 0)),
@@ -462,13 +527,14 @@ class RentedThroughputCheck:
     container that never reports and a disk write that fails or reports nothing are inconclusive too. Only an HTTP
     error or an endpoint the validator cannot reach either stays no verdict (not the node's doing). When the
     rented pods themselves moved DURING_* on that resource while the probe measured it (their own network namespace
-    and container cgroup counters, not the host's), a failing side is no verdict, counting only pods whose cgroup or
+    and container cgroup counters, not the host's), a failing side is no verdict (a failing network side only when
+    that traffic plus the probe reached each failed endpoint's floor, so the link carried it), counting only pods whose cgroup or
     namespace held just the container's own processes; a pod with a foreign (host) process adds nothing, and one that
     cannot be read makes it inconclusive; an unsure measurement stays inconclusive. Incomplete pod counters (a pod stopped, restarted or unreadable) make a
     failing side inconclusive too. Inconclusive = no strike and no pass however many in a row (owner decision: IO that
     cannot be attributed never fails a node), re-probed after RETRY_SECONDS.
-    READINGS_BEFORE_VERDICT failing readings of one side in a row (RETRY_SECONDS apart; a side's lone failure older than
-    STREAK_GAP_SECONDS starts no streak) zero the score
+    READINGS_BEFORE_VERDICT failing readings among one side's last WINDOW_READINGS measured ones (a pass between them
+    hides neither; an entry older than _window_seconds() drops out) zero the score
     (RENTED_THROUGHPUT_SLOW) until that side passes a reading; so do LATE_SKIPS_BEFORE_VERDICT due readings in a row
     skipped for too little cycle time (RENTED_THROUGHPUT_NOT_RUN), until a reading completes. Non-fatal: the rental keeps running.
 
@@ -528,7 +594,9 @@ class RentedThroughputCheck:
             return self._skipped(ctx, "too little cycle time left")
 
         skip_under_pressure = await self._reserve_probe_skip(ctx, key, state)
-        reading, net, disk = await self._measure_and_judge(ctx, skip_under_pressure=skip_under_pressure)
+        # DAH-7387: the record-only path read only when the cycle has its seconds too; else the reading runs without it
+        path = task_seconds_left(ctx) >= min_task_seconds_left() + path_seconds()
+        reading, net, disk = await self._measure_and_judge(ctx, skip_under_pressure=skip_under_pressure, path=path)
         if reading.pop("upload_refused", False) and net == "none":
             # DAH-6887: the upload endpoint's HTTP errors hold the network side for a bounded number of readings
             held = int(state.reading.get("upload_http_errors_in_a_row", 0)) + 1
@@ -536,17 +604,16 @@ class RentedThroughputCheck:
             if held > UPLOAD_HTTP_ERROR_READINGS_HELD:
                 net = reading["network_verdict"] = "pass"
         reading["inconclusive"] = "inconclusive" in (net, disk)
-        net_failures, disk_failures = state.net_failures, state.disk_failures
-        if now - state.at > STREAK_GAP_SECONDS:
-            # per side, only a strike short of a verdict expires: a standing SLOW stays until a reading passes
-            net_failures, disk_failures = (n if n >= READINGS_BEFORE_VERDICT else 0 for n in (net_failures, disk_failures))
-        net_failures, disk_failures = _step(net_failures, net), _step(disk_failures, disk)
+        net_window, disk_window = _slide(state.net_window, net, now), _slide(state.disk_window, disk, now)
+        net_failures, disk_failures = _fails(net_window), _fails(disk_window)
         failures = max(net_failures, disk_failures)
         state = _State(
             at=now,
             failures_in_a_row=failures,
             net_failures=net_failures,
             disk_failures=disk_failures,
+            net_window=net_window,
+            disk_window=disk_window,
             reading=reading,
             measured=not {"none", "inconclusive"} & {net, disk},
             probe_skips_in_a_row=state.probe_skips_in_a_row + 1 if "probe_skipped" in reading else 0,
@@ -582,7 +649,7 @@ class RentedThroughputCheck:
         return await self._save(ctx, key, reserved, timeout=budget)
 
     async def _measure_and_judge(
-        self, ctx: Context, *, skip_under_pressure: bool = False
+        self, ctx: Context, *, skip_under_pressure: bool = False, path: bool = True
     ) -> tuple[dict[str, Any], str, str]:
         """The reading and each side's verdict: "fail", "pass", "none" (no verdict) or "inconclusive"
         (a slow side that may not be the host's fault: no strike, re-probed sooner)."""
@@ -602,8 +669,9 @@ class RentedThroughputCheck:
                 ],
                 read_pressure=settings.DISK_PRESSURE_CHECK_ENABLED,
                 skip_under_pressure=skip_under_pressure,
+                path=path,
             ),
-            timeout=command_timeout_seconds(),
+            timeout=command_timeout_seconds(path),
             retryable=False,
         )
         stdout = result.stdout or ""
@@ -647,6 +715,19 @@ class RentedThroughputCheck:
         # a bridge fallback (rentals network not inspectable) did not measure the renter's path
         off_rentals = not endpoints or any(r.network != RENTAL_NETWORK_NAME for r in endpoints)
         net_unsure = net_busy or net_mbps is None or off_rentals
+        # DAH-7387: quiet = nothing else is known to have used the link, so a slow download is the link's own speed
+        path_reading = parse_path(stdout) if path else None
+        long = (path_reading or {}).get("long_download")
+        record_download(
+            ctx,
+            endpoints,
+            path_reading,
+            link_quiet=not (net_unsure or net_incomplete)
+            and net_mbps < DURING_NET_MBPS
+            and during_net is not None
+            and during_net < DURING_NET_MBPS,
+            long_quiet=bool(long) and long_read_quiet(stdout, len(pods), long["seconds"]),
+        )
 
         def net_load(during: tuple[Any, Any]) -> bool:
             return during[0] is not None and during[0] >= DURING_NET_MBPS
@@ -669,7 +750,7 @@ class RentedThroughputCheck:
             # the validator cannot reach that endpoint either, or it answered with an HTTP error: not the node's doing
             net = "none"
             upload_refused = not net_unsure and all(
-                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.mbps is None
+                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.judged_mbps is None
             )
         else:
             net = "none" if net_unsure else "pass"
@@ -678,7 +759,26 @@ class RentedThroughputCheck:
             mb, iops = during[1]
             return (mb or 0) >= DURING_DISK_MB_PER_S or (iops or 0) >= DURING_DISK_IOPS
 
-        net = _excuse(net, net_load(own), net_load(maybe), net_unsure or net_incomplete)
+        failed = judged.failed
+        downloads = [r for r in endpoints if r.mbps is not None and r.endpoint not in _UPLOAD_NAMES]
+        if failed and len(failed) == len(downloads) and all(r in downloads for r in failed):
+            # every download failed: the best one is what the link carried
+            failed = (max(failed, key=lambda r: r.mbps),)
+
+        def net_explains(during: tuple[Any, Any]) -> bool:
+            # renter load excuses a failed endpoint only when it and the probe together reached that endpoint's floor:
+            # the link carried the floor, so the shortfall is the shared link; a collapsed link with a trickle is judged
+            return net_load(during) and all(
+                during[0] + (r.judged_mbps or 0.0)
+                >= (
+                    settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
+                    if r.endpoint in _UPLOAD_NAMES
+                    else settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS
+                )
+                for r in failed
+            )
+
+        net = _excuse(net, net_explains(own), net_explains(maybe), net_unsure or net_incomplete)
         disk_unsure = disk_is_busy or disk_busy is None
         if disk.mb_per_s is None:
             # the disk write failed or reported nothing (the renter can saturate the disk past the timeout): no strike
@@ -707,11 +807,17 @@ class RentedThroughputCheck:
             "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
             "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
             "disk_min_mb_per_s": settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S,
+            # DAH-7387: this reading's own path read; recorded only (None: the cycle had no time for it)
+            "path": path_reading,
         }
         if net == "fail":
             # what _judge confirmed, reused: no second control request to any endpoint
             reading["net_failed"] = [
-                f"{r.endpoint} {r.mbps:.1f} Mbps" if r.mbps is not None else f"{r.endpoint} {r.error}"
+                f"{r.endpoint} {r.mbps:.1f} Mbps"
+                if r.mbps is not None
+                else f"{r.endpoint} did not finish in {FETCH_TIMEOUT_SECONDS} s"
+                if r.unfinished
+                else f"{r.endpoint} {r.error}"
                 for r in judged.failed
             ]
         if pressure is not None:
@@ -783,7 +889,9 @@ class RentedThroughputCheck:
             return self._skipped(
                 ctx, "not due", last={**what, "read_at": state.at, "next_at": state.next_due_at()}
             )
-        if state.failures_in_a_row:
+        # this reading failed a side (its own entry ends that side's window); an older fail still in a window after a
+        # pass is not news
+        if any(w and w[-1] == [state.at, "fail"] for w in (state.net_window, state.disk_window)):
             template = Msg.SLOW_ONCE
         elif state.measured:
             template = Msg.OK
@@ -811,7 +919,9 @@ class RentedThroughputCheck:
             "at": state.at,
             "failures_in_a_row": state.failures_in_a_row,
             "net_failures": state.net_failures,
-            "disk_failures": state.disk_failures,
+            _DISK_STREAK_FIELD: state.disk_failures,
+            "net_window": state.net_window,
+            "disk_window": state.disk_window,
             "reading": state.reading,
             "measured": state.measured,
             "probe_skips_in_a_row": state.probe_skips_in_a_row,

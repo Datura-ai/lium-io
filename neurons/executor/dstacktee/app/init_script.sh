@@ -1,3 +1,23 @@
+# Containers never open connections to the VM host (the default gateway, where QEMU user networking puts the host's
+# own services): only the VM's own system talks to it, and not through a container bridge. dstack runs this script in
+# dstack-prepare.service, which is ordered before docker.service, so the rule exists before dockerd starts any
+# container. dockerd keeps an existing DOCKER-USER chain and sends forwarded traffic through it first; plain
+# `iptables` is the binary dockerd runs. IPv6 forwarding goes off, so containers have no IPv6 path out of the VM.
+# A boot that cannot do either stops here and dstack reboots it. dstack sources this script: lium_ names only.
+lium_host_egress_failed() {
+    echo "init: host egress rule failed: $1" >&2
+    exit 1
+}
+lium_vm_host=$(ip -4 route show default 2>/dev/null | awk '$2 == "via" {print $3; exit}')
+[ -n "$lium_vm_host" ] || lium_host_egress_failed "no IPv4 default gateway"
+iptables -N DOCKER-USER 2>/dev/null || true
+lium_out=$(iptables -I DOCKER-USER -d "$lium_vm_host/32" -m conntrack --ctstate NEW -j DROP 2>&1) \
+    || lium_host_egress_failed "$lium_out"
+if sysctl -n net.ipv6.conf.all.forwarding >/dev/null 2>&1; then
+    lium_out=$(sysctl -w net.ipv6.conf.all.forwarding=0 2>&1) || lium_host_egress_failed "$lium_out"
+    [ "$(sysctl -n net.ipv6.conf.all.forwarding 2>&1)" = 0 ] || lium_host_egress_failed "IPv6 forwarding still on"
+fi
+
 # Securely extract whitelisted environment variables from .user-config JSON
 # This prevents code execution and only allows variables defined in .env.example
 WHITELIST="\

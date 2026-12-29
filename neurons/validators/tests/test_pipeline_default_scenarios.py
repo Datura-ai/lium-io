@@ -5,6 +5,10 @@ serving as examples for testing custom scenarios and understanding the
 complete validation flow.
 """
 
+import asyncio
+
+from unittest.mock import patch
+
 import pytest
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -34,7 +38,41 @@ from neurons.validators.src.services.task.checks import (
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedExecutor, RentedPod
 
 from helpers import FERNET_TOKEN, build_context_config, build_services, build_state
+from services.executor_api_client import LiumdAnswer
 
+
+
+
+def _start_liumd_default():
+    specs = {
+        "gpu": {
+            "count": 2,
+            "driver": "535.104.05",
+            "details": [
+                {"name": "NVIDIA RTX 4090", "uuid": "GPU-abc123", "gpu_utilization": 0, "memory_utilization": 0, "capacity": 24},
+                {"name": "NVIDIA RTX 4090", "uuid": "GPU-def456", "gpu_utilization": 0, "memory_utilization": 0, "capacity": 24},
+            ],
+        },
+        "gpu_processes": [],
+        "sysbox_runtime": True,
+        "md5_checksums": {"libnvidia_ml": "expected_digest_for_535.104.05"},
+    }
+    answer = LiumdAnswer(
+        nonce="nonce",
+        executor_uuid="executor-123",
+        executor_version="liumd/0.1.0",
+        elapsed_ms=1,
+        deadline_hit=False,
+        steps={},
+        round_trip_ms=2,
+        specs=specs,
+    )
+
+    async def done():
+        return answer
+
+    task = asyncio.ensure_future(done())
+    return lambda _ctx: task
 
 class MockContainerCleanup:
     """Mock container cleanup service for tests."""
@@ -405,7 +443,11 @@ async def test_successful_unrented_pipeline_flow(context_factory):
 
     # Run the pipeline
     pipeline = Pipeline(checks, sink=LoggerSink(logger))
-    ok, events, final_ctx = await pipeline.run(ctx)
+    with patch(
+        "neurons.validators.src.services.task.liumd_facts.start_liumd_facts",
+        _start_liumd_default(),
+    ):
+        ok, events, final_ctx = await pipeline.run(ctx)
 
     # Verify pipeline succeeded
     assert ok is True, "Pipeline should complete successfully"
@@ -589,7 +631,11 @@ async def test_successful_rented_pipeline_flow(context_factory):
 
     # Run the pipeline
     pipeline = Pipeline(checks, sink=LoggerSink(logger))
-    ok, events, final_ctx = await pipeline.run(ctx)
+    with patch(
+        "neurons.validators.src.services.task.liumd_facts.start_liumd_facts",
+        _start_liumd_default(),
+    ):
+        ok, events, final_ctx = await pipeline.run(ctx)
 
     # Debug: print which check failed if not ok
     if not ok:

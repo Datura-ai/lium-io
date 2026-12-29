@@ -13,7 +13,8 @@ import logging
 
 import pytest
 from core import validator as validator_module
-from core.validator import settle_cycle_results, specs_to_publish
+from core.validator import settle_cycle_results
+from core.wave_publisher import specs_to_publish
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.miner_incentive_log import MinerLogLine
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
@@ -304,6 +305,14 @@ def test_one_miners_executors_sharing_a_gpu_uuid_score_once():
     assert (alias.score, alias.job_score) == (0, 0)
     assert alias.failure_reason_code == GPU_ALIAS_REASON
     assert alias.validation_event.reason_code == GPU_ALIAS_REASON
+
+
+def test_two_spellings_of_one_gpu_uuid_are_one_card():
+    kept = _result("uuid-a", gpu_uuids=("GPU-ABC-1",))
+    alias = _result("uuid-b", address="203.0.113.9", gpu_uuids=(" gpu-abc-1 ",))
+
+    assert keep_one_executor_per_gpu({BOB: [alias, kept]}) == [(BOB, alias)]
+    _assert_untouched(kept)
 
 
 def test_gpu_alias_keeps_the_rented_copy_and_ignores_other_miners():

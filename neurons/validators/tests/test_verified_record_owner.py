@@ -87,6 +87,7 @@ async def test_build_context_reads_the_record_of_the_validated_hotkey(monkeypatc
         "backend_client",
         "pod_recovery",
         "container_cleanup",
+        "snapshot_store",
     ):
         setattr(factory, name, MagicMock())
     executor = SimpleNamespace(

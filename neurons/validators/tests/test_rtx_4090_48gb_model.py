@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from incentive import estimates as rental_estimates
 from incentive.config import BASE_GPU_MAP, MAX_UNRENTED_GPUS_BY_TYPE, RENTAL_PRICES_PER_HOUR
 from services.const import GPU_MODEL_RATES
 from services.gpu_precheck import VramRangeMismatchError, precheck_gpu_spec
@@ -145,13 +146,12 @@ def test_the_native_challenge_is_keyed_on_the_drivers_name():
 
 @pytest.mark.asyncio
 async def test_published_estimates_cover_every_modded_model(monkeypatch):
-    from incentive import rental_price
 
     async def fake_estimate(config, redis_service, snapshot, params):
         return {"gpu_model": params.gpu_model}
 
-    monkeypatch.setattr(rental_price, "estimate_executor", fake_estimate)
-    estimates = await rental_price.precompute_all_estimates(None, None, None)
+    monkeypatch.setattr(rental_estimates, "estimate_executor", fake_estimate)
+    estimates = await rental_estimates.precompute_all_estimates(None, None, None)
     assert set(MODDED_VRAM_MODELS) <= set(estimates)
     assert len(estimates) == len(BASE_GPU_MAP)
 

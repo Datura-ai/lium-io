@@ -27,6 +27,8 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import (
     ContainerCreated,
     ContainerCreateRequest,
+    CustomOptions,
+    FailedContainerRequest,
     PayloadPortMapping,
 )
 from services.docker_service import DockerService
@@ -97,10 +99,7 @@ class _FakeRentalDockerClient:
         self.image_exists_result = image_exists_result
         self.image_exists_error = image_exists_error
         self.image_exists_calls = []
-        self.repo_digests = ()
-        self.local_image_current = True
-        self.local_image_current_error = None
-        self.freshness_calls = []
+        self.repo_digests = ("image@sha256:current",)
         self.pulled_images = []
         self.run_specs = []
         self.exec_specs = []
@@ -122,11 +121,8 @@ class _FakeRentalDockerClient:
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         return self.repo_digests if await self.image_exists(image=image) else None
 
-    async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
-        self.freshness_calls.append({"image": image, "auth_config": auth_config})
-        if self.local_image_current_error is not None:
-            raise self.local_image_current_error
-        return self.local_image_current
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        return "sha256:current"
 
     async def pull(self, *, image: str) -> None:
         self.pulled_images.append(image)
@@ -239,7 +235,7 @@ def _patch_happy(svc, monkeypatch, ssh_client):
         svc, "wait_for_port_check_containers",
         AsyncMock(return_value=(True, "ok")),
     )
-    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
     monkeypatch.setattr(svc, "check_container_running", AsyncMock(return_value=True))
     monkeypatch.setattr(
         svc,
@@ -656,3 +652,104 @@ async def test_a_timed_out_host_read_closes_its_channel_before_it_returns(svc, m
     hung.close.assert_called_once()
     hung.wait_closed.assert_awaited_once()
 
+
+
+# ------------------------------------------------------------------
+# DAH-6634: an Engy filler gets no key of ours and no sshd of ours
+# ------------------------------------------------------------------
+
+ENGY_IMAGE = "ghcr.io/hanlinai/engy-golden-serve:2026-12-02"
+
+
+def _wrote_authorized_keys(svc) -> bool:
+    return any("authorized_keys" in " ".join(spec.argv) for spec in _docker_client(svc).exec_specs)
+
+
+async def _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, **payload_fields) -> None:
+    _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
+    monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
+    assert isinstance(await _run(svc, _payload(**payload_fields)), ContainerCreated)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_filler_gets_no_key_no_sshd_bootstrap_and_no_host_key(svc, monkeypatch):
+    from payload_models.payloads import WorkloadKind
+
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
+    await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER)
+
+    assert not _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_not_awaited()
+    svc.install_pod_ssh_host_key.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_another_filler_keeps_its_keys_and_sshd_bootstrap(svc, monkeypatch):
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
+    from payload_models.payloads import WorkloadKind
+
+    await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image="daturaai/dolphin:latest", workload_kind=WorkloadKind.FILLER)
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_renter_of_the_engy_image_keeps_the_keys_and_sshd_bootstrap(svc, monkeypatch):
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
+    await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE)
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_engy_filler_keeps_the_keys_and_sshd_bootstrap_while_the_flag_is_off(svc, monkeypatch):
+    from payload_models.payloads import WorkloadKind
+
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", False)
+    await _create_container_and_spy_on_the_host_key_step(
+        svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER
+    )
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys, ssh_started, startup_commands, kept",
+    [
+        (["ssh-ed25519 test-key"], True, None, True),
+        (["ssh-ed25519 test-key"], False, None, False),
+        (["ssh-ed25519 test-key"], False, "vllm serve some/model", True),
+        ([], True, "vllm serve some/model", True),
+        ([], True, None, False),
+    ],
+    ids=["reached over SSH", "SSH failed too", "SSH failed, serves by itself", "serves by itself", "no key"],
+)
+async def test_a_failed_jupyter_install_ends_only_a_pod_nobody_can_reach(
+    svc, monkeypatch, keys, ssh_started, startup_commands, kept
+):
+    _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.return_value = ssh_started
+    monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
+    monkeypatch.setattr(
+        svc, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001), (8888, 20002, 20002)], (8888, 20002)))
+    )
+    svc.run_jupyter.side_effect = Exception("Could not install packages: pypi.org read timed out")
+
+    result = await _run(
+        svc,
+        _payload(
+            user_public_keys=keys, enable_jupyter=True, custom_options=CustomOptions(startup_commands=startup_commands)
+        ),
+    )
+
+    if kept:
+        assert isinstance(result, ContainerCreated) and result.jupyter_url is None
+    else:
+        assert isinstance(result, FailedContainerRequest) and result.failure_step == "jupyter_setup"

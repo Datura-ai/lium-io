@@ -8,13 +8,20 @@ import sys
 import pytest
 from neurons.validators.src.services.task.checks import RentedGpuDropCheck
 from neurons.validators.src.services.task.checks import gpu_memory_health
-from neurons.validators.src.services.task.checks.rented_gpu_drop import FAULT_GPU_HW
+from neurons.validators.src.services.task.checks.rented_gpu_drop import FAULT_GPU_HW, FAULT_GPU_RESET_REQUIRED
 from neurons.validators.src.services.task.messages import RentedGpuDropMessages as Msg
 
 from core.config import settings
 from tests.test_gpu_fault_probe_check import FakeRunner, _probe_namespace
 from tests.test_gpu_memory_health_check import PROBE_SOURCE, _report
-from tests.test_rented_gpu_drop_check import UUIDS, _clear_local_marks, _ctx, _services, _states  # noqa: F401
+from tests.test_rented_gpu_drop_check import (  # noqa: F401
+    UUIDS,
+    _clear_local_marks,
+    _ctx,
+    _no_reset_runs_between_tests,
+    _services,
+    _states,
+)
 
 # --- the probe (runs on the executor) ---------------------------------------------------------------------------
 
@@ -536,3 +543,38 @@ async def test_an_xid_incident_stays_open_until_the_host_boots_again(context_fac
     assert _states(services) == ["fault"]
     await _drop(context_factory, services, _ok(boot_id="boot-b"))
     assert _states(services) == ["fault", "recovered"]
+
+
+@pytest.mark.asyncio
+async def test_an_xid_card_stays_named_beside_a_reset_card_while_the_card_state_is_unread(context_factory, monkeypatch):
+    # lio#2548 review: re-judging the incident for card 5's pending reset must not drop card 3, whose held Xid this
+    # cycle could not read
+    services = _services()
+    gpus = [
+        {"index": 3, "uuid": UUIDS[3], "pci_bus_id": "00000000:03:00.0", "ecc_uncorrected": 0},
+        {"index": 5, "uuid": UUIDS[5], "pci_bus_id": "00000000:05:00.0", "ecc_uncorrected": 0},
+    ]
+    nvml = {"available": True, "gpus": gpus}
+    reset_5 = [f"gpu 5 ({UUIDS[5]}): NVML recovery action GPU_RESET required"]
+    for faults in ([XID_FAULT], [], []):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+            update={"runner": FakeRunner(_report("ok", flags=[], warnings=reset_5, nvml=nvml, xid_faults=faults, boot_id="boot-a"))}
+        )
+        result = await RentedGpuDropCheck().run(ctx)
+        await gpu_memory_health.GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    real_get = services.redis.get
+
+    async def card_state_down(key):
+        if key.startswith(gpu_memory_health.CARD_HEALTH_KEY_PREFIX):
+            raise ConnectionError("redis down")
+        return await real_get(key)
+
+    monkeypatch.setattr(services.redis, "get", card_state_down)
+
+    result = await _drop(context_factory, services, _report("ok", flags=[], nvml=nvml, boot_id="boot-a"))
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    assert call.kwargs["faults"] == [FAULT_GPU_HW, FAULT_GPU_RESET_REQUIRED]

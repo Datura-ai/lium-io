@@ -3,9 +3,9 @@
 The subnet owner signs one line, `lium-validator:<validator hotkey ss58>:<revision>`, built by
 `trust_line` so every component signs and checks the same text. A node accepts a message whose
 signature matches the owner coldkey and whose revision is higher than the one it holds; on any error
-it keeps the last good one. The owner coldkey is read from chain (`SubtensorModule.SubnetOwner`)
-on public nodes only, with one plain `state_getStorage` request (the caller sends it and bounds it), so a validator key change needs a new
-signed message and no release.
+it keeps the last good one. A release build checks messages against `RELEASE_SUBNET_OWNER_COLDKEY`
+and does not read the owner from chain (the on-chain owner is a multisig), so a validator key change
+needs a new signed message and no release.
 """
 
 from __future__ import annotations
@@ -86,8 +86,8 @@ def subnet_owner_from_reply(reply: dict) -> str:
 
 
 def override_trust(module: str) -> dict:
-    """The ValidatorTrust arguments for this build. A release build has no `module` (its config_override) and gets {}:
-    the release owner, re-read from chain. A non-prod build that names a staging owner (`_STAGING_TRUST_OWNER_SS58`)
+    """The ValidatorTrust arguments for this build. A release build has no `module` (its config_override) and gets
+    {"read_chain": False}: the release owner, never re-read from chain (the on-chain owner is a multisig). A non-prod build that names a staging owner (`_STAGING_TRUST_OWNER_SS58`)
     follows messages that key signed, never reads the chain, and starts from its own signed message
     (`_STAGING_TRUST_MESSAGE`, {"message", "signature"}) instead of the image copy, and reads new ones from the backend
     that serves them (`_STAGING_TRUST_API_URL`), never the host's own backend setting. A non-prod build naming no owner
@@ -99,7 +99,7 @@ def override_trust(module: str) -> dict:
     from bittensor_wallet import Keypair
 
     if importlib.util.find_spec(module) is None:
-        return {}
+        return {"read_chain": False}
     config = importlib.import_module(module)
     owner = getattr(config, "_STAGING_TRUST_OWNER_SS58", None)
     if not owner:

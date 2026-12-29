@@ -1,13 +1,14 @@
 import logging
+from functools import partial
 from time import time
 
-from core.config import get_total_burn_emission
-from core.utils import get_logger, _m
-from incentive.config import BASE_GPU_MAP, DefaultPrice
+from core.log_message import _m
+from incentive.base import BaseIncentive, PortionObserver
+from incentive.config import DefaultPrice
+from incentive.policy import ScoringPolicy
 from services.task import JobResult
 
-
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 def get_hourly_rate(
@@ -45,20 +46,38 @@ def get_hourly_rate(
     return float(value)
 
 
+def cycle_monitor() -> PortionObserver:
+    return partial(log_scored_portions, started_at=time())
+
+
+def log_scored_portions(incentive: BaseIncentive, *, started_at: float) -> None:
+    # The dashboards count free GPUs separately, before the whole node is restored.
+    log_for_monitoring(
+        incentive.job_results,
+        started_at,
+        getattr(incentive, "unrented_count_by_bucket", None),
+        policy=incentive.policy,
+        unbucketed_share=getattr(incentive, "unbucketed_share", 0.0),
+        unbucketed_rental_cost=getattr(incentive, "_unbucketed_rental_cost", 0.0),
+    )
+
+
 def log_for_monitoring(
     job_results: dict[str, list[JobResult]],
     started_at: float,
     unrented_count_by_bucket: dict | None = None,
     unbucketed_share: float = 0.0,
     unbucketed_rental_cost: float = 0.0,
+    policy: ScoringPolicy | None = None,
 ) -> None:
     try:
+        policy = policy or ScoringPolicy.current()
         first_with_rental = next(
             (r for results in job_results.values() for r in results if r.rental_share),
             None,
         )
         rental_share = first_with_rental.rental_share if first_with_rental else 0
-        burn_share = first_with_rental.burn_share if first_with_rental else float(get_total_burn_emission())
+        burn_share = first_with_rental.burn_share if first_with_rental else policy.total_burn_emission
         total_rental_cost = first_with_rental.total_rental_cost if first_with_rental else 0
 
         # Bucket-keyed map uses tuple keys; serialize as "{base}_{bucket}" for Loki unwrap compatibility.
@@ -73,7 +92,7 @@ def log_for_monitoring(
             for r in results:
                 if not r.eligible_for_rental_share:
                     continue
-                base = BASE_GPU_MAP.get(r.gpu_model, r.gpu_model)
+                base = policy.base_gpu_map.get(r.gpu_model, r.gpu_model)
                 bucket = r.count_bucket if r.count_bucket is not None else 0
                 key = f"{base}_{bucket}"
                 eff = r.effective_rate or 0
@@ -121,7 +140,7 @@ def log_for_monitoring(
             for r in results:
                 if not r.eligible_for_rental_share:
                     continue
-                base = BASE_GPU_MAP.get(r.gpu_model, r.gpu_model)
+                base = policy.base_gpu_map.get(r.gpu_model, r.gpu_model)
                 rental_executors.append((base, r))
 
         for base, r in sorted(rental_executors, key=lambda x: (x[0], x[1].gpu_count)):

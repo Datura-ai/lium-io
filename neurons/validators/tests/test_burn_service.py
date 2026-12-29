@@ -5,7 +5,7 @@ from incentive.burn_service import BurnService
 
 pytest_plugins = ["fixtures.incentive_fixtures"]
 
-UID_47_COLDKEY = "5G694c15wAu1LKi9rpSQqJjpBfg4K1oiBxEm5QSVdVZAfp9f"
+UID_47_COLDKEY = "5CfwoHjFDid8srQyvUQa6AVXpFL3Z2gEVve54viz8FXoEfgD"
 
 
 @pytest.fixture

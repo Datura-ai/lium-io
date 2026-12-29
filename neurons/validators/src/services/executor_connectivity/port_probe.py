@@ -56,7 +56,7 @@ class PortProbe:
         if batch.start_hung:
             # DAH-5682: both batch container starts hung, so the later tiers' containers start on the same stuck
             # Docker; ~90 s (semi-batch 60 s, fallback 30 s) for the same verdict. The DinD probe still runs.
-            return PortProbeResult((), tuple(failed), tier, batch.external)
+            return PortProbeResult((), tuple(failed), tier, batch.external, start_hung=True)
 
         def merge(ok, bad, name) -> None:
             # a port any tier verified counts: tiers can verify different ports of the same node

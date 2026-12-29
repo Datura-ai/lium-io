@@ -13,11 +13,9 @@ and the chain both unreachable. The file is written atomically, off the event lo
 taken; a failed write is logged and tried again at the next refresh. A missing, unreadable or badly signed file is
 ignored: the node uses the image copy, else the baked hotkeys, and keeps polling.
 
-The owner coldkey starts as the address known at release and is re-read from the public chain nodes at start, then
-about once an hour with random jitter. A new owner is taken only when every public node answers with it; a failed or
-disagreeing read keeps the known owner, whose messages are still taken (a chain outage never blocks a validator
-change). An owner change only changes the key that verifies new messages: the held validator stays until the new
-owner signs a higher revision.
+Release builds keep the release owner coldkey (`RELEASE_SUBNET_OWNER_COLDKEY`) and never read the owner from chain
+(`read_chain=False`, as the on-chain owner is a multisig). Chain-based owner refresh remains supported when
+`read_chain=True`.
 
 While no message is held, the executor trusts the hotkeys baked into the image (core.config), as before. A non-prod
 build (core/config_override.py) names its own validator; when it also names a staging owner key

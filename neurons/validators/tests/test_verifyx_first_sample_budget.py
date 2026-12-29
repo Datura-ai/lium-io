@@ -3,6 +3,7 @@ starved the rental check, ad2382f9). Too little time, or a cut by that budget, i
 validator's budget, not the node, decided it. An express recheck's earlier deadline counts as the task's."""
 
 import asyncio
+import os
 import time
 
 import pytest
@@ -10,14 +11,14 @@ import pytest
 from neurons.validators.src.services.task.checks import task_time
 from neurons.validators.src.services.task.checks import verifyx as verifyx_check
 from neurons.validators.src.services.task.checks.verifyx import (
-    COLD_RETRY_MARGIN_SECONDS,
-    MIN_COLD_RETRY_SECONDS,
+    MIN_RUN_SECONDS,
+    SCORING_MARGIN_SECONDS,
     VerifyXCheck,
 )
 from neurons.validators.src.services.task.messages import VerifyXMessages as Msg
 from neurons.validators.src.services.verifyx_validation_service import VERIFYX_COMMAND_TIMEOUT_SECONDS
 
-from tests.test_verifyx_cold_sample_retry import _ctx, _known, _probe
+from tests.test_verifyx_remote_run import _ctx, _known, _probe
 
 
 class _Probe:
@@ -44,7 +45,7 @@ def _left(monkeypatch, seconds):
 @pytest.mark.asyncio
 async def test_too_little_time_for_verifyx_is_no_task_time_and_no_run(context_factory, monkeypatch):
     # under the first sample's minimum even with only the scoring margin kept
-    _left(monkeypatch, COLD_RETRY_MARGIN_SECONDS + MIN_COLD_RETRY_SECONDS - 1)
+    _left(monkeypatch, SCORING_MARGIN_SECONDS + MIN_RUN_SECONDS - 1)
     service = _Probe(_probe(760.0))
 
     result = await VerifyXCheck().run(_ctx(context_factory, service, _known(500.0)))
@@ -57,7 +58,7 @@ async def test_too_little_time_for_verifyx_is_no_task_time_and_no_run(context_fa
 @pytest.mark.asyncio
 async def test_a_full_budget_bounds_the_whole_call_at_the_time_left(context_factory, monkeypatch):
     # the preflight runs inside the budget too, so a full budget is a deadline as well, not an unbounded 600 s run
-    _left(monkeypatch, COLD_RETRY_MARGIN_SECONDS + VERIFYX_COMMAND_TIMEOUT_SECONDS + 100)
+    _left(monkeypatch, SCORING_MARGIN_SECONDS + VERIFYX_COMMAND_TIMEOUT_SECONDS + 100)
     service = _Probe(_probe(760.0))
 
     started = time.monotonic()
@@ -72,9 +73,9 @@ async def test_a_full_budget_bounds_the_whole_call_at_the_time_left(context_fact
 
 @pytest.mark.asyncio
 async def test_a_full_budget_run_cut_by_the_time_left_is_no_task_time_and_killed(context_factory, monkeypatch):
-    _left(monkeypatch, COLD_RETRY_MARGIN_SECONDS + VERIFYX_COMMAND_TIMEOUT_SECONDS)
-    monkeypatch.setattr(verifyx_check, "COLD_RETRY_MARGIN_SECONDS", COLD_RETRY_MARGIN_SECONDS + VERIFYX_COMMAND_TIMEOUT_SECONDS - 0.05)
-    monkeypatch.setattr(verifyx_check, "MIN_COLD_RETRY_SECONDS", 0.01)
+    _left(monkeypatch, SCORING_MARGIN_SECONDS + VERIFYX_COMMAND_TIMEOUT_SECONDS)
+    monkeypatch.setattr(verifyx_check, "SCORING_MARGIN_SECONDS", SCORING_MARGIN_SECONDS + VERIFYX_COMMAND_TIMEOUT_SECONDS - 0.05)
+    monkeypatch.setattr(verifyx_check, "MIN_RUN_SECONDS", 0.01)
     service = _Probe(_probe(760.0), run_s=1.0)
 
     result = await VerifyXCheck().run(_ctx(context_factory, service, _known(500.0)))
@@ -85,8 +86,8 @@ async def test_a_full_budget_run_cut_by_the_time_left_is_no_task_time_and_killed
 
 @pytest.mark.asyncio
 async def test_a_short_budget_cuts_verifyx_at_it_and_judges_a_finished_run(context_factory, monkeypatch):
-    budget = MIN_COLD_RETRY_SECONDS + 10.0
-    _left(monkeypatch, COLD_RETRY_MARGIN_SECONDS + budget)
+    budget = MIN_RUN_SECONDS + 10.0
+    _left(monkeypatch, SCORING_MARGIN_SECONDS + budget)
     timeouts = []
     wait_for = asyncio.wait_for
 
@@ -107,8 +108,8 @@ async def test_a_short_budget_cuts_verifyx_at_it_and_judges_a_finished_run(conte
 
 @pytest.mark.asyncio
 async def test_a_run_cut_by_the_budget_is_no_task_time_and_killed_on_the_host(context_factory, monkeypatch):
-    monkeypatch.setattr(verifyx_check, "MIN_COLD_RETRY_SECONDS", 0.05)
-    _left(monkeypatch, COLD_RETRY_MARGIN_SECONDS + 0.1)
+    monkeypatch.setattr(verifyx_check, "MIN_RUN_SECONDS", 0.05)
+    _left(monkeypatch, SCORING_MARGIN_SECONDS + 0.1)
     service = _Probe(_probe(760.0), run_s=5.0)
 
     result = await asyncio.wait_for(VerifyXCheck().run(_ctx(context_factory, service, _known(500.0))), 2.0)
@@ -187,16 +188,11 @@ def test_a_bounded_run_on_a_host_without_timeout_k_runs_under_the_python_watchdo
     service = VerifyXValidationService.__new__(VerifyXValidationService)
     env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
 
-    def run(**kwargs):
-        command = service._verifyx_command(executor, challenge, "lib", run_dir=".verifyx-t", **kwargs)
-        return subprocess.run(["sh", "-c", command], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    command = service._verifyx_command(executor, challenge, "lib", run_dir=".verifyx-t")
+    bounded = subprocess.run(["sh", "-c", command], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
 
-    bounded = run(python_watchdog=True)
     assert (bounded.returncode, bounded.stdout.strip()) == (0, "sample done")
     assert not (tmp_path / ".verifyx-t").exists()
-    # the cold retry keeps its skip there: its first sample already stands
-    retry = run()
-    assert retry.returncode == 1 and "no timeout -k" in retry.stderr
 
 
 def _preflight_passes(
@@ -237,7 +233,7 @@ def _preflight_passes(
         return module.SSHCapture(stdout="captured", stderr=stderr, exit_status=exit_status)
 
     monkeypatch.setattr(service, "_run_ssh_command", ssh)
-    monkeypatch.setattr(service, "_verifyx_command", lambda *a: f"timeout -k 10 {a[5]} run &")
+    monkeypatch.setattr(service, "_verifyx_command", lambda *a: f"timeout -k 10 {a[4]} run &")
     return commands
 
 
@@ -348,7 +344,7 @@ async def test_no_launch_once_the_preflight_spent_the_budget(monkeypatch):
     assert commands == []
 
 
-def test_both_remote_watchdogs_take_the_given_seconds():
+def test_the_remote_watchdog_takes_the_given_seconds():
     from types import SimpleNamespace
 
     from services import executor_payload
@@ -359,13 +355,11 @@ def test_both_remote_watchdogs_take_the_given_seconds():
     executor = SimpleNamespace(python_path="/usr/bin/python3", root_dir="/root/app")
     challenge = SimpleNamespace(seed=1, cipher_text="x")
 
-    bounded = service._verifyx_command(executor, challenge, "lib", ".verifyx-t", True, 137)
-    retry = service._verifyx_command(executor, challenge, "lib", ".verifyx-t", False, 137)
+    bounded = service._verifyx_command(executor, challenge, "lib", ".verifyx-t", 137)
 
     assert f" 137 {executor_payload.EXECUTOR_PYTHON} -E -s \"$d\"/verifyx_executor.py" in bounded
-    assert "/usr/bin/python3" not in bounded + retry  # never the executor's reported interpreter (DAH-6681)
-    assert "timeout -k 10 137 " in retry
-    assert " 600 " not in bounded + retry
+    assert "/usr/bin/python3" not in bounded  # never the executor's reported interpreter (DAH-6681)
+    assert " 600 " not in bounded
 
 
 @pytest.mark.asyncio
@@ -448,7 +442,7 @@ def test_only_the_watchdogs_stop_writes_the_deadline_marker(tmp_path, monkeypatc
     challenge = SimpleNamespace(seed=1, cipher_text="x")
     service = VerifyXValidationService.__new__(VerifyXValidationService)
 
-    command = service._verifyx_command(executor, challenge, "lib", ".verifyx-t", True, 2)
+    command = service._verifyx_command(executor, challenge, "lib", ".verifyx-t", 2)
     done = subprocess.run(["sh", "-c", command], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
 
     assert (VERIFYX_DEADLINE_MARKER in done.stderr) is marked
@@ -459,25 +453,32 @@ def test_only_the_watchdogs_stop_writes_the_deadline_marker(tmp_path, monkeypatc
 def test_the_watchdog_stops_the_run_with_both_ssh_readers_gone(tmp_path, monkeypatch):
     # review at 77549c7: with the session's readers closed the marker write fails (EPIPE); the kill must still land
     import subprocess
-    import time
     from types import SimpleNamespace
 
     from neurons.validators.src.services.verifyx_validation_service import VerifyXValidationService
 
     done = tmp_path / "done"
+    child_pid_file = tmp_path / "child.pid"
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "verifyx_executor.py").write_text(f"import time; time.sleep(3); open({str(done)!r}, 'w')\n")
+    (tmp_path / "src" / "verifyx_executor.py").write_text(
+        "import os, time\n"
+        f"with open({str(child_pid_file)!r}, 'w') as pid_file: pid_file.write(str(os.getpid()))\n"
+        "time.sleep(3)\n"
+        f"open({str(done)!r}, 'w')\n"
+    )
     _trusted_payload(monkeypatch, tmp_path)
     executor = SimpleNamespace(python_path="/reported/python", root_dir="/reported/root")
     service = VerifyXValidationService.__new__(VerifyXValidationService)
-    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="x"), "lib", ".verifyx-t", True, 1)
+    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="x"), "lib", ".verifyx-t", 1)
 
     run = subprocess.Popen(["sh", "-c", command], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     run.stdout.close()
     run.stderr.close()
     run.wait(timeout=30)
-    time.sleep(3)
 
+    child_pid = int(child_pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
     assert not done.exists()
 
 
@@ -502,7 +503,7 @@ async def test_a_node_written_deadline_marker_never_turns_a_failing_check_into_a
     monkeypatch.setattr(
         service, "evaluate_verifyx_capture", lambda challenge, capture, extra: module.VerifyXResponse(error="rejected")
     )
-    _left(monkeypatch, COLD_RETRY_MARGIN_SECONDS + left)
+    _left(monkeypatch, SCORING_MARGIN_SECONDS + left)
 
     result = await VerifyXCheck().run(_ctx(context_factory, service, _known(500.0)))
 
@@ -525,7 +526,7 @@ def test_the_python_watchdog_never_imports_a_look_alike_module_from_its_working_
     _trusted_payload(monkeypatch, tmp_path)
     service = VerifyXValidationService.__new__(VerifyXValidationService)
     executor = SimpleNamespace(python_path="/reported/python", root_dir="/reported/root")
-    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="x"), "lib", ".verifyx-t", True, 30)
+    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="x"), "lib", ".verifyx-t", 30)
     # the watchdog's own argv, as the remote shell reads it: <python> <flags...> -c <program> 30 <run command...>
     words = shlex.split(command)
     start = words.index(sys.executable)

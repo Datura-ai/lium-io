@@ -21,9 +21,11 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import asyncssh
 import pytest
+from clients.miner_rest import MinerRestClient
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR / ".." / ".." / ".."
@@ -39,6 +41,7 @@ from datura.requests.validator_requests import ssh_pubkey_signing_blob  # noqa: 
 from core.config import settings  # noqa: E402
 from services.attestation_service import (  # noqa: E402
     TDX_ATTESTED_EXECUTOR_SET,
+    TDX_ATTESTED_HOST_KEYS,
     AttestationError,
     AttestationNonce,
     AttestationService,
@@ -99,6 +102,12 @@ class FakeRedis:
 
     async def set(self, key, value):
         self.kv[key] = value
+
+    async def hset(self, key, field, value):
+        self.kv[f"{key}:{field}"] = value
+
+    async def hget(self, key, field):
+        return self.kv.get(f"{key}:{field}")
 
 
 def _jwt(claims: dict) -> str:
@@ -433,17 +442,16 @@ def test_g3_signing_blob_covers_nonce():
 
 def test_miner_bound_signature_covers_the_miner_hotkey():
     import bittensor
-    from services.miner_service import MinerService
 
     kp = bittensor.Keypair.create_from_uri("//LiumTestValidator")
-    svc = MinerService.__new__(MinerService)  # signing needs no service state
+    svc = MinerRestClient()
     key, nonce = "ssh-ed25519 AAAA key", "ab" * 32
-    sig = svc._sign_validator_pubkey(kp, key, nonce=nonce, miner_hotkey="5Miner")
+    sig = svc.sign_validator_pubkey(kp, key, nonce=nonce, miner_hotkey="5Miner")
     assert kp.verify(ssh_pubkey_signing_blob(key, nonce, "5Miner"), sig)
     assert not kp.verify(ssh_pubkey_signing_blob(key, nonce, "5Other"), sig)
     # the legacy validator_signature blob is unchanged, so executors that predate the check keep working
     assert not kp.verify(ssh_pubkey_signing_blob(key, nonce), sig)
-    assert kp.verify(ssh_pubkey_signing_blob(key, nonce), svc._sign_validator_pubkey(kp, key, nonce=nonce))
+    assert kp.verify(ssh_pubkey_signing_blob(key, nonce), svc.sign_validator_pubkey(kp, key, nonce=nonce))
 
 
 # ---------------------------------------------------------------------------
@@ -652,6 +660,21 @@ def test_g1_attestation_passed_invariant():
 # ---------------------------------------------------------------------------
 # Minimal-G5 — CVM ratchet + score gate
 # ---------------------------------------------------------------------------
+
+
+async def test_g5_a_verified_quote_stores_the_host_key_it_came_with(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
+    redis = FakeRedis()
+    service = AttestationService(redis_service=redis)
+    monkeypatch.setattr(service, "_verify_tdx", AsyncMock(return_value=("digest", "tdx")))
+    monkeypatch.setattr(service, "_verify_gpu", AsyncMock(return_value=None))
+
+    # Act
+    await service.prepare_host_policy(_make_executor())
+
+    # Assert
+    assert await redis.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") == " ".join(HOST_KEY.split()[:2])
 
 
 async def test_g5_ratcheted_executor_omitting_quote_fails_closed(monkeypatch):

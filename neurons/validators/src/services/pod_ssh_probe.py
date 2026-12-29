@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
@@ -72,9 +73,15 @@ def fleet_is_ok(results: Iterable[PodSshResult]) -> bool:
 
 
 async def probe_rented_pods(
-    rented: RentedExecutorsResponse | None, *, timeout: float, concurrency: int, job_batch_id: str
+    rented: RentedExecutorsResponse | None,
+    *,
+    timeout: float,
+    concurrency: int,
+    job_batch_id: str,
+    fleet_ok: bool | None = None,
 ) -> dict[str, list[PodSshObservation]]:
-    """This cycle's observations, keyed by the lower-cased executor uuid. Empty without a rented list."""
+    """This cycle's observations, keyed by the lower-cased executor uuid. Empty without a rented list.
+    `fleet_ok` is given for a probe of one node, which cannot show an outage of the fleet."""
     if not rented:
         return {}
     targets = _targets(rented)
@@ -83,28 +90,30 @@ async def probe_rented_pods(
     limit = asyncio.Semaphore(concurrency)
     owners = {str(uuid).lower(): executor.miner_hotkey for uuid, executor in rented.executors.items()}
 
-    async def probe(executor_uuid: str, host: str, port: int) -> ConnectOutcome:
+    async def probe(executor_uuid: str, host: str, port: int) -> tuple[ConnectOutcome, datetime]:
         async with limit:
             with node_owner(owners.get(executor_uuid)):  # a hostname node's DNS counts against its miner
-                return await tcp_connect_fault(host, port, timeout)
+                outcome = await tcp_connect_fault(host, port, timeout)
+                return outcome, datetime.now(UTC)
 
     outcomes = await asyncio.gather(
         *(probe(executor_uuid, host, port) for executor_uuid, _, host, port, _ in targets)
     )
-    fleet_ok = fleet_is_ok(
-        outcome.result
-        for (*_, status), outcome in zip(targets, outcomes, strict=True)
-        if status in (POD_STATUS_RUNNING, None)
-    )
+    if fleet_ok is None:
+        fleet_ok = fleet_is_ok(
+            outcome.result
+            for (*_, status), (outcome, _) in zip(targets, outcomes, strict=True)
+            if status in (POD_STATUS_RUNNING, None)
+        )
     observations: dict[str, list[PodSshObservation]] = {}
-    for (executor_uuid, pod_id, _, _, _), outcome in zip(targets, outcomes, strict=True):
+    for (executor_uuid, pod_id, _, _, _), (outcome, observed_at) in zip(targets, outcomes, strict=True):
         observations.setdefault(executor_uuid, []).append(
             PodSshObservation(
-                pod_id=pod_id, result=outcome.result, errno=outcome.errno, fleet_ok=fleet_ok
+                pod_id=pod_id, result=outcome.result, errno=outcome.errno, fleet_ok=fleet_ok, observed_at=observed_at
             )
         )
     counts: dict[str, int] = {}
-    for outcome in outcomes:
+    for outcome, _ in outcomes:
         counts[outcome.result.value] = counts.get(outcome.result.value, 0) + 1
     log = logger.info if fleet_ok else logger.warning
     log(
@@ -125,18 +134,24 @@ async def probe_rented_pods(
     return observations
 
 
+def _newest_of_each_pod(observations: Iterable[PodSshObservation]) -> list[PodSshObservation]:
+    oldest_first = sorted(observations, key=lambda seen: seen.observed_at or datetime.min.replace(tzinfo=UTC))
+    return list({seen.pod_id: seen for seen in oldest_first}.values())
+
+
 def attach_pod_ssh(
     job_results: Mapping[str, Iterable[JobResult]],
     observations: Mapping[str, list[PodSshObservation]],
 ) -> set[str]:
-    """Put each node's observations on its results; returns the lower-cased uuids that have a result."""
+    """Put each node's observations on its results, next to newer ones an express check read (DAH-8886); returns the
+    lower-cased uuids that have a result."""
     reported: set[str] = set()
     for results in job_results.values():
         for result in results:
             executor_uuid = str(result.executor_info.uuid).lower()
             reported.add(executor_uuid)
             if executor_uuid in observations:
-                result.pod_ssh = observations[executor_uuid]
+                result.pod_ssh = _newest_of_each_pod([*(result.pod_ssh or []), *observations[executor_uuid]])
     return reported
 
 

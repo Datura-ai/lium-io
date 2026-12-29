@@ -69,6 +69,31 @@ detect_package_manager() {
     fi
 }
 
+apt_install_packages() {
+    apt-get update
+    apt-get install -y python3 python3-dev python3-pip python3-venv build-essential bash
+}
+
+# The pod's SSH bootstrap installs tools with apt in the background, under the same lock: without
+# it, either install fails on the other's dpkg lock, or ours installs from lists the other just narrowed to main.
+# A bounded wait that ends in "Error:" on stderr, so the validator reports the failure instead of a dead Jupyter.
+# shortcut: an image without flock (util-linux) runs unlocked as before; add a mkdir lock if one turns up
+apt_locked() {
+    lock="${LIUM_RUN_DIR:-/run}/lium-apt.lock"
+    wait_secs="${LIUM_APT_LOCK_WAIT_SECS:-300}"
+    if ! command -v flock >/dev/null 2>&1; then
+        apt_install_packages
+        return
+    fi
+    (
+        if ! flock -w "$wait_secs" 9; then
+            echo "Error: another apt install in the pod still holds $lock after ${wait_secs}s" >&2
+            exit 1
+        fi
+        apt_install_packages
+    ) 9>> "$lock"
+}
+
 # Install system packages function
 install_system_packages() {
     pkg_manager=$(detect_package_manager)
@@ -94,8 +119,7 @@ install_system_packages() {
             ;;
         "apt")
             echo "Installing packages with apt (Ubuntu/Debian)..."
-            apt-get update
-            apt-get install -y python3 python3-dev python3-pip python3-venv build-essential bash
+            apt_locked
             ;;
         "dnf")
             echo "Installing packages with dnf (Fedora/CentOS 8+)..."
@@ -191,6 +215,9 @@ start_jupyter() {
     # Detect available shell
     shell_cmd=$(detect_shell)
     echo "Using shell: $shell_cmd"
+
+    # each pod's Jupyter has its own path; the validator builds the link with the same one (docker_service._jupyter_url)
+    jupyter_path=$(printf %s "$JUPYTER_PASSWORD" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:32])')
     
     # DAH-6379: the launch is kept as a root-only script; a pod restart keeps the container's files but not its
     # processes, and the executor runs this script on the pod's start, so Jupyter is back with the same token and port
@@ -204,9 +231,8 @@ nohup /opt/jupyter-env/bin/jupyter lab \\
     --FileContentsManager.delete_to_trash=False \\
     --ServerApp.terminado_settings='{"shell_command":["$shell_cmd"]}' \\
     --IdentityProvider.token='$JUPYTER_PASSWORD' \\
-    --ServerApp.allow_origin='*' \\
+    --ServerApp.base_url=/$jupyter_path/ \\
     --ServerApp.root_dir=/root \\
-    --ServerApp.disable_check_xsrf=True \\
     --ServerApp.tornado_settings='{"max_body_size": 536870912}' \\
     --ServerApp.log_level=ERROR \\
     --LabApp.log_level=ERROR \\
@@ -221,7 +247,7 @@ EOF
     # Check if Jupyter is actually running and accessible
     if pgrep -f "jupyter.*lab" > /dev/null || pgrep -f "/opt/jupyter-env/bin/jupyter" > /dev/null; then
         echo "✅ Jupyter Lab started successfully on port $JUPYTER_PORT"
-        echo "Access Jupyter at: http://localhost:$JUPYTER_PORT"
+        echo "Access Jupyter at: http://localhost:$JUPYTER_PORT/$jupyter_path/"
         echo ""
         echo "Available commands:"
         echo "  - /opt/jupyter-env/bin/python3"

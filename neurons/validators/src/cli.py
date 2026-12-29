@@ -15,6 +15,7 @@ from services.default_docker_image_digest_service import (
 )
 from services.executor_image_policy import build_expected_image_snapshot
 from services.ioc import ioc
+from services.container_service import ContainerService
 from services.miner_service import MinerService
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.file_encrypt_service import FileEncryptService
@@ -78,7 +79,7 @@ def debug_send_machine_specs_to_connector():
             "os": "Ubuntu 22.04.4 LTS",
         }
         asyncio.run(
-            miner_service.publish_machine_specs(
+            miner_service.spec_publisher.publish_machine_specs(
                 results=[
                     (
                         debug_specs,
@@ -99,7 +100,7 @@ def debug_send_machine_specs_to_connector():
         )
 
         asyncio.run(
-            miner_service.publish_machine_specs(
+            miner_service.spec_publisher.publish_machine_specs(
                 results=[
                     (
                         debug_specs,
@@ -293,7 +294,7 @@ async def _create_container_to_miner(miner_hotkey: str, executor_id: str, docker
         subtensor_client = await SubtensorClient.initialize()
         miner = await subtensor_client.get_miner(miner_hotkey)
 
-        miner_service: MinerService = ioc["MinerService"]
+        container_service: ContainerService = ioc["ContainerService"]
 
         payload = ContainerCreateRequest(
             docker_image=docker_image,
@@ -308,7 +309,7 @@ async def _create_container_to_miner(miner_hotkey: str, executor_id: str, docker
             miner_port=miner.axon_info.port,
             enable_jupyter=enable_jupyter,
         )
-        response = await miner_service.handle_container(payload)
+        response = await container_service.handle_container(payload)
         print('response ==>', response)
     finally:
         logger.info("Shutting down subtensor client")
@@ -329,7 +330,7 @@ async def _delete_pod(miner_hotkey: str, executor_id: str, container_name: str, 
         subtensor_client = await SubtensorClient.initialize()
         miner = await subtensor_client.get_miner(miner_hotkey)
 
-        miner_service: MinerService = ioc["MinerService"]
+        container_service: ContainerService = ioc["ContainerService"]
 
         payload = ContainerDeleteRequest(
             miner_hotkey=miner_hotkey,
@@ -340,7 +341,7 @@ async def _delete_pod(miner_hotkey: str, executor_id: str, container_name: str, 
             container_name=container_name,
             volume_name=volume_name,
         )
-        response = await miner_service.handle_container(payload)
+        response = await container_service.handle_container(payload)
         print('response ==>', response)
     finally:
         logger.info("Shutting down subtensor client")
@@ -361,7 +362,7 @@ async def _install_jupyter_server(miner_hotkey: str, executor_id: str, container
         subtensor_client = await SubtensorClient.initialize()
         miner = await subtensor_client.get_miner(miner_hotkey)
 
-        miner_service: MinerService = ioc["MinerService"]
+        container_service: ContainerService = ioc["ContainerService"]
 
         payload = InstallJupyterServerRequest(
             miner_hotkey=miner_hotkey,
@@ -372,7 +373,7 @@ async def _install_jupyter_server(miner_hotkey: str, executor_id: str, container
             container_name=container_name,
             jupyter_port_map=(jupyter_port, jupyter_port),
         )
-        response = await miner_service.handle_container(payload)
+        response = await container_service.handle_container(payload)
         print('response ==>', response)
     finally:
         logger.info("Shutting down subtensor client")
@@ -393,7 +394,7 @@ async def _create_custom_container_to_miner(miner_hotkey: str, executor_id: str,
         subtensor_client = await SubtensorClient.initialize()
         miner = await subtensor_client.get_miner(miner_hotkey)
 
-        miner_service: MinerService = ioc["MinerService"]
+        container_service: ContainerService = ioc["ContainerService"]
         # mock custom options
         custom_options = CustomOptions(
             volumes=["/var/runer/docker.sock:/var/runer/docker.sock"],
@@ -415,7 +416,7 @@ async def _create_custom_container_to_miner(miner_hotkey: str, executor_id: str,
             miner_port=miner.axon_info.port,
             custom_options=custom_options
         )
-        response = await miner_service.handle_container(payload)
+        response = await container_service.handle_container(payload)
         print('response ==>', response)
     finally:
         logger.info("Shutting down subtensor client")
@@ -436,7 +437,7 @@ async def _add_sshkey_to_container(miner_hotkey: str, executor_id: str, containe
         subtensor_client = await SubtensorClient.initialize()
         miner = await subtensor_client.get_miner(miner_hotkey)
 
-        miner_service: MinerService = ioc["MinerService"]
+        container_service: ContainerService = ioc["ContainerService"]
 
         payload = AddSshPublicKeyRequest(
             executor_id=executor_id,
@@ -447,7 +448,7 @@ async def _add_sshkey_to_container(miner_hotkey: str, executor_id: str, containe
             container_name=container_name,
             user_public_keys=[user_public_key],
         )
-        response = await miner_service.handle_container(payload)
+        response = await container_service.handle_container(payload)
         print('response ==>', response)
     finally:
         logger.info("Shutting down subtensor client")
@@ -467,7 +468,7 @@ async def _get_pod_logs(miner_hotkey: str, executor_id: str, container_name: str
         subtensor_client = await SubtensorClient.initialize()
         miner = await subtensor_client.get_miner(miner_hotkey)
 
-        miner_service: MinerService = ioc["MinerService"]
+        container_service: ContainerService = ioc["ContainerService"]
 
         payload = GetPodLogsRequestFromServer(
             miner_hotkey=miner_hotkey,
@@ -477,7 +478,7 @@ async def _get_pod_logs(miner_hotkey: str, executor_id: str, container_name: str
             executor_id=executor_id,
             container_name=container_name,
         )
-        response = await miner_service.get_pod_logs(payload)
+        response = await container_service.get_pod_logs(payload)
         print('response ==>', response)
     finally:
         logger.info("Shutting down subtensor client")
@@ -497,7 +498,7 @@ async def _add_debug_ssh_key(miner_hotkey: str, executor_id: str, public_key: st
         subtensor_client = await SubtensorClient.initialize()
         miner = await subtensor_client.get_miner(miner_hotkey)
 
-        miner_service: MinerService = ioc["MinerService"]
+        container_service: ContainerService = ioc["ContainerService"]
 
         payload = AddDebugSshKeyRequest(
             miner_hotkey=miner_hotkey,
@@ -507,7 +508,7 @@ async def _add_debug_ssh_key(miner_hotkey: str, executor_id: str, public_key: st
             public_key=public_key,
         )
 
-        response = await miner_service.add_debug_ssh_key(payload)
+        response = await container_service.add_debug_ssh_key(payload)
         print('response:', response)
     finally:
         logger.info("Shutting down subtensor client")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from functools import cache
 from pathlib import Path
@@ -24,6 +25,19 @@ HOST_COMMAND = (
 )
 INSTALL_COMMAND = HOST_COMMAND.format(option="--install-layer-reset")
 REMOVE_COMMAND = HOST_COMMAND.format(option="--remove-layer-reset")
+RESET_PROGRAM = "/usr/local/sbin/lium-sysbox-layer-reset"
+# "link_stale" when Docker's folder moved after the install: Sysbox then takes every pod for removed at its stop, and a
+# quick restart loses its inner Docker, k3s and BuildKit data. Else the program's hash; no answer from Docker says
+# nothing about the link
+PROGRAM_HASH_COMMAND = (
+    "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c '"
+    'root=$(timeout 10 docker info --format "{{.DockerRootDir}}"); '
+    'if [ -n "$root" ] && [ -d "$root/containers" ] && ! [ /var/lib/docker/containers -ef "$root/containers" ]; '
+    f"then echo link_stale; else sha256sum {RESET_PROGRAM}; fi"
+    "' 2>/dev/null || echo read_failed; else echo read_failed; fi"
+)
+# the reset program as the install writes it (layer_reset_program > "$bin"): its heredoc, byte for byte
+PROGRAM_HEREDOC = re.compile(r"""^layer_reset_program\(\) \{\n(?:    #[^\n]*\n)*    cat <<'PY'\n(.*?\n)PY\n""", re.S | re.M)
 
 
 @cache
@@ -38,6 +52,30 @@ def setup_script() -> tuple[str, int] | None:
         if match:
             return text, int(match.group(1))
     return None
+
+
+@cache
+def shipped_program_sha256() -> str | None:
+    shipped = setup_script()
+    match = PROGRAM_HEREDOC.search(shipped[0]) if shipped else None
+    return hashlib.sha256(match.group(1).encode()).hexdigest() if match else None
+
+
+async def installed_program(ssh) -> str:
+    """"same", "differs" or "unreadable": whether the host's reset program is the one this validator ships. Two
+    branches can ship different programs under one LAYER_RESET_VERSION; a host must not count as current then, nor
+    with a "link_stale" to Docker's containers."""
+    want = shipped_program_sha256()
+    try:
+        res = await ssh.run(PROGRAM_HASH_COMMAND, timeout=INSTALL_TIMEOUT_SECONDS, check=False)
+    except Exception:  # noqa: BLE001
+        return "unreadable"
+    got = (getattr(res, "stdout", "") or "").split(" ", 1)[0].strip()
+    if got == "link_stale":
+        return got
+    if want is None or not re.fullmatch(r"[0-9a-f]{64}", got):
+        return "unreadable"
+    return "same" if got == want else "differs"
 
 
 def host_may_be_rented(ctx: Context) -> bool:
@@ -110,7 +148,10 @@ class SysboxLayerResetCheck:
             what["remove"] = await run_setup_option(ctx.ssh, shipped[0], REMOVE_COMMAND)
             template = Msg.REMOVED if what["remove"] == "removed" else Msg.REMOVE_FAILED
             return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))
-        if installed >= shipped[1]:
+        if installed == shipped[1]:
+            # an unreadable program is left as it is: reinstalling every cycle on a read error would never settle
+            what["program"] = await installed_program(ctx.ssh)
+        if installed > shipped[1] or (installed == shipped[1] and what["program"] not in ("differs", "link_stale")):
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
         if not (self.write and install_wanted(mode, ctx.miner_hotkey)):
             return CheckResult(passed=True, event=render_message(Msg.OUTDATED, ctx=ctx, check_id=self.check_id, what=what))

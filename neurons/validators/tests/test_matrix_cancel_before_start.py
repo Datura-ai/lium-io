@@ -25,11 +25,13 @@ def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _launch(node: Path, tag: str, paused: str = "before_start") -> subprocess.Popen:
+def _launch(node: Path, tag: str, paused: str | None = "before_start") -> subprocess.Popen:
     command = executor_payload.run_once("matrix", executor_payload.MATRIX, str(node / f"{tag}.started"), tag=tag)
     run = executor_payload.run(executor_payload.MATRIX)
     assert f"; {run} " in command and command.count("|| exit 1; { ") == 1
-    if paused == "before_start":   # installed, interpreter not started yet
+    if paused is None:
+        slowed = command
+    elif paused == "before_start":   # installed, interpreter not started yet
         slowed = command.replace(f"; {run} ", f"; sleep 1.5; {run} ", 1)
     else:   # past the cancel-marker check, its directory and script not written yet
         slowed = command.replace("|| exit 1; { ", "|| exit 1; sleep 1.5; { ", 1)
@@ -60,7 +62,7 @@ def test_a_cancel_that_lands_before_the_launch_shell_exists_still_stops_that_run
     # the cancel's SSH command can finish before the launch's exec has started its shell: nothing to kill yet
     mine, other = executor_payload.new_run_tag(), executor_payload.new_run_tag()
     subprocess.run(["sh", "-c", executor_payload.kill_runs("matrix", executor_payload.MATRIX, mine)], check=True)
-    a, b = _launch(node, mine), _launch(node, other)
+    a, b = _launch(node, mine, paused=None), _launch(node, other, paused=None)
     try:
         a.wait(timeout=5)
         b.wait(timeout=10)

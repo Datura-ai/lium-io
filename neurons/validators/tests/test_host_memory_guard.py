@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from services.host_memory_guard import (
+    EMPTY_GPU_PAGE_POOL,
     EXECUTOR_MEMORY_MIN_MIB,
     MIB,
     UNIT_MEMORY_MIN_MIB,
@@ -40,6 +41,33 @@ async def test_apply_never_raises_on_ssh_failure():
     result = await apply_host_memory_guard(SimpleNamespace(run=run))
 
     assert result["failed"] == ["ssh OSError('connection lost')"]
+
+
+@pytest.mark.parametrize(
+    "machine, model, pools, emptied",
+    [
+        ("aarch64", "NVIDIA GB10", 529, True),
+        ("aarch64", "NVIDIA GB10", 0, False),
+        ("aarch64", "NVIDIA GH200 480GB", 529, False),
+        ("x86_64", "NVIDIA GB10", 529, False),  # the GPU files are not read there
+    ],
+)
+def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, machine, model, pools, emptied):
+    # GPU pages a GB10's driver reuses from its pool are not charged to the pod's memory limit
+    driver = tmp_path / "nvidia"
+    (driver / "gpus" / "000f:01:00.0").mkdir(parents=True)
+    (driver / "gpus" / "000f:01:00.0" / "information").write_text(f"Model: \t\t {model}\n")
+    (driver / "params").write_text(f"EnableMSI: 1\nEnableSystemMemoryPools: {pools}\n")
+    drop_caches = tmp_path / "drop_caches"
+    script = EMPTY_GPU_PAGE_POOL.replace("/proc/1/root/proc/driver/nvidia", str(driver)).replace(
+        "/proc/sys/vm/drop_caches", str(drop_caches)
+    )
+
+    script = f"uname() {{ echo {machine}; }}; {script}"
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout
+
+    assert ("gpu_page_pool emptied" in parse_guard_output(out)["set"]) is emptied
+    assert (drop_caches.exists() and drop_caches.read_text() == "2\n") is emptied
 
 
 def _fake_bin(tmp_path, name, body):
@@ -92,9 +120,10 @@ def _run_memory_min(
         # as systemd: Id resolves an alias (sd/<unit>.id), ControlGroup (sd/<unit>.cg) defaults to the unit under
         # system.slice, and set-property writes the unit's cgroup as well
         f'S="{state}"; C="{root}"; '
-        'cg() { cat "$S/$1.cg" 2>/dev/null || { [ "$1" = system.slice ] && echo /system.slice || echo "/system.slice/$1"; }; }; '
-        'case "$1" in show) case "$3" in Id) cat "$S/$5.id" 2>/dev/null || echo "$5";; ControlGroup) cg "$5";; '
-        '*) cat "$S/$5" 2>/dev/null || echo 0;; esac;; '
+        r'property() { [ -f "$1" ] && IFS= read -r value < "$1" && printf "%s\n" "$value"; }; '
+        'cg() { property "$S/$1.cg" || { [ "$1" = system.slice ] && echo /system.slice || echo "/system.slice/$1"; }; }; '
+        'case "$1" in show) case "$3" in Id) property "$S/$5.id" || echo "$5";; ControlGroup) cg "$5";; '
+        '*) property "$S/$5" || echo 0;; esac;; '
         f'is-active) case " {" ".join(active)} " in *" $3 "*) ;; *) exit 1;; esac;; '
         f"set-property) {set_property};; esac\n",
     )

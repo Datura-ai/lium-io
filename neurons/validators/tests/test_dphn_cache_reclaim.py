@@ -8,13 +8,20 @@ reclaims, and it decides on real free space: below the rental listing floor the 
 
 import asyncio
 import re
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 
-from services.container_cleanup import ContainerCleanup, never_started_check_containers
+from services.container_cleanup import (
+    HOST_SNAPSHOT,
+    LIST_FINISHED_HELPERS,
+    ContainerCleanup,
+    never_started_check_containers,
+)
+from services.storage_operations import helper_container_name
 
 GB = 1024**3
 
@@ -157,6 +164,42 @@ async def test_an_empty_snapshot_or_a_kept_verdict_removes_no_volume(cleanup):
     assert await cleanup.remove_orphan_rental_volumes(ssh_client, None, "exec-1", AsyncMock(return_value=True)) == 0
     assert await cleanup.remove_orphan_rental_volumes(ssh_client, _snapshot([LIVE]), "exec-1", AsyncMock(return_value=False)) == 0
     assert _removed(ssh_client) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished_hours_ago, removed", [(25, 1), (1, 0)])
+async def test_a_stopped_backup_helper_keeps_an_ended_pods_volume_only_for_a_day(cleanup, finished_hours_ago, removed):
+    helper = "abc123def456" + "0" * 52
+    finished = datetime.fromtimestamp(NOW - finished_hours_ago * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+
+    class HelperHoldsVolume(VolumeHostSsh):
+        async def run(self, command: str, *args, **kwargs):
+            stdout = None
+            if command == LIST_FINISHED_HELPERS:
+                stdout = f"{helper[:12]}\n$(reboot)\n"
+            elif "State.FinishedAt" in command and helper[:12] in command:
+                stdout = f"{NOW}\n{helper} {finished}\n$(reboot) {finished}\n"
+            elif f"docker rm {helper} " in command:
+                self._dangling = [f"volume_{POD}"]
+                stdout = ""
+            if stdout is None:
+                return await super().run(command, *args, **kwargs)
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+
+    created = {f"volume_{POD}": "2026-09-10T08:00:00Z"}
+    ssh_client = HelperHoldsVolume(dangling=[], created=created, volumes=[f"volume_{POD}"])
+    is_orphan = AsyncMock(return_value=True)
+    assert await cleanup.remove_orphan_rental_volumes(ssh_client, _snapshot([LIVE]), "exec-1", is_orphan) == removed
+    assert any("docker rm" in command for command in ssh_client.commands) == bool(removed)
+    assert not any("reboot" in command for command in ssh_client.commands)
+
+
+def test_only_a_storage_helpers_own_name_is_listed_as_a_finished_helper():
+    pattern = re.search(r"'name=(.+?)'", LIST_FINISHED_HELPERS).group(1)
+    assert re.search(pattern, helper_container_name(UUID(POD)))
+    assert not re.search(pattern, f"pod_{POD}")  # its image can carry the helper label
+    assert f"docker ps -a {LIST_FINISHED_HELPERS.partition('-aq ')[2]}" in HOST_SNAPSHOT
 
 
 @pytest.mark.asyncio
@@ -333,20 +376,56 @@ async def test_the_download_sweep_removes_its_helper_container_after_the_run_too
     assert "docker rm -f lium_cache_sweep" in before and "docker rm -f lium_cache_sweep" in after
 
 
+
+@pytest.mark.asyncio
+async def test_the_download_sweep_leaves_a_provider_job_cache_alone(cleanup):
+    # the files in a provider job's cache are the provider's, whatever their name
+    ssh_client = FakeSshClient(containers=[], volumes=["job_cache_50gb_0123456789ab"], free_gb=40)
+
+    assert await cleanup.sweep_abandoned_download_temporaries(ssh_client, "exec-1") == 0
+    assert not [c for c in ssh_client.commands if "docker run" in c]
+
+
+@pytest.mark.asyncio
+async def test_the_tight_disk_reclaim_keeps_a_providers_job_cache_lookalike(cleanup):
+    # only job_cache_<N>gb_<12 hex> is ours: a provider's own job_cache_backup is never reclaimed
+    ssh_client = FakeSshClient(containers=[], volumes=["job_cache_backup", "job_cache_50gb_0123456789ab"], free_gb=40)
+
+    assert await cleanup.reclaim_dphn_cache_when_disk_is_tight(ssh_client, "exec-1") == 1
+    assert _removed(ssh_client) == ["job_cache_50gb_0123456789ab"]
+    assert ssh_client._volumes == ["job_cache_backup"]
+
+
 CHECK_ID = "a1" * 32
 
 
-def test_only_never_started_capability_checks_are_picked():
+@pytest.mark.parametrize(
+    "name",
+    [
+        # machine_scrape
+        "lium_capability_check_12_0a1b2c",
+        "lium_storage_check_12_0a1b2c",
+        "lium_egress_probe_12_0a1b2c",
+        # liumd
+        "lium_capability_check_4242_18f3d5c07e9b1a20",
+        "lium_storage_check_4242_18f3d5c07e9b1a20",
+        "lium_egress_probe_4242_1798035945555157572",
+    ],
+)
+def test_only_old_never_started_checks_are_picked(name):
     listing = "\n".join(
         [
-            f"{CHECK_ID} lium_capability_check_12_0a1b2c",
+            f"{CHECK_ID} {name} 2 hours ago",
+            # a check that is about to start
+            f"{'c4' * 32} {name} 30 seconds ago",
+            f"{'c5' * 32} {name} About a minute ago",
             # a short or non-hex id is not a container id docker prints, so it is never removed
-            "a1 lium_capability_check_12_0a1b2c",
+            f"a1 {name} 2 hours ago",
             # a provider's container: a lookalike name, or an unnamed executor-image diagnostic, survives
-            "b2 lium_capability_check_backup",
-            "b3 lium_capability_check_12_0a1b2c_mine",
-            "b4 eager_kalam",
-            "c3 executor",
+            f"{'b2' * 32} {name.rsplit('_', 2)[0]}_backup 2 hours ago",
+            f"{'b3' * 32} {name}_mine 2 hours ago",
+            f"{'b4' * 32} eager_kalam 2 hours ago",
+            f"{'c3' * 32} executor 2 hours ago",
         ]
     )
 
@@ -359,7 +438,7 @@ async def test_the_stale_cleanup_removes_never_started_check_containers(cleanup)
         async def run(self, command: str, *args, **kwargs):
             if "status=created" in command:
                 self.commands.append(command)
-                body = f"{CHECK_ID} lium_capability_check_12_0a1b2c"
+                body = f"{CHECK_ID} lium_capability_check_12_0a1b2c 3 days ago"
                 return SimpleNamespace(exit_status=0, stdout=body, stderr="")
             return await super().run(command, *args, **kwargs)
 

@@ -76,3 +76,12 @@ def test_self_rent_arrived_in_2_1_and_is_false_from_an_older_backend() -> None:
     )
     assert older.executors[executor].self_rent is False
     assert newer.executors[executor].self_rent is True
+
+
+def test_executor_configs_ride_the_reply_and_are_empty_from_an_older_backend() -> None:
+    executor = "6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c"
+    newer = RentedExecutorsResponse.model_validate(
+        {**OLDER_BACKEND_REPLY, "executor_configs": {executor: {"tier": "flex"}}}
+    )
+    assert RentedExecutorsResponse.model_validate(OLDER_BACKEND_REPLY).executor_configs == {}
+    assert newer.executor_configs[executor].tier == "flex"

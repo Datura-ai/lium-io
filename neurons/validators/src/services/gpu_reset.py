@@ -82,9 +82,15 @@ DOCKER_PS_COMMAND = (
     f"{DOCKER} inspect --format '{{{{.Id}}}} {{{{.HostConfig.AutoRemove}}}} {{{{.Config.Image}}}}' "
     f"$({DOCKER} ps -q --no-trunc)"
 )
-# The one error that leaves a scan whole: a /proc entry that went away mid-scan. Any other line (a missing stat,
-# "find: 'stat': No such file or directory", included) leaves it not whole
-VANISHED_PROC_ONLY = "! grep -qv \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" \"$d/e\""
+# The errors that leave a scan whole: a /proc entry that went away mid-scan, and an open file the host's root may not
+# stat. That one is on a FUSE mount of another user namespace (a pod's encrypted volume), where the kernel opens no
+# device, so it is no GPU. Any other line (a missing stat, "find: 'stat': No such file or directory", included)
+# leaves it not whole
+_OTHER_SCAN_ERRORS = (
+    "-v -e \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" "
+    "-e \"'/proc/[0-9][0-9]*/fd/[0-9][0-9]*': Permission denied$\" \"$d/e\""
+)
+VANISHED_PROC_ONLY = f"! grep -q {_OTHER_SCAN_ERRORS}"
 # reads "<pid> <fd>" lines and prints the pid of each that really opened the device: a descriptor opened O_PATH
 # (octal 010000000 in its fdinfo flags) only names the node, the driver never saw an open. An unreadable fdinfo counts
 # as a holder (fail closed)
@@ -97,8 +103,8 @@ OPENED_NOT_O_PATH = (
 _AWK_PID_FD = 'p = n; sub("/fd/.*", "", p); sub(".*/", "", p); f = n; sub(".*/", "", f); print p, f'
 # the host PIDs holding any NVIDIA device open, matched by device number (every major the nvidia drivers registered
 # in /proc/devices), not by path, since any node with those numbers opens the device; exits 3 when the scan is not
-# whole (an open file whose device could not be read). Its stat can block on a stalled filesystem (a descriptor on a
-# hung FUSE mount), so it runs before anything is stopped, never inside the host unit.
+# whole (see _OTHER_SCAN_ERRORS). Its stat can block on a stalled filesystem (a descriptor on a hung FUSE mount), so
+# it runs before anything is stopped, never inside the host unit.
 # (a subshell: put a space after a "$(" that wraps it, or the shell reads "$((" as arithmetic)
 GPU_HOLDER_PIDS_SCRIPT = (
     "( m=$(awk '$2 ~ /^nvidia/ { printf \" %x \", $1 }' /proc/devices) && [ -n \"$m\" ] || exit 3; "
@@ -106,7 +112,7 @@ GPU_HOLDER_PIDS_SCRIPT = (
     "LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c '%t %f %n' {} + >\"$d/o\" 2>\"$d/e\"; r=$?; "
     "awk -v m=\"$m\" 'index(m, \" \" $1 \" \") && $2 ~ /^2...$/ { n = $3; "
     f"{_AWK_PID_FD} }}' \"$d/o\" | {OPENED_NOT_O_PATH} | sort -u; "
-    f"[ \"$r\" = 0 ] || {{ [ -s \"$d/e\" ] && {VANISHED_PROC_ONLY}; }} || exit 3 )"
+    f"[ \"$r\" = 0 ] || {{ [ -s \"$d/e\" ] && {VANISHED_PROC_ONLY}; }} || {{ grep -m 1 {_OTHER_SCAN_ERRORS} >&2; exit 3; }} )"
 )
 # the process names still holding a /dev/nvidia* node (host PID view): what blocked a refused `nvidia-smi -r`. Only
 # readlink on /proc, which never touches the file's filesystem, so it cannot block the unit before its restore; text
@@ -125,9 +131,8 @@ def device_holders_command(bus_ids: list[str]) -> str:
     The driver refuses `nvidia-smi -r` while any process has the GPU open: a graphics (Xorg) or monitoring one
     too, which the compute-app listing never shows. An open device is matched by its device number (the NVIDIA
     major 195 and the minor from the driver's own per-bus file), not by its path, since any device node with those
-    numbers opens the GPU. A GPU without a "gpu" line was not read whole (no minor, or an open file whose device
-    could not be read), so its holders are unknown. The one error that leaves the reading whole is a process or
-    file that went away mid-scan (No such file or directory)."""
+    numbers opens the GPU. A GPU without a "gpu" line was not read whole (no minor, or an error that
+    _OTHER_SCAN_ERRORS does not let pass), so its holders are unknown."""
     buses = " ".join(shlex.quote(_proc_bus(bus)) for bus in bus_ids)
     return (
         "for c in find stat awk grep; do command -v $c >/dev/null || exit 3; done; "
@@ -136,7 +141,9 @@ def device_holders_command(bus_ids: list[str]) -> str:
         's="$s$p "; p=$(sed -n \'s/^PPid:[[:space:]]*//p\' /proc/$p/status 2>/dev/null); done; '
         # the device number (hex major, minor) and the raw mode (hex) of what every open file of every process is
         'LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c "%t %T %f %n" {} + >"$d/o" 2>"$d/e"; r=$?; '
-        f'w=0; if [ "$r" = 0 ] || {{ [ -s "$d/e" ] && {VANISHED_PROC_ONLY}; }}; then w=1; fi; '
+        f'w=0; if [ "$r" = 0 ] || {{ [ -s "$d/e" ] && {VANISHED_PROC_ONLY}; }}; then w=1; '
+        # why the reading is not whole, for the log
+        f'else echo "find exit $r" >&2; grep -m 1 {_OTHER_SCAN_ERRORS} >&2; fi; '
         f"for b in {buses}; do "
         "m=$(sed -n 's/^Device Minor:[[:space:]]*//p' /proc/driver/nvidia/gpus/$b/information 2>/dev/null); "
         'case "$m" in ""|*[!0-9]*) continue;; esac; '
@@ -236,6 +243,9 @@ STOP_GRACE_SECONDS = 10
 # stalled dockerd cannot hold the unit forever. Worst case of the unit's docker calls with one holder container:
 # stop 22 + wait 92 + inspect 12 + kill 12 + wait 32 + start 12 = 182s; each further holder container adds 34s
 _DOCKER_CALL_SECONDS = 10
+# the same for each systemctl stop/start of the host unit: past systemd's default 90 s job limit, so only a service with
+# no limit of its own is no longer waited on (its job goes on in systemd; a stop counts as failed: no reset, the starts run)
+_SYSTEMCTL_CALL_SECONDS = 100
 # "<running> <restarting>" of a holder container: only "true false" is up
 CONTAINER_STATE_COMMAND = f"{DOCKER} inspect -f '{{{{.State.Running}}}} {{{{.State.Restarting}}}}'"
 # a `docker stop` that got no exit event leaves the container dying: wait this long for it to exit before the start
@@ -244,6 +254,12 @@ EXIT_WAIT_SECONDS = 90
 KILL_WAIT_SECONDS = 30
 _QUERY_TIMEOUT_SECONDS = 30
 _RESET_TIMEOUT_SECONDS = 120
+# nvidia-smi's words for a GPU another process has open; any other failure is not tried again
+_GPU_IN_USE = "in use by another|being used by"
+# a process that only reads the GPUs (nvidia-smi, a liumd report) has closed them again by then
+_GPU_IN_USE_RETRY_SECONDS = 2
+# how often the validator reads a host unit that outlived the reset's wait
+UNIT_POLL_SECONDS = 10
 _DETAIL_TAIL_CHARS = 300
 _LOG_OUTPUT_CHARS = 4000
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -390,7 +406,8 @@ def build_reset_command(
     """The one place `nvidia-smi -r` is spelled: with `-i`, only on the pod's own GPUs.
 
     whole_fabric (the pod owns every host GPU and the host unit stops Fabric Manager): no `-i`, so the NVSwitches
-    reset with the GPUs, as NVIDIA's Fabric Manager guide resets an HGX H100-or-later baseboard."""
+    reset with the GPUs, as NVIDIA's Fabric Manager guide resets an HGX H100-or-later baseboard.
+    A reset refused because a GPU is in use is tried once more; the output is the last attempt's."""
     if not uuids:
         raise ValueError("refusing nvidia-smi -r without -i: no GPU to reset")
     if not set(uuids) <= set(container_uuids) or not set(uuids) <= set(pod_gpu_uuids):
@@ -398,8 +415,15 @@ def build_reset_command(
     if whole_fabric:
         if not set(uuids) == set(container_uuids) == set(pod_gpu_uuids):
             raise ValueError("refusing nvidia-smi -r without -i: the pod does not reset every GPU")
-        return "nvidia-smi -r"
-    return f"nvidia-smi -r -i {shlex.quote(','.join(uuids))}"
+        reset = "nvidia-smi -r"
+    else:
+        reset = f"nvidia-smi -r -i {shlex.quote(','.join(uuids))}"
+    return (
+        f"( o=$({reset} 2>&1); r=$?; "
+        f"if [ $r -ne 0 ] && printf '%s' \"$o\" | grep -qiE '{_GPU_IN_USE}'; then "
+        f"sleep {_GPU_IN_USE_RETRY_SECONDS}; o=$({reset} 2>&1); r=$?; fi; "
+        "printf '%s\\n' \"$o\"; exit $r )"
+    )
 
 
 def resets_whole_fabric(owns_host: bool, host_services: list[str]) -> bool:
@@ -583,6 +607,7 @@ async def plan_host_holders(
     # its stops and its starts. They stop first and start last (they may need the listed ones)
     scan = await _run(runner, HOST_GPU_HOLDER_UNITS_COMMAND, timeout=_HOLDER_SCAN_TIMEOUT_SECONDS)
     if scan.exit_code == 3:
+        logger.warning("GPU reset refused, the host's GPU holders were not read: %s", (scan.stderr or "").strip())
         raise GpuResetRefused(
             GpuResetErrorCode.ResetNotSupported,
             "could not read which host processes hold the GPUs; nothing was stopped",
@@ -673,10 +698,12 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
 
     The unit outlives the SSH session, and SIGPIPE is ignored so a closed pipe cannot kill it before the start."""
     fail = f'|| {{ echo "could not stop $u" >&2; rc={_FABRIC_STOP_FAILED_EXIT}; break; }}'
+    # every stop and start is bounded, so a service that never finishes its own cannot keep the pod from its start
+    systemctl = f"timeout -k 2 {_SYSTEMCTL_CALL_SECONDS} systemctl"
     # listed before the stop, so the restore check knows it even if this unit never gets to its start
-    stop_one = f'echo "$u" >>{STOPPED_UNITS_FILE} && systemctl stop "$u" {fail}'
+    stop_one = f'echo "$u" >>{STOPPED_UNITS_FILE} && {systemctl} stop "$u" {fail}'
     # a late one is listed with LATE_MARK: the restore starts it after the others, as this unit does
-    stop_late = f'echo "{LATE_MARK}$u" >>{STOPPED_UNITS_FILE} && systemctl stop "$u" {fail}'
+    stop_late = f'echo "{LATE_MARK}$u" >>{STOPPED_UNITS_FILE} && {systemctl} stop "$u" {fail}'
     script = "trap '' PIPE; rc=0; dying=''; late=''; "
     if containers:
         ids = " ".join(shlex.quote(c) for c in containers)
@@ -705,7 +732,7 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
         # activation) is stopped again, listed and started once
         f'case "$u" in {USER_SESSION_HOLDER}*) echo "a user session process holds a GPU (host PID): $u" >&2; '
         f"rc={_FABRIC_STOP_FAILED_EXIT}; break;; esac; "
-        f'case " {planned} " in *" $u "*) systemctl stop "$u" {fail};; *) late="$late $u"; {stop_late};; esac; done; '
+        f'case " {planned} " in *" $u "*) {systemctl} stop "$u" {fail};; *) late="$late $u"; {stop_late};; esac; done; '
         'else echo "could not read which host services hold a GPU after the stops" >&2; '
         f'rc={_FABRIC_STOP_FAILED_EXIT}; fi; rm -f "$f" "$f.rc"; }}; '
     )
@@ -717,8 +744,8 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
         # reversed: a found holder (first in the list) may need Fabric Manager or nvidia-persistenced to start; a
         # start that fails here is checked and retried by the validator's restore of every one of them
         start = " ".join(shlex.quote(u) for u in reversed(units))
-        script += f'for u in {start}; do systemctl start "$u"; done; '
-    script += 'for u in $late; do systemctl start "$u"; done; '
+        script += f'for u in {start}; do {systemctl} start "$u"; done; '
+    script += f'for u in $late; do {systemctl} start "$u"; done; '
     if containers:
         # a failed stop may leave the container dying, and `docker start` is a no-op on a running one: wait for
         # the exit (a removed container ends the wait), then kill one still there and wait once more. Bounded, so
@@ -742,8 +769,8 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
     return f"{HOST_SYSTEMD_RUN} /bin/sh -c {shlex.quote(script)}"
 
 
-async def _reset_unit_gone(runner: SSHCommandRunner) -> bool:
-    """True once the host unit of a reset that did not return is proven gone.
+async def _reset_unit_gone(runner: SSHCommandRunner) -> bool | None:
+    """True once the host unit of a reset that did not return is proven gone; None when the host did not answer.
 
     Never stopped: a stop kills the unit's shell, so nothing would start the fabric when the reset ends."""
     try:
@@ -751,7 +778,11 @@ async def _reset_unit_gone(runner: SSHCommandRunner) -> bool:
         procs = await _run(runner, FABRIC_RESET_UNIT_PROCS)
     except Exception as exc:
         logger.error("could not read the hung GPU reset unit: %s", exc)
-        return False
+        return None
+    # the runner turns a timeout or a dropped session into exit code -1 instead of raising
+    if state.exit_code < 0 or procs.exit_code < 0:
+        logger.error("could not read the hung GPU reset unit: the host did not answer")
+        return None
     # a collected unit reads "inactive"; anything else (running, stopping, no answer) may still be resetting.
     # "failed" alone is no proof: systemd also fails a unit whose processes survive its final SIGKILL (a reset in
     # D state on a wedged GPU), so the unit's cgroup must also be empty
@@ -901,6 +932,10 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
                 seen[int(key)] = value.strip() or "unknown"
         unread = [plan.index_by_uuid[uuid] for uuid, bus in buses.items() if not bus or bus not in read]
         if unread:
+            logger.warning(
+                "GPU reset refused, the holders of GPU %s were not read (exit %s): %s",
+                unread, listed.exit_code, _head(listed.stderr),
+            )
             raise GpuResetRefused(
                 GpuResetErrorCode.ResetNotSupported,
                 f"could not read which host processes hold GPU {', '.join(map(str, sorted(unread)))}. "
@@ -926,7 +961,11 @@ async def reset_pod_gpus(
     encrypted_volume_mount: str | None = None,
     local_volume_path: str | None = None,
     settle_seconds: float = 2.0,
+    keep_waiting: Callable[[], bool] = lambda: False,
 ) -> GpuResetReport:
+    """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
+    started once it ends (False once anything else waits on the pod, such as its delete)."""
+
     async def precheck() -> _Plan:
         return await _precheck(
             runner,
@@ -941,7 +980,7 @@ async def reset_pod_gpus(
     report = GpuResetReport(ok=False)
     notes: list[str] = []
     fabric_manager_problem: str | None = None
-    reset_still_running = False
+    reset_still_running = pod_left_to_its_delete = False
     if await _reset_unit_pending(runner):
         # an earlier reset that outlived its SSH timeout still holds the GPUs and the fabric: before the stopped
         # container is started and before the fabric check (Fabric Manager is down until that unit ends)
@@ -969,7 +1008,8 @@ async def reset_pod_gpus(
         except Exception as exc:
             return GpuResetReport(
                 ok=False,
-                error_code=refused.code,
+                # a start refused with a code of its own (the pod's egress guard) reports it, not the precheck's
+                error_code=exc.code if isinstance(exc, GpuResetRefused) else refused.code,
                 detail=f"{refused.detail}; it did not start: {exc}",
                 stopped_during_reset=True,
             )
@@ -1062,8 +1102,20 @@ async def reset_pod_gpus(
                     timeout=_RESET_TIMEOUT_SECONDS + 120,
                 )
             finally:
-                # a reset that did not return (timeout, dropped session) may still hold the GPUs and the fabric
-                if (reset is None or reset.exit_code < 0) and not await _reset_unit_gone(runner):
+                # a reset that did not return (timeout, dropped session) may still hold the GPUs and the fabric. Its
+                # unit has no total bound (nvidia-smi -r has none), so the validator keeps the pod's start by waiting
+                # for the unit to end, never by a longer timeout; a host that stops answering ends the wait
+                gone = True
+                if reset is None or reset.exit_code < 0:
+                    gone = await _reset_unit_gone(runner)
+                    waited = False
+                    while gone is False and keep_waiting():
+                        waited = True
+                        await asyncio.sleep(UNIT_POLL_SECONDS)
+                        gone = await _reset_unit_gone(runner)
+                    # a delete that began waiting during the last sleep or read gets the pod, never a started one
+                    pod_left_to_its_delete = bool(gone and waited and not keep_waiting())
+                if not gone:
                     reset_still_running = True
                     fabric_manager_problem = "the GPU reset is still running on the host"
                 else:
@@ -1093,6 +1145,12 @@ async def reset_pod_gpus(
             if reset.exit_code == _FABRIC_STOP_FAILED_EXIT:
                 raise GpuResetRefused(
                     GpuResetErrorCode.ResetNotSupported, _tail(reset.stderr) or "a host GPU holder did not stop"
+                )
+            if reset.exit_code < 0:
+                # the SSH timeout says nothing of the reset: never a refusal, nor the latch cure on GPUs it may have reset
+                raise GpuResetRefused(
+                    GpuResetErrorCode.ExecutorUnreachable,
+                    "the GPU reset outlived its SSH session, so its result is unknown: the GPUs may have been reset",
                 )
         if reset.exit_code == 0:
             report.ok = True
@@ -1124,6 +1182,8 @@ async def reset_pod_gpus(
         if reset_still_running:
             # never start the pod on GPUs a reset may still be resetting; the host unit starts the fabric itself
             notes.append("the container was not started again while the GPU reset still runs")
+        elif pod_left_to_its_delete:
+            notes.append("the container was not started again: its delete waits for the pod")
         else:
             # a stop without an exit event leaves the container dying: `docker start` is then a no-op,
             # the remount's exec fails on setns and the pod exits seconds later. Wait for the exit, then start; a
@@ -1139,7 +1199,10 @@ async def reset_pod_gpus(
                     if attempt:
                         # the flag reports the last start: an earlier recovery start does not count (review 4447075986)
                         report.ok, report.container_restarted = False, False
-                        # no error_code: the backend reads ok false with every GPU reset as the container not restarting
+                        # a plain failed start has no error_code: the backend reads ok false with every GPU reset as
+                        # the container not restarting; a start refused with a code (the pod's egress guard) reports it
+                        if isinstance(exc, GpuResetRefused):
+                            report.error_code = exc.code
                         notes.append(f"the container did not start again: {exc}")
     if fabric_manager_problem:
         report.ok = False

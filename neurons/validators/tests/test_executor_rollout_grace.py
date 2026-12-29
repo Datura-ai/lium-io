@@ -7,11 +7,14 @@ containers under the validator's SSH sessions, and the cycle read the fleet as 1
 """
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import asyncssh
 import pytest
 from core.validator import Validator
+from core.wave_rollout import WaveRollout
+from core.wave_publisher import WavePublisher
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.executor_rollout import (
     PREVIOUS_RELEASE_CURRENT_CYCLES,
@@ -24,6 +27,7 @@ from services.executor_rollout import (
     withhold_rollout_verdicts,
 )
 from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState, PodSshObservation, PodSshResult
+from services.machine_spec_publisher import MachineSpecPublisher
 from services.miner_service import MinerService
 from services.task.models import JobResult
 
@@ -209,9 +213,9 @@ class _ShellThatOpens:
 
 
 def _validator_process(tracker: ExecutorRolloutTracker) -> Validator:
-    validator_process = Validator.__new__(Validator)
-    validator_process.default_extra = {}
-    validator_process.rollout_tracker = tracker
+    validator_process = Validator()
+    validator_process.miner_service = _miner_service({})
+    validator_process.rollout = WaveRollout(tracker, validator_process.miner_service.task_service, {})
     return validator_process
 
 
@@ -226,7 +230,7 @@ async def test_a_redis_error_leaves_every_verdict_standing_instead_of_ending_the
     validator_process = _validator_process(broken)
     unreachable = _failed("node-1", "EXECUTOR_SSH_UNREACHABLE")
 
-    window = await validator_process.observe_executor_rollout(NEW, J0)
+    window = await validator_process.rollout.observe_executor_rollout(NEW, J0)
     kept, withheld = withhold_rollout_verdicts({"5Miner": [unreachable]}, window, J0)
 
     assert window.covers(J0) is False
@@ -236,7 +240,7 @@ async def test_a_redis_error_leaves_every_verdict_standing_instead_of_ending_the
     # Redis was fine at cycle start and died before the cycle-end observation: the cycle keeps
     # the window it saw at its start instead of dropping every withheld verdict.
     seen_at_start = _open_window()
-    assert await validator_process.observe_executor_rollout(NEW, J0, fallback=seen_at_start) is seen_at_start
+    assert await validator_process.rollout.observe_executor_rollout(NEW, J0, fallback=seen_at_start) is seen_at_start
 
 
 def test_an_idle_node_the_miner_cannot_reach_during_the_rollout_gets_the_rented_twins_grace() -> None:
@@ -260,8 +264,10 @@ def _session_lost(uuid: str, availability_errors: list[dict] | None) -> JobResul
 
 def _miner_service(published: dict[tuple[str, str], list[dict]]) -> MinerService:
     service = MinerService.__new__(MinerService)
-    service.cycle_published_availability = published
-    service.publish_machine_specs = AsyncMock()
+    service.spec_publisher = MachineSpecPublisher(AsyncMock())
+    service.spec_publisher.cycle_published_availability = published
+    service.spec_publisher.publish_machine_specs = AsyncMock()
+    service.task_service = SimpleNamespace(take_held_resets=lambda job_batch_id: [])
     return service
 
 
@@ -280,21 +286,19 @@ async def test_a_session_lost_in_the_port_check_is_unscored_and_publishes_only_i
     added back."""
     tracker = _tracker(_FakeRedis())
     validator_process = _validator_process(tracker)
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=NEW)
     window = _open_window() if in_rollout else MagicMock(covers=lambda _: False)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=window)
     validator_process.miner_service = _miner_service({("5Miner", "node-1"): [STORED_HOLD]})
     lost = _session_lost("node-1", findings)
     healthy = _scored("node-2")
 
-    kept, withheld = await validator_process.withhold_verdicts_for_rollout(
+    kept, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(
         {"5Miner": [lost, healthy]}, J0, "batch-1", window
     )
-    await validator_process.publish_session_lost_findings(withheld, {"5Miner": "5Cold"})
+    await WavePublisher(validator_process.miner_service.spec_publisher, {}).publish_session_lost_findings(withheld, {"5Miner": "5Cold"})
 
     assert kept == {"5Miner": [healthy]}  # what IncentiveFactory scores
     assert [w.result for w in withheld] == [lost]
-    publish = validator_process.miner_service.publish_machine_specs
+    publish = validator_process.miner_service.spec_publisher.publish_machine_specs
     if findings is None:
         publish.assert_not_awaited()
     else:
@@ -313,11 +317,11 @@ async def test_a_session_lost_with_no_finding_still_publishes_the_pod_ssh_observ
     lost = _session_lost("node-1", None)
     observations = [PodSshObservation(pod_id="pod-1", result=probe)]
 
-    await validator_process.publish_session_lost_findings(
+    await WavePublisher(validator_process.miner_service.spec_publisher, {}).publish_session_lost_findings(
         [WithheldVerdict(miner_hotkey="5Miner", result=lost)], {"5Miner": "5Cold"}, {"node-1": observations}
     )
 
-    validator_process.miner_service.publish_machine_specs.assert_awaited_once_with(
+    validator_process.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once_with(
         [lost], "5Miner", "5Cold", is_whole_miner_batch=False
     )
     assert lost.pod_ssh == observations
@@ -335,14 +339,42 @@ async def test_a_session_lost_with_only_a_reaped_pod_state_still_publishes_it():
     reaped = PodContainerState(pod_id="orphan-1", container_state=ContainerState.REAPED, observed_at=datetime.now(UTC))
     lost.pod_states = [reaped]
 
-    await validator_process.publish_session_lost_findings(
+    await WavePublisher(validator_process.miner_service.spec_publisher, {}).publish_session_lost_findings(
         [WithheldVerdict(miner_hotkey="5Miner", result=lost)], {"5Miner": "5Cold"}
     )
 
-    validator_process.miner_service.publish_machine_specs.assert_awaited_once_with(
+    validator_process.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once_with(
         [lost], "5Miner", "5Cold", is_whole_miner_batch=False
     )
     assert lost.pod_states == [reaped] and lost.availability_errors is None
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_verdict_still_delivers_its_pod_states_and_no_spec():
+    """DAH-7816 review: a rental probe held for the cycle-end read (a rental since the snapshot) read the containers of
+    the pods the backend is deleting, and the withheld result took those states with it, so the backend never learnt
+    a container was gone. They go out in the PodStatesReport alone; no spec, so the verdict stays withheld."""
+    validator_process = _validator_process(_tracker(_FakeRedis()))
+    validator_process.miner_service = _miner_service({})
+    held = _scored("node-1")
+    observed_at = datetime.now(UTC)
+    held.pod_states = [
+        PodContainerState(pod_id="pod-gone", container_state=ContainerState.ABSENT, observed_at=observed_at),
+        PodContainerState(pod_id="pod-still", container_state=ContainerState.RUNNING, observed_at=observed_at),
+    ]
+    quiet = _scored("node-2")
+
+    await WavePublisher(validator_process.miner_service.spec_publisher, {}).publish_withheld_pod_states(
+        [WithheldVerdict(miner_hotkey="5Miner", result=held), WithheldVerdict(miner_hotkey="5Miner", result=quiet)]
+    )
+
+    publish = validator_process.miner_service.spec_publisher.redis_service.publish
+    assert [call.args[0] for call in publish.await_args_list] == ["POD_STATES_CHANNEL"]
+    sent = publish.await_args.args[1]
+    assert sent["miner_hotkey"] == "5Miner" and sent["executor_uuid"] == held.executor_info.uuid
+    states = {s["pod_id"]: s["container_state"] for s in sent["pod_states"]}
+    assert states == {"pod-gone": "absent", "pod-still": "running"}
+    validator_process.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -355,12 +387,12 @@ async def test_pod_ssh_only_with_an_unknown_earlier_list_erases_nothing(findings
     lost = _session_lost("node-1", findings)
     observations = [PodSshObservation(pod_id="pod-1", result=PodSshResult.TIMEOUT)]
 
-    await validator_process.publish_session_lost_findings(
+    await WavePublisher(validator_process.miner_service.spec_publisher, {}).publish_session_lost_findings(
         [WithheldVerdict(miner_hotkey="5Miner", result=lost)], {"5Miner": "5Cold"}, {"node-1": observations}
     )
 
     assert lost.availability_errors is None
-    validator_process.miner_service.publish_machine_specs.assert_awaited_once_with(
+    validator_process.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once_with(
         [lost], "5Miner", "5Cold", is_whole_miner_batch=False
     )
 

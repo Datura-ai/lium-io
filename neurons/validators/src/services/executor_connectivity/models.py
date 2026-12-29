@@ -21,6 +21,8 @@ class PortProbeResult:
     failed: tuple[PortPair, ...]
     tier: str = "batch"
     external: ExternalReading = None
+    # BatchResult.start_hung: no test container started, so the ports were not measured
+    start_hung: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,8 @@ class PortVerificationResult:
     # DAH-6376: the DinD probe did not run because no candidate port was known free (all held, or the host's port
     # inventory could not be read); measures nothing, so it counts neither for nor against the node
     dind_skipped: bool = False
+    # DAH-7833: PortProbeResult.start_hung; the probe measured no port, it did not find them closed
+    batch_start_hung: bool = False
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,7 @@
 """A rental through the validator: ContainerCreateRequest → a container on the executor's docker → the renter's key
 opens it → ContainerDeleteRequest → gone.
 
-`MinerService.handle_container` is what the connector calls when the platform sends a ContainerCreateRequest for a
+`ContainerService.handle_container` is what the connector calls when the platform sends a ContainerCreateRequest for a
 rented executor: sign in to the miner for that one executor (is_rental_request), SSH in, `docker run --gpus …` with
 the renter's public keys, map the SSH port, answer ContainerCreated with the port map. On a host without GPUs the
 stack's dockerd carries a no-op NVIDIA prestart hook (e2e/dind), so the same command produces a GPU-less pod and the
@@ -72,8 +72,8 @@ def test_rental_creates_a_container_the_renter_can_ssh_into_then_deletes_it(serv
     pod_id = str(uuid.uuid4())
     t0 = time.monotonic()
     # the backend's first rented list (empty), which compute-app sends the connector; before it a create is retried
-    lib.run(services["MinerService"].redis_service.replace_rented_machines([]))
-    created = lib.run(services["MinerService"].handle_container(_create_request(pod_id, renter_pub)))
+    lib.run(services["RedisService"].replace_rented_machines([]))
+    created = lib.run(services["ContainerService"].handle_container(_create_request(pod_id, renter_pub)))
     create_s = round(time.monotonic() - t0, 1)
     dump = created.model_dump(mode="json") if hasattr(created, "model_dump") else str(created)
     lib.write_artifact("rental-created.json", {"create_s": create_s, "response": dump})
@@ -103,9 +103,9 @@ def test_rental_creates_a_container_the_renter_can_ssh_into_then_deletes_it(serv
         # the platform answers ContainerCreated with ExecutorRentFinishedRequest once it has recorded the pod; the
         # connector's only action on it is clearing the executor's pending-rental flag (clients/compute_client.py) —
         # without that step a delete is refused with RentingInProgress for up to 30 min, exactly as in production
-        lib.run(services["MinerService"].redis_service.remove_pending_pod(lib.MINER_HOTKEY, lib.EXECUTOR_UUID, pod_id))
+        lib.run(services["RedisService"].remove_pending_pod(lib.MINER_HOTKEY, lib.EXECUTOR_UUID, pod_id))
         t1 = time.monotonic()
-        deleted = lib.run(services["MinerService"].handle_container(_delete_request(pod_id, created.container_name, created.volume_name)))
+        deleted = lib.run(services["ContainerService"].handle_container(_delete_request(pod_id, created.container_name, created.volume_name)))
         lib.write_artifact("rental-deleted.json", {"delete_s": round(time.monotonic() - t1, 1), "response": deleted.model_dump(mode="json") if hasattr(deleted, "model_dump") else str(deleted)})
     assert isinstance(deleted, ContainerDeleted), deleted
     with pytest.raises(Exception):
@@ -119,7 +119,7 @@ def test_rental_on_an_executor_the_miner_does_not_own_is_refused(services):
     req = _create_request(str(uuid.uuid4()), renter_pub)
     req.executor_id = str(uuid.uuid4())
     t0 = time.monotonic()
-    resp = lib.run(services["MinerService"].handle_container(req))
+    resp = lib.run(services["ContainerService"].handle_container(req))
     assert time.monotonic() - t0 < 120, "a refused rental must fail fast"
     assert isinstance(resp, FailedContainerRequest), resp
     lib.write_artifact("rental-refused.json", resp.model_dump(mode="json"))
@@ -144,8 +144,8 @@ def _release_and_delete(services, pod_id: str, created) -> None:
     """What the platform does after recording the pod (clear the pending flag), then the delete."""
     from payload_models.payloads import ContainerDeleted
 
-    lib.run(services["MinerService"].redis_service.remove_pending_pod(lib.MINER_HOTKEY, lib.EXECUTOR_UUID, pod_id))
-    deleted = lib.run(services["MinerService"].handle_container(_delete_request(pod_id, created.container_name, created.volume_name)))
+    lib.run(services["RedisService"].remove_pending_pod(lib.MINER_HOTKEY, lib.EXECUTOR_UUID, pod_id))
+    deleted = lib.run(services["ContainerService"].handle_container(_delete_request(pod_id, created.container_name, created.volume_name)))
     assert isinstance(deleted, ContainerDeleted), deleted
 
 
@@ -158,7 +158,7 @@ def _container_id(name: str) -> str:
 def _create_ok(services, pod_id: str, renter_pub: str):
     from payload_models.payloads import ContainerCreated
 
-    created = lib.run(services["MinerService"].handle_container(_create_request(pod_id, renter_pub)))
+    created = lib.run(services["ContainerService"].handle_container(_create_request(pod_id, renter_pub)))
     assert isinstance(created, ContainerCreated), created
     return created
 
@@ -175,7 +175,7 @@ def test_a_delayed_duplicate_create_is_refused_and_leaves_the_first_pod_alone(se
     try:
         first_id = _container_id(created.container_name)
         assert first_id, "the created pod is not on the host"
-        dup = lib.run(services["MinerService"].handle_container(_create_request(pod_id, renter_pub)))
+        dup = lib.run(services["ContainerService"].handle_container(_create_request(pod_id, renter_pub)))
         lib.write_artifact("rental-duplicate.json", dup.model_dump(mode="json") if hasattr(dup, "model_dump") else str(dup))
         assert isinstance(dup, FailedContainerRequest) and dup.error_code == FailedContainerErrorCodes.RentingInProgress, dup
         assert _container_id(created.container_name) == first_id, "the duplicate create replaced the first pod's container"

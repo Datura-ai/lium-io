@@ -14,6 +14,7 @@ from services.executor_connectivity.orchestrator import ConnectivityOrchestrator
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.file_encrypt_service import FileEncryptService
 from services.matrix_validation_service import ValidationService
+from services.container_service import ContainerService
 from services.miner_service import MinerService
 from services.redis_service import RedisService
 from services.ssh_service import SSHService
@@ -69,6 +70,12 @@ async def initiate_services():
         backend_client=ioc["BackendClient"],
         attestation_service=ioc["AttestationService"],
         pod_recovery=ioc["DockerService"],
+    )
+    ioc["ContainerService"] = ContainerService(
+        ssh_service=ioc["SSHService"],
+        redis_service=ioc["RedisService"],
+        attestation_service=ioc["AttestationService"],
+        backend_client=ioc["BackendClient"],
     )
     ioc["MinerService"] = MinerService(
         ssh_service=ioc["SSHService"],

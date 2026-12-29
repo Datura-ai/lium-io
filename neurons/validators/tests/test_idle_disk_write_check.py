@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from services.redis_service import create_started_at_key
 from services.task.checks import idle_disk_write as module
 from services.task.checks import task_time
 from services.task.checks.idle_disk_write import IdleDiskWriteCheck
@@ -303,3 +306,117 @@ async def test_a_write_cut_by_the_task_end_is_retried_within_the_hour_not_the_da
         runner = FakeRunner(IDLE, write(400))
         await IdleDiskWriteCheck().run(ctx.model_copy(update={"runner": runner}))
     assert writes(runner) == 1
+
+
+GIB = 1024**3
+NO_RENTS = RentedExecutorsResponse(executors={})
+# the 256 MiB write reads ~3 GB/s, the drive then holds ~90 MB/s once its cache is full
+SUSTAINED = f"lium_disk_sustained bytes={4 * GIB} start=10.00 end=40.00 rc=124 mid=25.00 mid_bytes={int(2.65 * GIB)}\n"
+
+
+def sustained_writes(runner) -> int:
+    return sum(module.SUSTAINED_MARKER in c for c in runner.commands)
+
+
+async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_short_write(caplog):
+    with flags() as clock, caplog.at_level("INFO"):
+        ctx, runner, _ = make_ctx(clock, IDLE, write(2982), SUSTAINED, rented_data=NO_RENTS)
+        res = await IdleDiskWriteCheck().run(ctx)
+    extra = next(r for r in caplog.records if r.getMessage() == "IDLE_DISK_WRITE_SUSTAINED").msg.extra
+    assert res.passed and writes(runner) == 1 and sustained_writes(runner) == 1
+    assert extra["sustained_tail_mb_per_s"] == pytest.approx(1.35 * GIB / 15 / 1e6, rel=0.01)
+    assert extra["sustained_mb_per_s"] == pytest.approx(4 * GIB / 30 / 1e6, rel=0.01)
+    assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(2982, rel=0.01)
+
+
+async def test_a_sustained_write_that_fails_keeps_the_short_reading():
+    with flags() as clock:
+        ctx, runner, redis = make_ctx(clock, IDLE, write(400), rented_data=NO_RENTS)
+        run = runner.run
+
+        async def ssh_drops_on_the_sustained_write(cmd, **kwargs):
+            if module.SUSTAINED_MARKER in cmd:
+                raise RuntimeError("ssh dropped")
+            return await run(cmd, **kwargs)
+
+        runner.run = ssh_drops_on_the_sustained_write
+        res = await IdleDiskWriteCheck().run(ctx)
+    assert res.passed and res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(400, rel=0.01)
+    assert float(redis.store[KEY]) == clock.now
+
+
+async def test_no_sustained_write_once_a_rent_started_during_the_short_one():
+    with flags() as clock:
+        ctx, runner, redis = make_ctx(clock, IDLE, write(400), SUSTAINED, rented_data=NO_RENTS)
+        run = runner.run
+
+        async def rent_created_during_the_short_write(cmd, **kwargs):
+            if "conv=fsync" in cmd:
+                redis.store[create_started_at_key(ctx.miner_hotkey, EXECUTOR.uuid)] = str(clock.now + 5)
+            return await run(cmd, **kwargs)
+
+        runner.run = rent_created_during_the_short_write
+        await IdleDiskWriteCheck().run(ctx)
+    assert writes(runner) == 1 and sustained_writes(runner) == 0
+
+
+@pytest.mark.parametrize(("seconds_left", "runs"), [(541, 1), (539, 0)])  # exactly 540 can round below the limit
+async def test_the_sustained_write_runs_only_while_it_fits(seconds_left, runs):
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock, IDLE, write(400), SUSTAINED, rented_data=NO_RENTS)
+        run = runner.run
+
+        async def slow_short_write(cmd, **kwargs):
+            if "conv=fsync" in cmd:
+                clock.mono = ctx.started_at_monotonic + 900 - 120 - seconds_left
+            return await run(cmd, **kwargs)
+
+        runner.run = slow_short_write
+        await IdleDiskWriteCheck().run(ctx)
+    assert writes(runner) == 1 and sustained_writes(runner) == runs
+
+
+@pytest.mark.parametrize(
+    ("line", "error"),
+    [
+        ("", "no_output"),
+        ("lium_disk_sustained skipped=low_space\n", "low_space"),
+        ("lium_disk_sustained bytes=0 start=1 end=1 rc=1 \n", "direct_refused"),
+        ("lium_disk_sustained bytes=0 start=1 end=31 rc=143 \n", "stalled"),
+    ],
+)
+def test_an_unmeasured_sustained_write_logs_why(line, error):
+    assert module.parse_sustained(line) == {"sustained_error": error}
+
+
+def test_a_write_done_before_the_half_way_sample_logs_its_own_speed_and_no_tail():
+    got = module.parse_sustained("lium_disk_sustained bytes=3000000000 start=0 end=2 rc=0 \n")
+    assert got["sustained_tail_mb_per_s"] is None and got["sustained_mb_per_s"] == pytest.approx(1500, rel=0.01)
+
+
+def test_a_disk_that_stalls_after_the_half_way_sample_logs_a_zero_tail():
+    line = f"lium_disk_sustained bytes={GIB} start=0 end=30 rc=124 mid=15 mid_bytes={GIB}\n"
+    assert module.parse_sustained(line)["sustained_tail_mb_per_s"] == 0
+
+
+@pytest.mark.parametrize(("free_kib", "error"), [(4 * 1024**2, None), (4 * 1024**2 - 1024, "low_space")])
+def test_the_sustained_script_writes_16_gib_over_one_gib_and_removes_the_file(tmp_path, free_kib, error):
+    calls = tmp_path / "calls"
+    for name, script in {
+        "df": f"echo header; echo disk 0 0 {free_kib}",
+        "cut": "echo 100.00",
+        "timeout": f'shift; echo "$@" >> {calls}',
+    }.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{script}\n")
+        (tmp_path / name).chmod(0o700)
+    probe_file = tmp_path / "lium_sus"
+    probe_file.write_text("left by an earlier run")
+    script = module._SUSTAINED_SCRIPT.replace("/root/lium_sus", str(probe_file))
+    out = subprocess.run(
+        ["sh", "-c", script], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, text=True, check=True
+    ).stdout
+    assert not probe_file.exists() and module.parse_sustained(out).get("sustained_error") == error
+    if error is None:
+        seeks = [int(line.split("seek=")[1].split()[0]) for line in calls.read_text().splitlines()]
+        assert len(seeks) * 64 == 16 * 1024 and max(seeks) + 64 == 1024
+        assert module.parse_sustained(out)["sustained_bytes"] == 16 * GIB

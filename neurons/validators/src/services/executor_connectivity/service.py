@@ -1,5 +1,6 @@
 import logging
 import time
+from dataclasses import replace
 
 import asyncssh
 from core.utils import _m, get_extra_info
@@ -70,27 +71,9 @@ class ExecutorConnectivityService:
                 )
                 sysbox_result = sysbox_runtime
 
-            result = PortVerificationResult(
-                selected_ports=verification.selected_ports,
-                successful_ports=verification.successful_ports,
-                failed_ports=verification.failed_ports,
-                dind_port=verification.dind_port,
-                dind_ok=verification.dind_ok,
-                sysbox_runtime=sysbox_result,
-                status=verification.status,
-                error=verification.error,
-                elapsed_sec=time.monotonic() - t1,
-                dind_error=verification.dind_error,
-                port_ranges=verification.port_ranges,
-                probe_tier=verification.probe_tier,
-                external_probe=verification.external_probe,
-                declared_port_count=verification.declared_port_count,
-                sysbox_measured=verification.sysbox_measured,
-                host_runtime_fault=verification.host_runtime_fault,
-                dind_skipped=verification.dind_skipped,
-            )
-
-            return result
+            # replace, not a field-by-field copy: a rebuilt result silently dropped every field added later
+            # (DAH-7833's batch_start_hung never reached PortConnectivityCheck)
+            return replace(verification, sysbox_runtime=sysbox_result, elapsed_sec=time.monotonic() - t1)
         except Exception as e:
             logger.error(
                 _m(

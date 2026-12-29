@@ -1,6 +1,6 @@
 """DAH-2251 (spec pivot) — burn-sourced referral emission pool.
 
-``DefaultIncentive._apply_referral_pool`` redirects a configurable share of the
+``DefaultIncentive.apply_referral_pool`` redirects a configurable share of the
 cycle's total emission from the RESIDUAL BURN pool to miners who referred paying
 customers, split by each referrer's EMA (read from ``ReferralFeedClient``, fail
 closed). These tests prove the invariants that make the mechanism safe:
@@ -16,14 +16,13 @@ closed). These tests prove the invariants that make the mechanism safe:
 
 import logging
 import math
-from unittest.mock import AsyncMock
 
 import pytest
 from constants import TOTAL_BURN_EMISSION
 from incentive.config import IncentiveConfig
 from incentive.default import DefaultIncentive
-
-from core.config import settings
+from incentive.policy import ScoringPolicy
+from tests.helpers import scoring_rates
 
 pytest_plugins = ["fixtures.incentive_fixtures"]
 
@@ -33,28 +32,11 @@ BURN_UID = 47
 BURN_HOTKEY = "hk_burn"
 
 
-class _StubReferralFeed:
-    """A fake ``ReferralFeedClient`` — any object with ``get_weights`` qualifies."""
-
-    def __init__(self, weights: dict[str, float] | None = None):
-        self._weights = weights or {}
-
-    async def get_weights(self, current_epoch=None):
-        return dict(self._weights)
-
-
-@pytest.fixture
-def burn_env(monkeypatch):
-    """Pins burn logic to a single, known burner hotkey (`BURN_HOTKEY`)."""
-    monkeypatch.setattr(settings, "NEW_BURNERS", [BURN_UID])
-    monkeypatch.setattr(settings, "BURNER_COLDKEYS", {})
-
-
-@pytest.fixture
-def incentive(burn_env):
-    """A DefaultIncentive whose burn_share resolves to TOTAL_BURN_EMISSION via the
-    hermetic shared config (see conftest.py)."""
-    return DefaultIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+def _incentive_with_referral_share(share: float, weights: dict[str, float]) -> DefaultIncentive:
+    policy = ScoringPolicy.current().model_copy(
+        update={"burner_slots": (BURN_UID,), "burner_coldkeys": {}, "referral_emission_share": share}
+    )
+    return DefaultIncentive(IncentiveConfig(), scoring_rates(referral_weights=weights), {}, {}, policy=policy)
 
 
 @pytest.fixture
@@ -69,18 +51,16 @@ def miners(create_neuron_info):
     ]
 
 
-@pytest.mark.asyncio
-async def test_miners_never_diluted_empty_vs_nonempty_feed(incentive, miners, monkeypatch):
+def test_miners_never_diluted_empty_vs_nonempty_feed(miners):
     """A non-referrer, non-burner miner's score is identical whether the referral feed
     is empty or populated — the pool only ever moves value between burn and referrers."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.2)
-    incentive.miner_incentives = {"miner_a": 0.08, "miner_b": 0.05}
+    empty = _incentive_with_referral_share(0.2, {})
+    populated = _incentive_with_referral_share(0.2, {"referrer_1": 3.0, "referrer_2": 1.0})
+    empty.miner_incentives = {"miner_a": 0.08, "miner_b": 0.05}
+    populated.miner_incentives = empty.miner_incentives.copy()
 
-    incentive.referral_feed = _StubReferralFeed({})
-    baseline = await incentive.calculate_final_weights(miners)
-
-    incentive.referral_feed = _StubReferralFeed({"referrer_1": 3.0, "referrer_2": 1.0})
-    with_referrals = await incentive.calculate_final_weights(miners)
+    baseline = empty.calculate_final_weights(miners)
+    with_referrals = populated.calculate_final_weights(miners)
 
     assert with_referrals["miner_a"] == pytest.approx(baseline["miner_a"])
     assert with_referrals["miner_b"] == pytest.approx(baseline["miner_b"])
@@ -90,33 +70,29 @@ async def test_miners_never_diluted_empty_vs_nonempty_feed(incentive, miners, mo
     assert with_referrals["referrer_2"] > 0
 
 
-@pytest.mark.asyncio
-async def test_total_score_conserved(incentive, miners, monkeypatch):
+def test_total_score_conserved(miners):
     """The referral step only redistributes value — the grand total is unchanged."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.15)
+    incentive = _incentive_with_referral_share(0.15, {"referrer_1": 2.0, "referrer_2": 1.0})
     incentive.miner_incentives = {"miner_a": 0.08, "miner_b": 0.05}
-    incentive.referral_feed = _StubReferralFeed({"referrer_1": 2.0, "referrer_2": 1.0})
 
     total_before = TOTAL_BURN_EMISSION + 0.08 + 0.05
-    scores = await incentive.calculate_final_weights(miners)
+    scores = incentive.calculate_final_weights(miners)
 
     assert sum(scores.values()) == pytest.approx(total_before)
 
 
-@pytest.mark.asyncio
-async def test_pool_equals_min_share_total_and_gains_losses_match(incentive, miners, monkeypatch):
+def test_pool_equals_min_share_total_and_gains_losses_match(miners):
     """Pool = min(share*total, burn_total); referrers' summed gain and burn's summed
     loss both equal the pool (within 1e-9)."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.1)
+    incentive = _incentive_with_referral_share(0.1, {"referrer_1": 3.0, "referrer_2": 1.0})
     incentive.miner_incentives = {"miner_a": 0.08, "miner_b": 0.05}
-    incentive.referral_feed = _StubReferralFeed({"referrer_1": 3.0, "referrer_2": 1.0})
 
     total_before = TOTAL_BURN_EMISSION + 0.08 + 0.05
     burn_total_before = TOTAL_BURN_EMISSION
     expected_pool = min(0.1 * total_before, burn_total_before)
     assert expected_pool < burn_total_before  # sanity: this case is NOT capped
 
-    scores = await incentive.calculate_final_weights(miners)
+    scores = incentive.calculate_final_weights(miners)
 
     burn_loss = burn_total_before - scores[BURN_HOTKEY]
     referrer_gain = scores["referrer_1"] + scores["referrer_2"]
@@ -127,18 +103,16 @@ async def test_pool_equals_min_share_total_and_gains_losses_match(incentive, min
     assert scores["referrer_1"] == pytest.approx(3 * scores["referrer_2"])
 
 
-@pytest.mark.asyncio
-async def test_pool_capped_at_burn_total_miners_still_untouched(incentive, miners, monkeypatch):
+def test_pool_capped_at_burn_total_miners_still_untouched(miners):
     """Rental-share-first / cap: when share*total > burn_total, the pool is capped at
     burn_total — burn is fully (not over-)drained, and miners remain untouched."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.99)
+    incentive = _incentive_with_referral_share(0.99, {"referrer_1": 1.0})
     incentive.miner_incentives = {"miner_a": 0.08, "miner_b": 0.05}
-    incentive.referral_feed = _StubReferralFeed({"referrer_1": 1.0})
 
     total_before = TOTAL_BURN_EMISSION + 0.08 + 0.05
     assert 0.99 * total_before > TOTAL_BURN_EMISSION  # sanity: this case IS capped
 
-    scores = await incentive.calculate_final_weights(miners)
+    scores = incentive.calculate_final_weights(miners)
 
     assert scores[BURN_HOTKEY] == pytest.approx(0.0, abs=1e-9)
     assert scores["referrer_1"] == pytest.approx(TOTAL_BURN_EMISSION)
@@ -146,14 +120,12 @@ async def test_pool_capped_at_burn_total_miners_still_untouched(incentive, miner
     assert scores["miner_b"] == pytest.approx(0.05)
 
 
-@pytest.mark.asyncio
-async def test_fail_closed_empty_feed(incentive, miners, monkeypatch):
+def test_fail_closed_empty_feed(miners):
     """An empty referral feed leaves cycle_scores equal to the no-referral baseline."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.2)
+    incentive = _incentive_with_referral_share(0.2, {})
     incentive.miner_incentives = {"miner_a": 0.08, "miner_b": 0.05}
-    incentive.referral_feed = _StubReferralFeed({})
 
-    scores = await incentive.calculate_final_weights(miners)
+    scores = incentive.calculate_final_weights(miners)
 
     assert scores["miner_a"] == pytest.approx(0.08)
     assert scores["miner_b"] == pytest.approx(0.05)
@@ -164,16 +136,14 @@ async def test_fail_closed_empty_feed(incentive, miners, monkeypatch):
     assert scores["referrer_2"] == pytest.approx(0.0)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("share", [0.0, -0.5, math.nan])
-async def test_fail_closed_non_positive_or_nan_share(incentive, miners, monkeypatch, share):
+def test_fail_closed_non_positive_or_nan_share(miners, share):
     """A zero, negative, or NaN REFERRAL_EMISSION_SHARE is a no-op, even with a
     populated feed — the default (0.0) keeps the feature inert."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", share)
+    incentive = _incentive_with_referral_share(share, {"referrer_1": 3.0, "referrer_2": 1.0})
     incentive.miner_incentives = {"miner_a": 0.08, "miner_b": 0.05}
-    incentive.referral_feed = _StubReferralFeed({"referrer_1": 3.0, "referrer_2": 1.0})
 
-    scores = await incentive.calculate_final_weights(miners)
+    scores = incentive.calculate_final_weights(miners)
 
     assert scores["miner_a"] == pytest.approx(0.08)
     assert scores["miner_b"] == pytest.approx(0.05)
@@ -182,19 +152,12 @@ async def test_fail_closed_non_positive_or_nan_share(incentive, miners, monkeypa
     assert scores["referrer_2"] == pytest.approx(0.0)
 
 
-@pytest.mark.asyncio
-async def test_eligibility_filters_drop_ineligible_referrers(incentive, miners, monkeypatch, caplog):
+def test_eligibility_filters_drop_ineligible_referrers(miners, caplog):
     """A feed hotkey not in this cycle's miners, with non-positive EMA, or that is a
     burn hotkey contributes nothing to the pool — verified directly on
-    ``_apply_referral_pool`` with a hand-built feed exercising all three cases."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.5)
-
-    burn_scores = {BURN_HOTKEY: TOTAL_BURN_EMISSION}
-    cycle_scores = dict(burn_scores)
-    cycle_scores["miner_a"] = 0.08
-    cycle_scores["miner_b"] = 0.05
-
-    incentive.referral_feed = _StubReferralFeed(
+    ``apply_referral_pool`` with a hand-built feed exercising all three cases."""
+    incentive = _incentive_with_referral_share(
+        0.5,
         {
             "not_a_miner_this_cycle": 5.0,  # not in `miners` -> ineligible
             "referrer_1": 0.0,  # non-positive EMA -> ineligible
@@ -203,9 +166,14 @@ async def test_eligibility_filters_drop_ineligible_referrers(incentive, miners, 
         }
     )
 
+    burn_scores = {BURN_HOTKEY: TOTAL_BURN_EMISSION}
+    cycle_scores = dict(burn_scores)
+    cycle_scores["miner_a"] = 0.08
+    cycle_scores["miner_b"] = 0.05
+
     before = dict(cycle_scores)
     with caplog.at_level(logging.WARNING):
-        await incentive._apply_referral_pool(cycle_scores, burn_scores, miners, current_epoch=None)
+        incentive.apply_referral_pool(cycle_scores, burn_scores, miners, incentive.rates.referral_weights)
 
     # No eligible referrer -> total_ema <= 0 -> the whole step is a no-op.
     assert cycle_scores == before
@@ -214,19 +182,11 @@ async def test_eligibility_filters_drop_ineligible_referrers(incentive, miners, 
     assert "no eligible referrer" in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_eligibility_filters_only_eligible_referrer_gets_pool(incentive, miners, monkeypatch):
+def test_eligibility_filters_only_eligible_referrer_gets_pool(miners):
     """When the feed mixes eligible and ineligible hotkeys, only the eligible one
     (registered this cycle, positive EMA, not a burn hotkey) receives the pool."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.1)
-
-    burn_scores = {BURN_HOTKEY: TOTAL_BURN_EMISSION}
-    cycle_scores = dict(burn_scores)
-    cycle_scores["miner_a"] = 0.08
-    cycle_scores["miner_b"] = 0.05
-    total_before = sum(cycle_scores.values())
-
-    incentive.referral_feed = _StubReferralFeed(
+    incentive = _incentive_with_referral_share(
+        0.1,
         {
             "referrer_1": 2.0,  # eligible
             "not_a_miner_this_cycle": 100.0,  # ineligible: absent from `miners`
@@ -235,7 +195,13 @@ async def test_eligibility_filters_only_eligible_referrer_gets_pool(incentive, m
         }
     )
 
-    await incentive._apply_referral_pool(cycle_scores, burn_scores, miners, current_epoch=None)
+    burn_scores = {BURN_HOTKEY: TOTAL_BURN_EMISSION}
+    cycle_scores = dict(burn_scores)
+    cycle_scores["miner_a"] = 0.08
+    cycle_scores["miner_b"] = 0.05
+    total_before = sum(cycle_scores.values())
+
+    incentive.apply_referral_pool(cycle_scores, burn_scores, miners, incentive.rates.referral_weights)
 
     expected_pool = min(0.1 * total_before, TOTAL_BURN_EMISSION)
     assert cycle_scores["referrer_1"] == pytest.approx(expected_pool, abs=1e-9)
@@ -246,19 +212,16 @@ async def test_eligibility_filters_only_eligible_referrer_gets_pool(incentive, m
     assert cycle_scores[BURN_HOTKEY] == pytest.approx(TOTAL_BURN_EMISSION - expected_pool, abs=1e-9)
 
 
-@pytest.mark.asyncio
-async def test_no_op_when_burn_total_is_zero(incentive, miners, monkeypatch):
+def test_no_op_when_burn_total_is_zero(miners):
     """No residual burn to draw from -> the referral step is a no-op even with a
     positive share and eligible referrers (miners are never touched, and there is
     nothing to redirect since the pool is capped at burn_total == 0)."""
-    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.5)
+    incentive = _incentive_with_referral_share(0.5, {"referrer_1": 2.0})
 
     burn_scores: dict[str, float] = {}
     cycle_scores = {"miner_a": 0.08, "miner_b": 0.05}
     before = dict(cycle_scores)
-
-    incentive.referral_feed = _StubReferralFeed({"referrer_1": 2.0})
-    await incentive._apply_referral_pool(cycle_scores, burn_scores, miners, current_epoch=None)
+    incentive.apply_referral_pool(cycle_scores, burn_scores, miners, incentive.rates.referral_weights)
 
     assert cycle_scores == before
     assert "referrer_1" not in cycle_scores

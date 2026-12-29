@@ -10,9 +10,9 @@ The watchtower container has no volume of its own, so the taken message lives in
 from the image copy. The digest comes from the same backend as the message, so a restart while it is unreachable has
 no digest to check either; the next message read restores the current validator before the next digest is checked.
 
-The owner coldkey starts as the address known at release and is re-read from the public chain nodes every cycle
-until a read succeeds, then about once an hour with random jitter. A new owner is taken only when every public node
-answers with it; a failed or disagreeing read keeps the known owner.
+Release builds keep the release owner coldkey (`RELEASE_SUBNET_OWNER_COLDKEY`) and never read the owner from chain
+(`read_chain=False`, as the on-chain owner is a multisig). Chain-based owner refresh remains supported when
+`read_chain=True`.
 
 While no message is held, the watchtower trusts the hotkey baked into the image (config.py). A non-prod build
 (config_override.py) names its own validator; when it also names a staging owner key (datura.validator_trust.override_trust) it follows messages that key signed,

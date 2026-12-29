@@ -3,18 +3,22 @@ import logging
 import subprocess
 import aiohttp
 import click
-import pynvml
 import psutil
+import pynvml
 
+from services.disk_space import FreeDiskForAnImage, free_disk_for_an_image
 from services.pull_lock import cache_pull_lock
 from services.dial import trusted_session
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+# a pull holds the lock the executor's own refresh needs; ended well inside the 3 h a node has to take a new default
+PULL_TIMEOUT_SECONDS = 2 * 60 * 60
 
-def _local_tag_matches_digest(template: str, expected_digest: str) -> bool:
-    # True when the locally cached template already carries the expected RepoDigest
+
+def _local_tag_is_current(template: str, expected_digest: str | None) -> bool:
+    # True when the template is cached with the expected RepoDigest, or cached at all when the backend names none
     inspect_result = subprocess.run(
         ['docker', 'image', 'inspect', '--format', '{{json .RepoDigests}}', template],
         capture_output=True,
@@ -22,7 +26,7 @@ def _local_tag_matches_digest(template: str, expected_digest: str) -> bool:
     )
     if inspect_result.returncode != 0:
         return False
-    return expected_digest in inspect_result.stdout
+    return not expected_digest or expected_digest in inspect_result.stdout
 
 
 def _pull_template_image(docker_image: str, docker_image_tag: str, expected_digest: str | None) -> bool:
@@ -35,7 +39,8 @@ def _pull_template_image(docker_image: str, docker_image_tag: str, expected_dige
         pull_result = subprocess.run(
             ['docker', 'pull', pinned_ref],
             capture_output=True,
-            text=True
+            text=True,
+            timeout=PULL_TIMEOUT_SECONDS
         )
         if pull_result.returncode != 0:
             logger.error(f"Failed to pull {pinned_ref}: {pull_result.stderr}")
@@ -54,13 +59,66 @@ def _pull_template_image(docker_image: str, docker_image_tag: str, expected_dige
     pull_result = subprocess.run(
         ['docker', 'pull', template],
         capture_output=True,
-        text=True
+        text=True,
+        timeout=PULL_TIMEOUT_SECONDS
     )
     if pull_result.returncode != 0:
         logger.error(f"Failed to pull {template}: {pull_result.stderr}")
         return False
     logger.info(f"Successfully pulled {template}")
     return True
+
+
+def _free_disk_for_an_image() -> FreeDiskForAnImage:
+    info = subprocess.run(['docker', 'info', '--format', '{{.DockerRootDir}}'], capture_output=True, text=True)
+    return free_disk_for_an_image(info.stdout.strip() if info.returncode == 0 else None)
+
+
+def _node_busy() -> bool:
+    # a rental container or the validator's docker-over-ssh session; keep in step with
+    # rental_activity (services/pre_pull_service.py), which this standalone script cannot import
+    pods = subprocess.run(
+        ['docker', 'ps', '-a', '--filter', 'name=^pod_', '--format', '{{.Names}}'],
+        capture_output=True,
+        text=True
+    )
+    if pods.returncode != 0 or pods.stdout.strip():
+        return True
+    return any(
+        "dial-stdio" in part
+        for proc in psutil.process_iter(["cmdline"])
+        for part in proc.info.get("cmdline") or []
+    )
+
+
+def _remove_other_tags(docker_image: str, keep_tags: set[str], idle_only: bool = False) -> None:
+    # every locally cached tag of the template's repository outside keep_tags; idle_only: a rental being
+    # created may have just found one of them locally, so the node is rechecked before each
+    docker_list_result = subprocess.run(
+        ['docker', 'images', '--format', '{{.Repository}}:{{.Tag}}'],
+        capture_output=True,
+        text=True
+    )
+    if docker_list_result.returncode != 0:
+        logger.warning(f"Failed to list Docker images: {docker_list_result.stderr}")
+        return
+    for image in docker_list_result.stdout.strip().split('\n'):
+        if not image:
+            continue
+        repo, tag = image.split(':')
+        if repo == docker_image and tag not in keep_tags:
+            if idle_only and _node_busy():
+                logger.info(f"Node busy; {image} kept")
+                return
+            remove_result = subprocess.run(
+                ['docker', 'rmi', image],
+                capture_output=True,
+                text=True
+            )
+            if remove_result.returncode == 0:
+                logger.info(f"Removed unused image: {image}")
+            else:
+                logger.warning(f"Failed to remove image {image}: {remove_result.stderr}")
 
 
 async def manage_docker_images(
@@ -97,14 +155,13 @@ async def manage_docker_images(
     except Exception as e:
         logger.error(f"Failed to get GPU name: {e}")
 
-    backend_url = f"{compute_rest_app_url}/executors/default-docker-image?gpu_model={gpu_name}&driver_version={driver_version}"
+    backend_url = f"{compute_rest_app_url}/executors/default-docker-image?gpu_model={gpu_name}&driver_version={driver_version}&include_pre_pull=true"
 
     async with trusted_session() as session:
         while True:
             try:
                 # Get disk space info
-                disk = psutil.disk_usage('/')
-                available_space = disk.free
+                free = _free_disk_for_an_image()
 
                 async with session.get(backend_url) as response:
                     if response.status != 200:
@@ -121,8 +178,12 @@ async def manage_docker_images(
                         await asyncio.sleep(first_interval)
                         continue
                     
+                    # the executor's own loop pulls the pre_pull images; they may share the default's repository
+                    pre_pull_tags = {d['docker_image_tag'] for d in docker_images_data if d.get('pre_pull')}
                     had_error = False
                     for data in docker_images_data:
+                        if data.get('pre_pull'):
+                            continue
                         docker_image = data['docker_image']
                         docker_image_tag = data['docker_image_tag']
                         docker_image_size = data['docker_image_size']
@@ -137,48 +198,29 @@ async def manage_docker_images(
                             continue
 
                         template = f"{docker_image}:{docker_image_tag}"
+                        keep_tags = pre_pull_tags | {docker_image_tag}
                         logger.info(f"Processing template: {template}")
 
-                        # Clean up unused images
-                        docker_list_result = subprocess.run(
-                            ['docker', 'images', '--format', '{{.Repository}}:{{.Tag}}'],
-                            capture_output=True,
-                            text=True
-                        )
-                        
-                        if docker_list_result.returncode == 0:
-                            local_images = docker_list_result.stdout.strip().split('\n')
-                            
-                            for image in local_images:
-                                if not image:
-                                    continue
-                                    
-                                repo, tag = image.split(':')
-                                if repo == docker_image and tag != docker_image_tag:
-                                    remove_result = subprocess.run(
-                                        ['docker', 'rmi', image],
-                                        capture_output=True,
-                                        text=True
-                                    )
-                                    if remove_result.returncode == 0:
-                                        logger.info(f"Removed unused image: {image}")
-                                    else:
-                                        logger.warning(f"Failed to remove image {image}: {remove_result.stderr}")
-                        else:
-                            logger.warning(f"Failed to list Docker images: {docker_list_result.stderr}")
-
-                        # DAH-2461: with a backend digest, skip pulling when the local tag
-                        # already matches — otherwise this loop's unconditional tag pull
+                        # DAH-2461: skip pulling when the local tag matches the backend digest, or is cached
+                        # and the backend names none — otherwise this loop's unconditional tag pull
                         # would re-poison the tag on hosts behind a stale registry mirror.
-                        if expected_digest and _local_tag_matches_digest(template, expected_digest):
+                        if _local_tag_is_current(template, expected_digest):
                             logger.info(
-                                f"Template {template} already at backend digest ({expected_digest}); skipping pull"
+                                f"Template {template} already cached (backend digest: {expected_digest}); skipping pull"
                             )
+                            _remove_other_tags(docker_image, keep_tags)
                             continue
 
                         # Process template and pull image
                         required_space = int(docker_image_size * min_disk_space_multiplier)
-                        
+
+                        if free.lowest_bytes < required_space:
+                            # The previous default normally goes only after the new one is pulled (below),
+                            # so a switch back finds it still here; it goes first only when the new one cannot fit.
+                            _remove_other_tags(docker_image, keep_tags, idle_only=True)
+                            free = _free_disk_for_an_image()
+                        # only "/" skips the pull, as before; a short data root is tried
+                        available_space = free.root_bytes
                         if available_space < required_space:
                             logger.warning(
                                 f"Skipping pull of {template} - insufficient disk space. "
@@ -199,6 +241,8 @@ async def manage_docker_images(
 
                         if not pulled:
                             had_error = True
+                        else:
+                            _remove_other_tags(docker_image, keep_tags)
 
                     # Sleep once per full sweep: retry sooner if anything failed.
                     await asyncio.sleep(first_interval if had_error else success_interval)
@@ -206,6 +250,10 @@ async def manage_docker_images(
             except aiohttp.ClientError as e:
                 logger.error(f"Network error: {e}")
                 await asyncio.sleep(first_interval)
+            except subprocess.TimeoutExpired as e:
+                # the long wait: the executor's own refresh gets the lock before this loop tries again
+                logger.error(f"Docker command timed out: {e}")
+                await asyncio.sleep(success_interval)
             except subprocess.CalledProcessError as e:
                 logger.error(f"Docker command failed: {e.stderr}")
                 await asyncio.sleep(first_interval)

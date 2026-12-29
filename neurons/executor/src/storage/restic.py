@@ -5,7 +5,6 @@ import io
 import json
 import os
 import queue
-import re
 import signal
 import subprocess
 import sys
@@ -19,12 +18,13 @@ from pathlib import Path, PurePosixPath
 from typing import IO
 
 from storage.models import (
+    AWS_S3_ENDPOINT,
     OperationResultQuality,
     StorageAction,
     StorageEngine,
     StorageOperationSpec,
 )
-from storage.reporting import StorageEventReporter
+from storage.reporting import ERRORS_SUMMARY, VANISHED_FILE, StorageEventReporter
 from storage.safe_path import NOT_A_DIRECTORY_EXIT, SYMLINK_EXIT, safe_enter_command
 from storage.workspace import (
     DockerUserNamespaceWorkspace,
@@ -38,7 +38,9 @@ RESTORE_CHECKPOINT_PREFIX = "LIUM_RESTORE_CHECKPOINT_"
 TAR_RECORD_SIZE_BYTES = 20 * 512
 TAR_CHECKPOINT_RECORDS = 1024
 MEBIBYTE = 1024 * 1024
-RESTIC_TMPFS_BYTES = 512 * MEBIBYTE
+# Holds restic's cache too: about 190 bytes per file for folder lists and index, and restic fails when it is full.
+RESTIC_TMPFS_BYTES = 2048 * MEBIBYTE
+RESTIC_CACHE_DIR = "/tmp/restic-cache"
 # DAH-2002: bound the helper so a backup cannot OOM the rental. Measured restic 0.19.1 peak RSS: 0.41 GiB at
 # 2M files, ~125 B per extra file; bytes barely matter (20 GiB file: 0.17 GiB). 4g covers ~30M files.
 # restic sizes its worker pools from GOMAXPROCS (~7.5 MiB per CPU); unpinned, 192+ CPU hosts hit 4g in seconds.
@@ -54,6 +56,7 @@ MEMINFO_PATH = "/proc/meminfo"
 # Highest OOM score: the kernel kills the helper before the rental.
 RESTIC_HELPER_OOM_SCORE_ADJ = "1000"
 RESTIC_HELPER_GOGC = "50"
+RESTIC_RESTORE_CONNECTIONS = 16
 SIGKILL_EXIT = 137
 HELPER_LABEL = "lium.backup-helper"
 # Set on helpers whose entrypoint is storage_runner.py: they report for themselves and outlive the executor.
@@ -75,6 +78,30 @@ _WRITE_HELPER_SPEC = (
     "os.close(fd)\n"
     "os.rename(path + '.part', path)\n"
 )
+# DAH-7914: restic reads a plain volume the pod can change mid-walk (a directory swapped for a symlink), while its own
+# environment holds the repository credentials (/proc/self/environ) and the spec tmpfs held the spec. As rental_exec.py
+# does for encrypted pods, restic gets a private mount namespace where tmpfs covers /proc and the spec directory, so no
+# path in its view reaches a secret; CAP_SYS_ADMIN leaves the bounding set first, so restic cannot unmount them.
+HELPER_HIDDEN_PATHS = ("/proc", HELPER_SPEC_DIR)
+_HIDE_HELPER_SECRETS = r"""
+import ctypes, os, sys
+CLONE_NEWNS, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 0x00020000, 2, 4, 8, 16384, 1 << 18
+PR_CAPBSET_DROP, CAP_SYS_ADMIN = 24, 21
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+def check(result, name):
+    if result != 0:
+        error = ctypes.get_errno()
+        os.write(2, ("hide secrets: %s: %s\n" % (name, os.strerror(error))).encode())
+        os._exit(1)
+paths, command = sys.argv[1].split(":"), sys.argv[2:]
+check(libc.unshare(CLONE_NEWNS), "unshare")
+check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None), "mount /")
+for path in paths:
+    check(libc.mount(b"tmpfs", path.encode(), b"tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, b"size=1m,mode=0700"), path)
+check(libc.prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0), "drop CAP_SYS_ADMIN")
+os.execvp(command[0], command)
+"""
 # The helper's image has no copy of a runner the validator staged in a temporary directory: the launching runner
 # sends its own files through `docker exec` stdin into the helper's /tmp tmpfs, and the helper's entrypoint waits for
 # them. So the helper always runs the code that launched it, wherever that code lives.
@@ -115,6 +142,27 @@ CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 # restic 0.19.1 prints this as the exit_error JSON "message" with --json, else as a plain stderr line
 SNAPSHOT_EMPTY_MESSAGE = "Fatal: unable to save snapshot: snapshot is empty"
+
+def remove_stale_model_cache_links(root: Path) -> int:
+    """Delete symlinks under root that point into a gocryptfs cipherdir a plain restore cannot see."""
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in (*dirnames, *filenames):
+            path = Path(dirpath, name)
+            if not path.is_symlink():
+                continue
+            try:
+                target = os.readlink(path)
+            except OSError:
+                continue
+            if target.startswith("/lium-cipher/"):
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                removed += 1
+    return removed
+
 
 def restic_restore_helper_memory(meminfo_path: str = MEMINFO_PATH) -> str:
     try:
@@ -299,6 +347,12 @@ class ResticStorageRunner:
             result = self._backup()
         else:
             result = self._restore()
+            if isinstance(self._workspace, LocalWorkspace):
+                removed = remove_stale_model_cache_links(self._workspace.path)
+                if removed:
+                    self._events.diagnostic(
+                        f"removed {removed} model-cache symlink(s) that point into /lium-cipher"
+                    )
         self._events.result(result)
         return result
 
@@ -583,7 +637,7 @@ class ResticStorageRunner:
         # restic counts files it wrote, even ones removed afterwards: the files left are the total less the distinct
         # failed items, and a restore whose whole target vanished has none left
         total_files = (summary or {}).get("total_files")
-        failed_items = len({item for item, text in self._restore_errors if not _ERRORS_SUMMARY.match(text.strip())})
+        failed_items = len({item for item, text in self._restore_errors if not ERRORS_SUMMARY.match(text.strip())})
         if (
             exit_code == 1
             and isinstance(total_files, int)
@@ -802,8 +856,8 @@ class ResticStorageRunner:
             # restic runs inside the rental's own root, where a renter symlink resolves in the renter's view only
             return self._rental_restic_command(restic_command[1:], working_directory), None
         if working_directory:
-            # enter the path without following any renter symlink (DAH-6447)
-            return self._entered(restic_command, mode), None
+            # enter the path without following any renter symlink (DAH-6447), then hide every secret from restic
+            return self._entered(self._secrets_hidden(restic_command), mode), None
         return restic_command, None
 
     def _restore_execution_command(self, snapshot_id: str) -> tuple[list[str], str | None]:
@@ -830,6 +884,12 @@ class ResticStorageRunner:
             root = PurePosixPath("/proc", str(workspace.pid), "root")  # the rental's root, seen from the host-PID helper
             return safe_enter_command(root, root / workspace.path.relative_to("/"), mode, command)
         return safe_enter_command(PurePosixPath(self._volume_root()), PurePosixPath(str(workspace.path)), mode, command)
+
+    @staticmethod
+    def _secrets_hidden(command: list[str]) -> list[str]:
+        """`command` run where tmpfs covers /proc and the spec directory (DAH-7914): see _HIDE_HELPER_SECRETS."""
+        hidden = ":".join(HELPER_HIDDEN_PATHS)
+        return ["/usr/local/bin/python3", "-I", "-S", "-c", _HIDE_HELPER_SECRETS, hidden, *command]
 
     def _legacy_restore_execution_command(self, object_key: str) -> tuple[list[str], str | None]:
         pipeline_script = (
@@ -893,7 +953,11 @@ class ResticStorageRunner:
             arguments = ["--workspace", str(workspace.path), "--namespace-pid", str(workspace.pid)]
         elif isinstance(workspace, DockerVolumeWorkspace):
             volume_mode = "ro" if workspace.read_only else "rw"
-            access = ["--security-opt", "no-new-privileges", "-v", f"{workspace.volume_name}:/workspace:{volume_mode}"]
+            # mount rights only to cover /proc and the spec for restic (DAH-7914); far less than the encrypted helper's
+            access = [
+                "--security-opt", "no-new-privileges", "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined",
+                "-v", f"{workspace.volume_name}:/workspace:{volume_mode}",
+            ]
             arguments = ["--workspace", str(workspace.path)]
         else:
             raise ResticOperationError("the storage helper needs a docker volume or encrypted workspace")
@@ -919,6 +983,9 @@ class ResticStorageRunner:
             *arguments,
         ]
         started = subprocess.run(command, capture_output=True, text=True)
+        if started.returncode != 0 and f'"/{self._helper_container_name()}" is already in use' in (started.stderr or ""):
+            # the operation was dispatched twice within seconds: the helper that started first runs it and reports
+            return
         if started.returncode == 0:
             started = subprocess.run(
                 [self._docker_binary, "exec", "-i", self._helper_container_name(), python, "-I", "-c",
@@ -993,13 +1060,15 @@ class ResticStorageRunner:
         return f"lium-storage-{str(self._operation.operation_id)[:12]}"
 
     def _restic_command(self, arguments: list[str]) -> list[str]:
-        # Restic's native concurrency avoided the intermittent S3 transfer tails
-        # observed when Lium forced 64 connections.
-        return [
-            self._restic_binary,
-            "--no-cache",
-            *arguments,
-        ]
+        # No --no-cache: a restore reads the folder tree twice and a backup the last one's once, one folder at a time;
+        # uncached, each read is its own S3 request.
+        # 64 connections gave intermittent S3 transfer tails; restic's default of 5 is slow far from the storage.
+        restore = self._operation.action is StorageAction.RESTORE
+        options = ["-o", f"s3.connections={RESTIC_RESTORE_CONNECTIONS}"] if restore else []
+        if restore and self._operation.repository.endpoint != AWS_S3_ENDPOINT:
+            # needs read access only; the backend runs one operation at a time on a repository
+            options.append("--no-lock")
+        return [self._restic_binary, *options, *arguments]
 
     def _workspace_path(self) -> str:
         return str(self._workspace.path)
@@ -1019,6 +1088,7 @@ class ResticStorageRunner:
                 "AWS_SECRET_ACCESS_KEY": repository.secret_access_key,
                 "AWS_DEFAULT_REGION": repository.region,
                 "RESTIC_REPOSITORY": repository.url_for_pod(self._operation.repository_pod_id),
+                "RESTIC_CACHE_DIR": RESTIC_CACHE_DIR,
             }
         )
         if repository.password:
@@ -1057,10 +1127,11 @@ def _connection_closed(failure_detail: str) -> bool:
 
 def _transient_upload_failure(error_text: str) -> bool:
     # restic gives up on an S3 upload after its own retries; 24h on 27 Oct: 11 auto backups failed on
-    # "Fatal: unable to save snapshot: client.PutObject: Put ...: request timeout"
+    # "Fatal: unable to save snapshot: client.PutObject: Put ...: request timeout", 26 Dec: 16 on other texts
     text = error_text.casefold()
     return "unable to save snapshot" in text and any(
-        marker in text for marker in ("request timeout", "i/o timeout", "connection reset", "tls handshake timeout")
+        marker in text
+        for marker in ("client.putobject", "request timeout", "i/o timeout", "connection reset", "tls handshake timeout")
     )
 
 
@@ -1071,17 +1142,12 @@ def _credentials_expired(error_text: str) -> bool:
     return normalized in ("expiredtoken", "theprovidedtokenhasexpired")
 
 
-# a restore item the live workload removed mid-restore; anything else (ENOSPC, permission, repository) stays FAILED
-_VANISHED_FILE = re.compile(r"^(open|lstat|mkdir|rename|remove|chmod|l?chown|utimes?|symlink|link)\b.*: no such file or directory$")
-_ERRORS_SUMMARY = re.compile(r"^Fatal: (There were )?\d+ errors?\.?$")
-
-
 def _only_vanished_files(errors: list[tuple[str, str]]) -> bool:
     """every error is a file the workload removed mid-restore, or restic's "N errors" summary. No loss bound
     (Pixel, PR #2018): a whole deleted folder can be hundreds of files. Trade-off: a restic bug that loses files
     as "no such file or directory" would also read as PARTIAL."""
-    failed = [text for _, text in errors if not _ERRORS_SUMMARY.match(text.strip())]
-    return bool(failed) and all(_VANISHED_FILE.match(text.strip()) for text in failed)
+    failed = [text for _, text in errors if not ERRORS_SUMMARY.match(text.strip())]
+    return bool(failed) and all(VANISHED_FILE.match(text.strip()) for text in failed)
 
 
 def _error_text(payload: Mapping[str, object]) -> str:

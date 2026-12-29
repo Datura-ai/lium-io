@@ -84,6 +84,10 @@ def main() -> int:
         # the executor only resolves the workspace and starts the helper; an executor restart leaves the run alone
         workspace = WorkspaceResolver().resolve(operation)
         runner = ResticStorageRunner(operation, workspace, event_writer=event_writer)
+        # A cancel writes its marker, then signals this runner by name. One that ran after the launcher's marker check
+        # but before this process existed signalled nothing: its marker is all that stops the helper from starting.
+        if event_writer.cancellation_requested:
+            raise StorageOperationCancelled("storage operation cancellation requested")
         runner.launch_wrapper_helper(sys.executable, str(Path(__file__).resolve()), json.dumps(payload))
         # detaching is opt-in (spec "detach", ignored by older executors): an older validator reads this exit as the end
         return 0 if payload.get("detach") is True else runner.follow_wrapper_helper()

@@ -18,12 +18,31 @@ import shlex
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from core.config import settings
 from core.utils import _m, get_extra_info
 
 logger = logging.getLogger(__name__)
 
+
+def host_ram_reserve_kib(host_ram_kib: float) -> float:
+    """The host RAM no rental is sized into: max(RENTAL_HOST_RAM_RESERVE_GB, RENTAL_HOST_RAM_RESERVE_PERCENT of it),
+    the backend's rule. A rental's memory limit is (host - this) times its GPU share."""
+    return max(
+        settings.RENTAL_HOST_RAM_RESERVE_GB * 1024 * 1024,
+        host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,
+    )
+
 TIMEOUT_SECONDS = 30
 MIB = 1024 * 1024
+# GB10: the GPU allocates host RAM. The driver (615+) charges a fresh page to the pod's memory limit, but not one it
+# reuses from its own pool of freed pages, so a pod could take the host's reserve too. drop_caches=2 frees that pool.
+EMPTY_GPU_PAGE_POOL = (
+    # the host's own view: the NVIDIA container toolkit may cover the executor's /proc/driver/nvidia
+    "if [ \"$(uname -m)\" = aarch64 ] && grep -qs 'GB10' /proc/1/root/proc/driver/nvidia/gpus/*/information && "
+    "grep -qs '^EnableSystemMemoryPools: [1-9]' /proc/1/root/proc/driver/nvidia/params; then "
+    "{ echo 2 > /proc/sys/vm/drop_caches; } 2>/dev/null && echo gpu_page_pool_set emptied "
+    "|| echo gpu_page_pool_failed write_denied; fi; "
+)
 # protection per host unit, MiB. Only what a unit really uses is protected, so a generous value costs
 # nothing; the sum stays under the pod's minimum host RAM reserve (8 GiB).
 UNIT_MEMORY_MIN_MIB = {

@@ -2094,26 +2094,6 @@ SYSBOX_RUNC_CANDIDATES = ("sysbox-runc", "/usr/bin/sysbox-runc", "/usr/local/bin
 SYSBOX_VERSION_PATTERN = re.compile(r"^\s*version:\s*([0-9A-Za-z.+~_-]{1,32})", re.MULTILINE)
 
 
-# A VM whose CPUID hides the brand string (a TDX guest, some clouds) makes lscpu print "Model name: 06/cf",
-# the raw family/model in hex. Intel family 6 ids from arch/x86/include/asm/intel-family.h; the raw id stays
-# in the name, so the validator's TDX host check still reads it.
-INTEL_FAMILY6_SERVER_CPUS = {
-    "8f": "Intel Xeon 4th Gen Scalable (Sapphire Rapids)",
-    "cf": "Intel Xeon 5th Gen Scalable (Emerald Rapids)",
-    "ad": "Intel Xeon 6 (Granite Rapids)",
-    "ae": "Intel Xeon 6 (Granite Rapids-D)",
-    "af": "Intel Xeon 6 (Sierra Forest)",
-}
-
-
-def cpu_model_name(lscpu_model: str) -> str:
-    raw = re.fullmatch(r"\s*0*([0-9a-fA-F]+)/([0-9a-fA-F]+)\s*", lscpu_model or "")
-    if not raw or int(raw.group(1), 16) != 6:
-        return lscpu_model
-    name = INTEL_FAMILY6_SERVER_CPUS.get(raw.group(2).lower())
-    return f"{name}, CPUID {lscpu_model.strip()}" if name else lscpu_model
-
-
 def get_sysbox_version() -> str | None:
     """The host's `sysbox-runc --version` (e.g. "0.6.4"), telemetry only. None when Sysbox is absent
     or the command fails or cannot run. The absolute paths are tried through PID 1's root, since the
@@ -3042,6 +3022,23 @@ def get_disk_health() -> DiskHealthObservation:
     return DiskHealthObservation(docker_root_dir, read_only_mounts, write_probe, write_probe_error)
 
 
+# Cards whose GPU has no memory of its own and uses the host RAM (DGX Spark): NVML answers Not Supported
+# for their memory, and for their power cap.
+UNIFIED_MEMORY_GPU_NAMES = ("NVIDIA GB10",)
+
+
+def read_gpu_memory_mb(handle, name):
+    """(total, used) MB of one card. On a unified-memory card the total is the host RAM's and its own
+    use cannot be told apart from the host's, so it is None."""
+    try:
+        memory_info = nvmlDeviceGetMemoryInfo(handle)
+    except NVMLError as exc:
+        if name not in UNIFIED_MEMORY_GPU_NAMES or exc.value != NVML_ERROR_NOT_SUPPORTED:
+            raise
+        return psutil.virtual_memory().total // (1024 ** 2), None
+    return memory_info.c_nvmlMemory_t_total / (1024 ** 2), memory_info.c_nvmlMemory_t_used / (1024 ** 2)
+
+
 def read_gpu_details(device_count, gpu_process_ids):
     """The detail rows of every card NVML can read, and the first per-card error (repr) or None."""
     gpu_details = []
@@ -3055,20 +3052,25 @@ def read_gpu_details(device_count, gpu_process_ids):
 
             # Get GPU utilization rates
             utilization = nvmlDeviceGetUtilizationRates(handle)
-            memory_info = nvmlDeviceGetMemoryInfo(handle)
+            name = nvmlDeviceGetName(handle)
+            memory_total_mb, memory_used_mb = read_gpu_memory_mb(handle, name)
 
             gpu_details.append(
                 {
-                    "gpu.name": nvmlDeviceGetName(handle),
+                    "gpu.name": name,
                     "gpu.uuid": nvmlDeviceGetUUID(handle),
-                    "gpu.capacity": memory_info.c_nvmlMemory_t_total / (1024 ** 2),  # in MB
+                    "gpu.capacity": memory_total_mb,  # in MB
                     # Not interchangeable with gpu.memory_utilization below: that one is NVML's
                     # memory-BUS duty cycle, which drops to 0 on a loaded-but-idle GPU.
                     # Reads a few hundred MB above `nvidia-smi memory.used` because NVML v1 counts the
                     # driver-reserved block (measured: 386 MB on an A4000, 728 MB on a B200).
-                    "gpu.memory_used_mb": memory_info.c_nvmlMemory_t_used / (1024 ** 2),  # in MB
+                    "gpu.memory_used_mb": memory_used_mb,  # in MB
                     "gpu.cuda": f"{major}.{minor}",
-                    "gpu.power_limit": nvmlDeviceGetPowerManagementLimit(handle) / 1000,
+                    "gpu.power_limit": (
+                        safeNvmlValue(lambda: nvmlDeviceGetPowerManagementLimit(handle) / 1000)
+                        if name in UNIFIED_MEMORY_GPU_NAMES
+                        else nvmlDeviceGetPowerManagementLimit(handle) / 1000
+                    ),
                     "gpu.power_default_limit": safeNvmlValue(
                         lambda: nvmlDeviceGetPowerManagementDefaultLimit(handle) / 1000
                     ),
@@ -3083,7 +3085,12 @@ def read_gpu_details(device_count, gpu_process_ids):
                         lambda: nvmlDeviceGetPowerManagementLimitConstraints(handle)[1] / 1000
                     ),
                     "gpu.graphics_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_GRAPHICS),
-                    "gpu.memory_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM),
+                    # DGX Spark (GB10) reports its memory clock as N/A: None instead of dropping the card's row
+                    "gpu.memory_speed": (
+                        safeNvmlValue(lambda: nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM))
+                        if name in UNIFIED_MEMORY_GPU_NAMES
+                        else nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM)
+                    ),
                     "gpu.pcie": nvmlDeviceGetCurrPcieLinkWidth(handle),
                     "gpu.speed_pcie": nvmlDeviceGetPcieSpeed(handle),
                     "gpu.utilization": utilization.c_nvmlUtilization_t_gpu,
@@ -3210,7 +3217,7 @@ def get_machine_specs():
 
     try:
         lscpu_output = run_cmd("lscpu")
-        data["data_cpu"]["cpu_model"] = cpu_model_name(re.search(r"Model name:\s*(.*)$", lscpu_output, re.M).group(1))
+        data["data_cpu"]["cpu_model"] = re.search(r"Model name:\s*(.*)$", lscpu_output, re.M).group(1)
         data["data_cpu"]["cpu_count"] = int(re.search(r"CPU\(s\):\s*(.*)", lscpu_output).group(1))
         data["data_cpu"]["cpu_utilization"] = psutil.cpu_percent(interval=1)
     except Exception as exc:

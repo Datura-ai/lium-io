@@ -138,6 +138,7 @@ async def test_no_stamp_or_a_rented_node_passes(context_factory, stamped, rented
 def _service(redis) -> DockerService:
     service = DockerService(ssh_service=Mock(), redis_service=redis, attestation_service=Mock())
     service.stream_log = AsyncMock()
+    service._copy_static_sshd = AsyncMock(return_value=None)  # the static copy is covered in test_static_sshd
     return service
 
 
@@ -199,11 +200,11 @@ def _probe_ctx(context_factory, redis, stdout="", error=None, rented=False, insp
     if error:
         ssh.run.side_effect = error
     else:
-        # the probe answers first, then the failed filler's inspect, then the running check, then the filler removal
+        # the probe answers first, then the failed filler's inspect, then the removal's state read and the removal
         ssh.run.side_effect = [
             SimpleNamespace(exit_status=1 if stdout else 0, stdout=stdout, stderr=""),
             SimpleNamespace(exit_status=0 if inspected else 1, stdout=inspected, stderr=""),
-            SimpleNamespace(exit_status=0, stdout="abc123\n", stderr=""),  # docker ps: still running
+            SimpleNamespace(exit_status=0, stdout='{"Status": "running", "ExitCode": 0}', stderr=""),
             SimpleNamespace(exit_status=0, stdout="", stderr=""),
         ]
     backend = build_services().backend
@@ -223,9 +224,8 @@ async def test_a_running_filler_without_sshd_past_the_grace_fails_stamps_and_is_
     assert redis.store[KEY] == "1"
     assert redis.ttl[KEY] == SSHD_BOOTSTRAP_FAILED_TTL_SECONDS
     probe = ssh.run.await_args_list[0].args[0]
-    assert f"inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}}' {FILLER}" in probe
+    assert f"inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}} {{{{.Config.Image}}}}' {FILLER}" in probe
     assert f"| base64 -d | /usr/bin/docker exec -u 0 -i {FILLER} sh -c" in probe
-    assert ssh.run.await_args_list[2].args[0].startswith("/usr/bin/docker ps -q -f ")
     assert ssh.run.await_args_list[3].args[0] == f"/usr/bin/docker rm -fv {FILLER}"
     backend.get_filler_run_active.assert_awaited_once_with("run-1", container_missing=True)
 
@@ -340,6 +340,42 @@ def test_the_probe_reruns_the_bootstrap_only_past_the_grace(tmp_path):
     assert fed.read_bytes() == _BOOTSTRAP_SCRIPT.read_bytes()
 
 
+@pytest.mark.parametrize(
+    ("flag_on", "image", "want"),
+    [
+        (True, "ghcr.io/hanlinai/engy-golden-serve:v3", 3),
+        (True, "ghcr.io/hanlinai/engy-golden-serve@sha256:abc", 3),
+        (True, "ghcr.io/hanlinai/engy-golden-serve", 3),
+        (True, "daturaai/dolphin:latest", 0),
+        (True, "ghcr.io/hanlinai/engy-golden-serve-other:v1", 0),
+        (False, "ghcr.io/hanlinai/engy-golden-serve:v3", 0),
+        (False, "daturaai/dolphin:latest", 0),
+    ],
+)
+def test_an_engy_filler_gets_no_exec_and_other_fillers_keep_the_probe(tmp_path, monkeypatch, flag_on, image, want):
+    import os
+    import subprocess
+    from datetime import datetime, timedelta, timezone
+
+    from services.task.checks.sshd_bootstrap import running_filler_sshd_bootstrap_command
+
+    monkeypatch.setattr("services.task.checks.sshd_bootstrap.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", flag_on)
+    docker = tmp_path / "docker"
+    fed = tmp_path / "fed.sh"
+    date = tmp_path / "date"
+    date.write_text('#!/bin/sh\ncommand -v gdate >/dev/null && exec gdate "$@"; exec /bin/date "$@"\n')
+    date.chmod(0o755)
+    started = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    docker.write_text(f'#!/bin/sh\nif [ "$1" = inspect ]; then echo "true {started} {image}"; else cat > {fed}; fi\n')
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    probe = running_filler_sshd_bootstrap_command("filler_x").replace("/usr/bin/docker", str(docker))
+
+    assert subprocess.run(["sh", "-c", probe], timeout=10, env=env).returncode == want
+    assert fed.exists() is (want == 0)
+
+
 @pytest.mark.asyncio
 async def test_a_stamped_node_under_another_miners_rental_on_a_different_endpoint_fails(context_factory):
     # DAH-4263: another miner's rental on a different endpoint is not this node's rental. ("m" is not the validated miner.)
@@ -380,10 +416,10 @@ STAMP = sshd_bootstrap_failed_stamp(IMAGE, True)
 
 def _reprobe_ctx(context_factory, redis, exit_status):
     ssh = AsyncMock()
-    # the re-probe answers first; a failed node then has its filler removed (docker ps, docker rm)
+    # the re-probe answers first; a failed node then has its filler's state read and the filler removed (docker rm)
     ssh.run.side_effect = [
         SimpleNamespace(exit_status=exit_status, stdout="" if exit_status == 0 else FAILED_RUN, stderr=""),
-        SimpleNamespace(exit_status=0, stdout="", stderr=""),
+        SimpleNamespace(exit_status=0, stdout='{"Status": "running", "ExitCode": 0}', stderr=""),
         SimpleNamespace(exit_status=0, stdout="", stderr=""),
     ]
     backend = build_services().backend

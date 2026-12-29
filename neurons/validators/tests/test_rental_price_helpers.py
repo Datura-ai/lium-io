@@ -1,6 +1,8 @@
 from core.config import settings
 from constants import TOTAL_BURN_EMISSION
-from services.const import TEMPO, SECONDS_PER_BLOCK, FIXED_RATIO
+from services.const import TEMPO, SECONDS_PER_BLOCK
+
+MINER_POOL_RATIO = 0.5  # the miner pool the tests' price providers return
 
 
 BASE_JOB_SCORE = 1.0
@@ -108,7 +110,7 @@ def expected_emission_splits(
         rental_share = 0.0
     else:
         rental_share = (
-            total_rental_cost * TEMPO * SECONDS_PER_BLOCK / 3600 / FIXED_RATIO / epoch_subnet_emission
+            total_rental_cost * TEMPO * SECONDS_PER_BLOCK / 3600 / MINER_POOL_RATIO / epoch_subnet_emission
         )
 
     rental_share = min(rental_share, TOTAL_BURN_EMISSION)

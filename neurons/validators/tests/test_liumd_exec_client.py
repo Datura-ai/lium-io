@@ -17,11 +17,11 @@ from services.liumd_exec_client import (
     LiumdRefusal,
     liumd_command,
 )
-from services.local_verify_client import (
+from services.executor_api_client import (
     MAX_ANSWER_BYTES,
     SCHEMA,
-    LocalVerifyAnswer,
-    LocalVerifyUnavailable,
+    LiumdAnswer,
+    LiumdUnavailable,
     build_intent,
 )
 
@@ -131,7 +131,7 @@ async def test_exit_0_is_the_verify_result_through_parse_answer(keypair, intent)
 
     answer = await _run(keypair, intent, conn)
 
-    assert isinstance(answer, LocalVerifyAnswer)
+    assert isinstance(answer, LiumdAnswer)
     assert answer.executor_version == "liumd/0.1.0"
     assert answer.step("verifyx").stdout == "vx-ok"
     sent = json.loads(process.stdin.data)
@@ -204,7 +204,7 @@ async def test_a_command_that_exits_before_reading_the_intent_keeps_its_exit_sta
     process = FakeProcess(b"", 127, stderr=b"sh: /usr/local/bin/liumd: not found\n")
     process.stdin = _ClosedWriter()
 
-    with pytest.raises(LocalVerifyUnavailable) as err:
+    with pytest.raises(LiumdUnavailable) as err:
         await _run(keypair, intent, FakeConnection(process))
 
     assert err.value.reason == "not_supported" and process.closed
@@ -229,7 +229,7 @@ def _unavailable_cases(intent):
 async def test_anything_but_an_answer_or_refusal_is_unavailable(keypair, intent, case):
     reason, conn = _unavailable_cases(intent)[case]
 
-    with pytest.raises(LocalVerifyUnavailable) as err:
+    with pytest.raises(LiumdUnavailable) as err:
         await _run(keypair, intent, conn)
 
     assert err.value.reason == reason
@@ -244,9 +244,9 @@ async def test_an_answer_is_read_up_to_the_cap_and_no_further(keypair, intent, o
     process = FakeProcess(padded + b" " * (1 << 22 if over else 0), 0, hang=bool(over))
 
     if not over:
-        assert isinstance(await _run(keypair, intent, FakeConnection(process)), LocalVerifyAnswer)
+        assert isinstance(await _run(keypair, intent, FakeConnection(process)), LiumdAnswer)
         return
-    with pytest.raises(LocalVerifyUnavailable) as err:
+    with pytest.raises(LiumdUnavailable) as err:
         await _run(keypair, intent, FakeConnection(process))
     assert err.value.reason == "malformed"
     assert process.closed
@@ -258,7 +258,7 @@ async def test_an_answer_is_read_up_to_the_cap_and_no_further(keypair, intent, o
 async def test_endless_stderr_is_cut_off_and_closes_the_channel(keypair, intent):
     process = FakeProcess(_answer(intent), 0, stderr=b"x" * (MAX_STDERR_BYTES + 1))
 
-    with pytest.raises(LocalVerifyUnavailable) as err:
+    with pytest.raises(LiumdUnavailable) as err:
         await _run(keypair, intent, FakeConnection(process))
 
     assert err.value.reason == "malformed"
@@ -277,7 +277,7 @@ async def test_a_host_that_never_answers_times_out_and_closes_the_channel(keypai
 
         conn.create_process = hang
 
-    with pytest.raises(LocalVerifyUnavailable) as err:
+    with pytest.raises(LiumdUnavailable) as err:
         await asyncio.wait_for(_run(keypair, intent, conn, timeout_s=0.05), 5)
 
     assert err.value.reason == "timeout"

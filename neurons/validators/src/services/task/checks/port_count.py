@@ -100,6 +100,13 @@ def split_ports_event(
     )
 
 
+def verdict_withheld_template(state: ContextState):
+    """The withheld-verdict message for a deferred cycle, worded for the cause the port check deferred for."""
+    if state.port_check_deferred_cause == "no_test_container":
+        return Msg.VERDICT_WITHHELD_NO_TEST_CONTAINER
+    return Msg.VERDICT_WITHHELD_PORT_CHECK_DEFERRED
+
+
 def ports_answered_text(state: ContextState, port_count: int, required: int) -> str:
     """The measured-vs-required prefix; a deferred cycle has no current reading to state."""
     if state.port_check_deferred:
@@ -200,7 +207,15 @@ class PortCountCheck:
                 "verified_ports": verified_ports,
                 "port_range": ctx.executor.port_range,
                 "port_mappings": ctx.executor.port_mappings,
-                **({"deferred_idle_pay_port_count": len(filler_ports)} if deferred else {}),
+                **(
+                    {
+                        "deferred_idle_pay_port_count": len(filler_ports),
+                        # the provider's idle-pay message names the cause the check deferred for
+                        "port_check_deferred_cause": ctx.state.port_check_deferred_cause,
+                    }
+                    if deferred
+                    else {}
+                ),
             },
         )
         return port_count, is_rented, updated_state
@@ -209,12 +224,12 @@ class PortCountCheck:
         port_count, is_rented, updated_state = self._count(ctx, ctx.state.rented_data)
 
         if ctx.state.port_check_deferred and not is_rented:
-            # DAH-5851: the deferral is our own disk-pressure skip, not a reading of the node, so it neither passes
+            # DAH-5851: the deferral is our own skip, not a reading of the node, so it neither passes
             # on the republished ports nor fails on none: the cycle's verdict is withheld
             return CheckResult(
                 passed=False,
                 event=render_message(
-                    Msg.VERDICT_WITHHELD_PORT_CHECK_DEFERRED,
+                    verdict_withheld_template(ctx.state),
                     ctx=ctx,
                     check_id=self.check_id,
                     what={"republished_port_count": ctx.state.verified_port_count},

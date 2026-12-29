@@ -31,7 +31,7 @@ from neurons.validators.src.services.task.checks import (
     CapabilityCheck,
     ContainerDownloadSpeedCheck,
     GpuFaultProbeCheck,
-    LocalVerifyCheck,
+    LiumdVerifyCheck,
     PortConnectivityCheck,
     PortCountCheck,
     RentalVerificationCheck,
@@ -288,18 +288,20 @@ def _flatten(checks):
     return out
 
 
-def test_the_rental_check_runs_before_verifyx_and_after_the_rented_halt():
+def test_the_rental_check_runs_before_verifyx_and_after_the_rented_halt(monkeypatch):
     # DAH-5933: a slow VerifyX (ad2382f9, 518 s) left the rental check 1 s when it ran after it
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     names = [type(c) for c in PipelineFactory.build_checks()]
 
     at = names.index(RentalVerificationCheck)
 
     assert names.index(TenantEnforcementCheck) < at
     assert names.index(PortConnectivityCheck) < at
-    assert at < names.index(LocalVerifyCheck) < names.index(VerifyXCheck)
+    assert at < names.index(LiumdVerifyCheck) < names.index(VerifyXCheck)
 
 
-def test_fast_path_checks_are_the_serial_checks_re_ordered():
+def test_fast_path_checks_are_the_serial_checks_re_ordered(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     serial = PipelineFactory.build_checks()
     fast = PipelineFactory.build_fast_path_checks()
     flat = _flatten(fast)
@@ -319,7 +321,7 @@ def test_fast_path_checks_are_the_serial_checks_re_ordered():
         # DAH-5933 review: the host prerequisites and the rental check before POST /verify and VerifyX
         RentalVerificationCheck,
         # its answer is the matmul's
-        LocalVerifyCheck,
+        LiumdVerifyCheck,
         CapabilityCheck,
         # the kernel-fault probe follows the matmul it complements
         GpuFaultProbeCheck,
@@ -330,7 +332,7 @@ def test_fast_path_checks_are_the_serial_checks_re_ordered():
     # DAH-5933 review: a pod the port re-read finds is halted before POST /verify; one CapabilityCheck finds is halted
     # right after it, before the fault, pinned-memory and NVLink probes or VerifyX load the GPUs (stand check at c795850)
     halts = [i for i, name in enumerate(names) if name == RentedSinceStartCheck.__name__]
-    assert names.index(PortCountCheck.__name__) < halts[0] < names.index(LocalVerifyCheck.__name__)
+    assert names.index(PortCountCheck.__name__) < halts[0] < names.index(LiumdVerifyCheck.__name__)
     assert halts[1] == names.index(CapabilityCheck.__name__) + 1
 
 

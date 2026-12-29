@@ -4,19 +4,26 @@ This service handles the distribution of burn emission across burner nodes:
 the burn share is split across NEW_BURNERS by slot count.
 """
 
+from __future__ import annotations
+
+import logging
 from collections import Counter
+from typing import TYPE_CHECKING
 
-import bittensor
+from core.log_message import _m
+from incentive.policy import ScoringPolicy
 
-from core.config import get_total_burn_emission, settings
-from core.utils import _m, get_logger
+if TYPE_CHECKING:
+    import bittensor
 
-logger = get_logger(__name__)
+    from incentive.scoring import ScoringMiner
+
+logger = logging.getLogger(__name__)
 
 
-def _burner_coldkey_matches(miner: bittensor.NeuronInfo) -> bool:
+def _burner_coldkey_matches(miner: bittensor.NeuronInfo | ScoringMiner, burner_coldkeys: dict[int, str]) -> bool:
     """Return True when the miner UID has no configured coldkey or coldkey matches."""
-    expected_coldkey = settings.BURNER_COLDKEYS.get(miner.uid)
+    expected_coldkey = burner_coldkeys.get(miner.uid)
     if expected_coldkey is None:
         return True
 
@@ -37,15 +44,17 @@ def _burner_coldkey_matches(miner: bittensor.NeuronInfo) -> bool:
     return False
 
 
-def verified_burner_hotkey(miners: list[bittensor.NeuronInfo]) -> str | None:
+def verified_burner_hotkey(miners: list[bittensor.NeuronInfo] | list[ScoringMiner]) -> str | None:
     """The first burner slot's hotkey, only while its coldkey is the configured one (DAH-4001).
 
     Withheld idle shares go to it, so it passes the same check as the burn share.
     None when the uid is not in `miners` or another coldkey holds it: the caller must not pick a substitute.
     """
+    from core.config import settings
+
     burner_uid = settings.NEW_BURNERS[0]
     burner = next((miner for miner in miners if miner.uid == burner_uid), None)
-    if burner is None or not _burner_coldkey_matches(burner):
+    if burner is None or not _burner_coldkey_matches(burner, settings.BURNER_COLDKEYS):
         return None
     return burner.hotkey
 
@@ -56,9 +65,12 @@ class BurnService:
     All burners in NEW_BURNERS share the burn emission by slot count.
     """
 
+    def __init__(self, policy: ScoringPolicy | None = None) -> None:
+        self.policy = policy
+
     def calculate_burn_scores(
         self,
-        miners: list[bittensor.NeuronInfo],
+        miners: list[bittensor.NeuronInfo] | list[ScoringMiner],
         burn_share: float,
     ) -> dict[str, float]:
         """Calculate burn scores for all miners.
@@ -75,7 +87,8 @@ class BurnService:
                 - Burner nodes: Receive portion of burn_share
                 - Non-burners: Not included in result (0 score)
         """
-        burn_scores = self._calculate_new_burn_logic(miners, burn_share)
+        policy = self.policy or ScoringPolicy.current()
+        burn_scores = self._calculate_new_burn_logic(miners, burn_share, policy)
 
         # Log summary
         num_burners = len(burn_scores)
@@ -88,7 +101,7 @@ class BurnService:
                     "burn_logic": "new",
                     "num_burners": num_burners,
                     "burn_share": burn_share,
-                    "total_burn_emission": get_total_burn_emission(),
+                    "total_burn_emission": policy.total_burn_emission,
                     "total_distributed": total_distributed,
                     "burner_hotkeys": list(burn_scores.keys()),
                     "validation": f"distributed={total_distributed:.6f}, expected={burn_share:.6f}",
@@ -100,8 +113,9 @@ class BurnService:
 
     def _calculate_new_burn_logic(
         self,
-        miners: list[bittensor.NeuronInfo],
+        miners: list[bittensor.NeuronInfo] | list[ScoringMiner],
         burn_share: float,
+        policy: ScoringPolicy,
     ) -> dict[str, float]:
         """Calculate burn scores using new logic (slot-weighted distribution).
 
@@ -117,7 +131,7 @@ class BurnService:
             dict[str, float]: Burner hotkeys to weighted burn scores
         """
         burn_scores = {}
-        burner_slots = settings.NEW_BURNERS
+        burner_slots = policy.burner_slots
         slot_weights = Counter(burner_slots)
         total_slots = len(burner_slots)
         burn_score_per_slot = burn_share / total_slots
@@ -126,7 +140,7 @@ class BurnService:
             slots = slot_weights.get(miner.uid, 0)
             if slots == 0:
                 continue
-            if not _burner_coldkey_matches(miner):
+            if not _burner_coldkey_matches(miner, policy.burner_coldkeys):
                 continue
 
             score = burn_score_per_slot * slots
@@ -172,7 +186,7 @@ class BurnService:
         Returns:
             bool: True if miner is a burner node
         """
-        return miner_uid in settings.NEW_BURNERS
+        return miner_uid in (self.policy or ScoringPolicy.current()).burner_slots
 
     def get_burn_share(self) -> float:
         """Get the total burn emission share.
@@ -180,7 +194,7 @@ class BurnService:
         Returns:
             float: Total portion of emission allocated to burning (from shared config)
         """
-        return get_total_burn_emission()
+        return (self.policy or ScoringPolicy.current()).total_burn_emission
 
     def get_mining_share(self) -> float:
         """Get the total mining emission share.
@@ -188,4 +202,4 @@ class BurnService:
         Returns:
             float: Total portion of emission allocated to mining (from shared config)
         """
-        return 1 - get_total_burn_emission()
+        return 1 - self.get_burn_share()

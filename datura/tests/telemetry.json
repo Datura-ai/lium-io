@@ -1,0 +1,38 @@
+{
+  "boot_id": "00000000-0000-4000-8000-000000000001",
+  "cpu_busy_pct": 0,
+  "dirty_bytes": 100,
+  "disk_io": {
+    "read_ops": 0,
+    "write_ops": 2,
+    "read_bytes_s": 0,
+    "write_bytes_s": 1024,
+    "read_await_ms": null,
+    "write_await_ms": 0.5,
+    "avg_queue_depth": 0.001
+  },
+  "docker_disk": null,
+  "docker_info_ok": false,
+  "gpu": null,
+  "io_in_flight": 0,
+  "io_psi": {
+    "full_pct": 0.0,
+    "some_pct": 0.0
+  },
+  "managed_running": null,
+  "memory_psi": {
+    "full_pct": 0.0,
+    "some_pct": 0.0
+  },
+  "network": null,
+  "oom_kills_since_boot": 0,
+  "ram_available_bytes": 2048,
+  "root_disk": {
+    "free_bytes": 1048576,
+    "free_inodes": 32768,
+    "read_only": false
+  },
+  "run_free_bytes": 65536,
+  "sample_interval_ms": 1000,
+  "writeback_bytes": 0
+}

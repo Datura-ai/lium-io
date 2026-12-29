@@ -34,7 +34,8 @@ async def test_foreign_key_is_stripped_and_not_reported():
     ssh = FakeSSH([RENTER, FOREIGN, FOREIGN])
     result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x")
     assert result.authorized_keys == [RENTER]
-    assert any("grep -vF" in c and "pod_x" in c for c in ssh.commands)
+    # in the container the read found running, by its id
+    assert any("grep -vF" in c and " cid " in c for c in ssh.commands)
 
 
 @pytest.mark.asyncio
@@ -66,7 +67,11 @@ async def test_strip_script_keeps_only_other_lines(lines):
             fh.write("\n".join(lines) + "\n")
         os.chmod(path, 0o600)
         run = subprocess.run(
-            ["sh", "-c", f"sh -c {script}".replace("/root/.ssh", root)], capture_output=True, text=True
+            ["sh", "-c", f"sh -c {script}".replace("/root/.ssh", root)],
+            capture_output=True,
+            text=True,
+            # the host stamps this into the exec (DAH-7906); a write-by time ahead lets the write through
+            env={**os.environ, "LIUM_KEYS_WRITE_BY": "9999999999"},
         )
         assert run.returncode == 0, run.stderr
         assert open(path).read().split() == " ".join(l for l in lines if FOREIGN_POD_KEY_BODIES[0] not in l).split()

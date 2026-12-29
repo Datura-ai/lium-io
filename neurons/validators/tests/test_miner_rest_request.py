@@ -1,4 +1,4 @@
-"""DAH-6782: MinerService._make_rest_request sends only to a public address and never follows a redirect.
+"""DAH-6782: MinerRestClient.request sends only to a public address and never follows a redirect.
 
 Outside test_node_host.py the conftest lets loopback stand in for a public node, so the local servers here are "public";
 0.0.0.0 and a unique-local IPv6 address stay non-public."""
@@ -6,7 +6,7 @@ Outside test_node_host.py the conftest lets loopback stand in for a public node,
 import aiohttp
 import pytest
 from aiohttp import web
-from services.miner_service import MinerService
+from clients.miner_rest import MinerRestClient, miner_base_url
 from services.node_host import NodeHostError
 
 from core.config import settings
@@ -23,8 +23,8 @@ async def _serve(handler):
 
 
 async def _request(url):
-    return await MinerService._make_rest_request(
-        MinerService.__new__(MinerService), "POST", url, {"a": 1}, {}, 5, {}, "test"
+    return await MinerRestClient().request(
+        "POST", url, {"a": 1}, {}, 5, {}, "test"
     )
 
 
@@ -81,7 +81,7 @@ async def test_a_non_public_axon_is_refused_with_nothing_sent(monkeypatch, host)
 @pytest.mark.asyncio
 async def test_a_refused_literal_axon_logs_no_error(monkeypatch):
     logged = []
-    monkeypatch.setattr("services.miner_service.logger.error", lambda *a, **k: logged.append(a))
+    monkeypatch.setattr("clients.miner_rest.logger.error", lambda *a, **k: logged.append(a))
     with pytest.raises(NodeHostError):
         await _request("http://0.0.0.0:8080/executors")
     assert logged == []
@@ -207,15 +207,14 @@ async def test_a_userinfo_entry_lets_no_miner_reach_a_private_address(monkeypatc
 async def test_a_bare_ipv6_axon_reaches_the_address_check(monkeypatch):
     """A miner reports a bare IPv6 axon address; the URL the callers build brackets it, so the request reaches the
     public-address check (refused here: fd00::/8 is not public) instead of failing on an unparsable URL."""
-    from services.miner_service import _miner_base_url
 
-    assert _miner_base_url("2001:db8::1", 8080) == "http://[2001:db8::1]:8080"
-    assert _miner_base_url("[2001:db8::1]", "8080") == "http://[2001:db8::1]:8080"
-    assert _miner_base_url("203.0.113.7", 8080) == "http://203.0.113.7:8080"
+    assert miner_base_url("2001:db8::1", 8080) == "http://[2001:db8::1]:8080"
+    assert miner_base_url("[2001:db8::1]", "8080") == "http://[2001:db8::1]:8080"
+    assert miner_base_url("203.0.113.7", 8080) == "http://203.0.113.7:8080"
 
     def no_session(*args, **kwargs):
         raise AssertionError("a session was opened")
 
     monkeypatch.setattr(aiohttp, "ClientSession", no_session)
     with pytest.raises(NodeHostError):
-        await _request(f"{_miner_base_url('fd00::5', 8080)}/executors")
+        await _request(f"{miner_base_url('fd00::5', 8080)}/executors")

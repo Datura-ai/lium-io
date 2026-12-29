@@ -9,6 +9,7 @@ import time
 
 from core.config import settings
 from services.nvidia_devices import read_kernel_gpu_view
+from services.redis_service import get_or_adopt_legacy
 
 from ..messages import HardwareIdentityMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -200,17 +201,13 @@ def trusted_boot_id(section: str) -> str:
 
 
 def boot_history(previous: dict | None) -> list[str]:
-    """Trusted boot ids this node was seen with; a record from before the history seeds it with its one boot id."""
-    if not previous:
-        return []
-    return list(previous.get("boots") or ([previous["boot"]] if previous.get("boot") else []))
+    """Trusted boot ids this node was seen with."""
+    return list((previous or {}).get("boots") or [])
 
 
 def dmi_history(previous: dict | None) -> list[str]:
-    """Digests of the DMI identities this node was seen with; a record from before the history seeds it."""
-    if not previous:
-        return []
-    return list(previous.get("dmis") or ([digest([previous["dmi"]])] if previous.get("dmi") else []))
+    """Digests of the DMI identities this node was seen with."""
+    return list((previous or {}).get("dmis") or [])
 
 
 def dmi_identity_drifted(previous: dict | None, gpus: list[str], dmi_identity: str, boot_id: str = "") -> bool:
@@ -268,6 +265,15 @@ class HardwareIdentityCheck:
         kernel_uuids = view.uuids
         kernel = sorted(set(kernel_uuids)) if kernel_uuids is not None else None
         gpus = kernel or reported
+        # the validator's own failed read is no evidence about the node; the overlay is BannedProviderCheck's
+        kernel_missing = kernel is None and bool(reported) and not view.read_failed and not view.foreign_mounts
+        if kernel_missing:
+            logger.warning(
+                "kernel GPU list unreadable: mode=%s reported=%s",
+                settings.VALIDATOR_KERNEL_GPU_UUID_MODE,
+                len(reported),
+                extra={**(ctx.default_extra or {}), "outcome": Msg.KERNEL_GPU_UUIDS_MISSING.reason},
+            )
 
         mountinfo = file_fs = values = boot_id = ""
         if ctx.ssh is not None:
@@ -285,12 +291,17 @@ class HardwareIdentityCheck:
 
         previous = hold = None
         drifted = False
-        key = f"{HW_ID_KEY_PREFIX}:{ctx.executor.uuid}"
-        hold_key = f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}"
+        # per miner, like gpu_loss_hold: the executor uuid alone is the miner's own word
+        key = f"{HW_ID_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        hold_key = f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         try:
             raw = await ctx.services.redis.get(key)
             previous = json.loads(raw) if raw else None
-            raw_hold = await ctx.services.redis.get(hold_key)
+            # a hold set under the uuid-only key before the per-miner key carries over with the TTL it had left (a
+            # hold only adds a restriction); the old record itself is never read
+            raw_hold = await get_or_adopt_legacy(
+                ctx.services.redis, hold_key, f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}"
+            )
             hold = json.loads(raw_hold) if raw_hold else None
             drifted = dmi_identity_drifted(previous, gpus, dmi_identity, boot_id)
             if gpus and dmi_identity and not overlays:
@@ -360,8 +371,20 @@ class HardwareIdentityCheck:
             "findings": findings,
             "alternation_hold": hold,
         }
+        if not findings and kernel_missing and settings.VALIDATOR_KERNEL_GPU_UUID_MODE == "enforce":
+            return CheckResult(
+                passed=False,
+                event=render_message(Msg.KERNEL_GPU_UUIDS_MISSING, ctx=ctx, check_id=self.check_id, what=what),
+                fatal=not has_live_rental(ctx),
+                updates={"hardware_identity_passed": False, "kernel_gpu_uuids_missing": True},
+            )
         if not findings:
-            return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
+            return CheckResult(
+                passed=True,
+                event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what),
+                # with GpuAttestationIdentityCheck's, lets ResultHandler save this cycle's re-anchor
+                updates={"gpu_reanchor_hardware_cleared": True} if ctx.gpu_reanchor else {},
+            )
 
         event = render_message(Msg.SPOOFED, ctx=ctx, check_id=self.check_id, what=what)
         # like the ban checks: a node with a live pod keeps being verified (TenantEnforcementCheck still runs);

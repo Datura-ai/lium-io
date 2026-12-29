@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 
-from services.gpu_spec_table import H100_PCIE, H100_SXM
+from services.gpu_spec_table import H100_PCIE, H100_SXM, normalize_gpu_model
 from services.redis_service import GPU_ANCHOR_KEY
 
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import has_live_rental
+from .gpu_attestation_identity import new_cards_withheld
+from .rental_probe import revoke_rental_probe_pass
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +33,12 @@ _SAME_MODEL = {H100_SXM: H100_PCIE, "NVIDIA B300 SXM6 PC": "NVIDIA B300 SXM6 AC"
 
 def as_listed(spec: str) -> str:
     # DAH-5677: an H100 SXM-on-PCIe-adapter node verified before as "H100 80GB HBM3:N" is listed as "H100 PCIe:N" now
+    # a spec stored before a naming rule existed (a raw driver name) compares as the model it maps to now
     model, sep, count = spec.rpartition(":")
-    return f"{_SAME_MODEL[model]}{sep}{count}" if model in _SAME_MODEL else spec
+    if not sep:
+        return spec
+    model = normalize_gpu_model(model)
+    return f"{_SAME_MODEL.get(model, model)}{sep}{count}"
 
 
 def listed_model(spec: str) -> str:
@@ -73,7 +79,8 @@ class GpuFingerprintCheck:
     Any other difference (cards missing, or a card count that changed) is fatal with a verification reset and
     keeps the anchor: GPU_MISSING (DAH-3457) when only anchored cards are missing, GPU_UUID_CHANGED otherwise. The node passes again on the first cycle that shows the full set. This check runs
     before SpecChangeCheck (pipeline_factory), so every such change is filed here, and SpecChangeCheck only fires
-    when the UUIDs match but the model:count string differs.
+    when the UUIDs match but the model:count string differs. Added cards another node's anchor holds fail it the same
+    way in every mode, and stay unnamed (new_cards_withheld).
 
     Every failure is fatal only when no renter's pod is running. Under a live rental the score is zeroed
     through `gpu_fingerprint_passed` instead and the run goes on to the rented-pod checks, so a pod on a
@@ -123,23 +130,39 @@ class GpuFingerprintCheck:
                 return CheckResult(passed=True, event=event)
             # not a fault (owner decision, 29 Oct): anchor the new set and verify it now, rented or idle
             logger.info("GPU set of executor %s changed in full; re-anchored: %s", ctx.executor.uuid, current_uuids)
+            # other cards: the last probe proved the old ones, so the node is listed again on a probe of these
+            await revoke_rental_probe_pass(ctx, "full GPU set changed")
             event = render_message(
                 Msg.UUID_OK,
                 ctx=ctx,
                 check_id=self.check_id,
                 what={"gpu_uuids": current_uuids, "previous": prev_uuids, "reanchored": True, **seen},
             )
-            return CheckResult(passed=True, event=event, updates={"gpu_reanchor": True})
+            updates = {"gpu_reanchor": True}
+            # DAH-7595: set when no card of the anchored set is left (the node moved); a partial change may still be the
+            # same machine
+            if set(anchor).isdisjoint(current):
+                updates["gpu_set_moved"] = {"previous": anchor, "current": current}
+            return CheckResult(passed=True, event=event, updates=updates)
 
         if anchor and current and anchor != current:
             missing = sorted(set(anchor) - set(current))
             unexpected = sorted(set(current) - set(anchor))
             decision = DECISION_GPU_MISSING if not unexpected else DECISION_ANCHOR_BROKEN
+            withheld = {}
+            if unexpected and (fault := await new_cards_withheld(ctx)):
+                # the backend moves a rented pod onto the cards this event names: never onto ones the identity check
+                # would refuse or could not judge (judged afresh every cycle)
+                logger.warning("%s: new GPUs not named, pod not moved onto them", fault, extra=ctx.default_extra)
+                listed = [u for u in listed if u not in unexpected]
+                withheld = {"faults": [fault]}
+                unexpected = []
             what = {
                 "previous": prev_uuids,
-                "current": current_uuids,
+                "current": ",".join(listed) if withheld else current_uuids,
                 "missing": missing,
                 "unexpected": unexpected,
+                **withheld,
                 **seen,
             }
             if decision == DECISION_GPU_MISSING:

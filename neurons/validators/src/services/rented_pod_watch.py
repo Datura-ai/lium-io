@@ -15,7 +15,9 @@ A tick whose fleet is not ok is our own outage and changes nothing.
 
 Observe only: nothing here touches a score, a verdict, a cycle result or the per-cycle probe. State
 is in memory; after a restart the first tick sends ``reachable`` for every answering pod, so a marker
-set before the restart is cleared.
+set before the restart is cleared. A pod the light list carries with an open outage
+(``ssh_unreachable_since``) starts as already announced, from that start: a pod still down after a
+restart keeps being reported ``unreachable``, so its marker never freezes.
 """
 
 from __future__ import annotations
@@ -103,12 +105,19 @@ class RentedPodWatch:
         rented = await self.backend_client.get_rented_pod_targets()
         if rented is None:
             return  # no list is no news: keep every counter
-        listed = {
-            pod.pod_id: pod.status
-            for executor in rented.executors.values()
-            for pod in executor.pods
-        }
+        pods = [pod for executor in rented.executors.values() for pod in executor.pods]
+        listed = {pod.pod_id: pod.status for pod in pods}
         running = {pod_id for pod_id, status in listed.items() if status == POD_STATUS_RUNNING}
+        for pod in pods:
+            if pod.pod_id in running and pod.ssh_unreachable_since and pod.pod_id not in self._pods:
+                # an outage announced before this process started: it already answered once, keep reporting it
+                since = pod.ssh_unreachable_since
+                self._pods[pod.pod_id] = _PodState(
+                    answered=True,
+                    posted=True,
+                    announced=True,
+                    first_miss_at=since if since.tzinfo else since.replace(tzinfo=UTC),
+                )
         for pod_id in [p for p in self._pods if p not in running]:
             if pod_id in listed:
                 # a reboot is a new container, but an owed reachable must still follow it

@@ -454,3 +454,24 @@ def test_a_staging_build_reads_its_owner_messages_from_its_own_backend(tmp_path,
     asyncio.run(trust.refresh_message())
     assert asked == ["https://staging.example/api/watchtower/validator-message"]
     assert trust.held.validator == new_validator.ss58_address
+
+
+def test_a_release_build_ignores_another_owner_in_kept_state(
+    tmp_path, monkeypatch, owner, new_owner, old_validator, new_validator
+):
+    read_owner = MagicMock()
+    monkeypatch.setattr(trust_service, "read_subnet_owner_coldkey", read_owner)
+    kept = {
+        "owner": new_owner.ss58_address,
+        "signer": owner.ss58_address,
+        "message": _signed(owner, old_validator, 1)._asdict(),
+    }
+    (tmp_path / STATE_FILE).write_text(json.dumps(kept))
+    trust = ValidatorTrust(state_dir=tmp_path, image_message=tmp_path / "absent.json", read_chain=False)
+    trust.load()
+    assert trust.owner == owner.ss58_address and trust.held.validator == old_validator.ss58_address
+    assert asyncio.run(trust.refresh_owner()) is False
+    read_owner.assert_not_called()
+    assert not trust.offer(_signed(new_owner, new_validator, 2))
+    assert trust.offer(_signed(owner, new_validator, 2))
+    assert trust.held.validator == new_validator.ss58_address and trust.held.revision == 2

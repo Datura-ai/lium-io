@@ -1,14 +1,19 @@
 """Factory for creating incentive algorithm instances."""
 
-from core.utils import get_logger, _m
+from __future__ import annotations
+
+import logging
+
+from core.log_message import _m
 from incentive.base import BaseIncentive
 from incentive.config import IncentiveConfig
 from incentive.default import DefaultIncentive
+from incentive.policy import ScoringPolicy
+from incentive.rates import ScoringRates
 from incentive.rental_price import RentalPriceIncentive
-from services.redis_service import RedisService
 from services.task.models import JobResult
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 class IncentiveFactory:
@@ -49,15 +54,17 @@ class IncentiveFactory:
     def create(
         cls,
         config: IncentiveConfig,
-        redis_service: RedisService,
+        rates: ScoringRates,
         jobs_results: dict[str, list[JobResult]],
         total_gpu_model_count_map: dict,
+        *,
+        policy: ScoringPolicy,
     ) -> BaseIncentive:
         """Create an incentive algorithm instance based on configuration.
 
         Args:
             config: Incentive configuration
-            redis_service: Redis service instance
+            rates: Captured prices, GPU portions, uptime and referral weights
 
         Returns:
             Instantiated incentive algorithm
@@ -82,7 +89,7 @@ class IncentiveFactory:
             )
         )
         return incentive_class(
-            config, redis_service, jobs_results, total_gpu_model_count_map
+            config, rates, jobs_results, total_gpu_model_count_map, policy=policy
         )
 
 

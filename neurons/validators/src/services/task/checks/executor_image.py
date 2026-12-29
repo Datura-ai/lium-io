@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -19,9 +18,6 @@ from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
 
 logger = logging.getLogger(__name__)
-
-_EXECUTOR_NAME = re.compile(r"(?:^|-)executor-\d+$")
-
 
 def _single_digest(
     containers: list[object],
@@ -43,20 +39,14 @@ def observed_executor_digest(specs: dict[str, object]) -> str | None:
     if not isinstance(containers, list):
         return None
 
+    # only the container the scrape found itself running in: a container name is the provider's to choose, so
+    # an executor the scrape could not bind reads no digest (UNOFFICIAL), never another container's
     executor_container_id = docker.get("container_id")
-    if isinstance(executor_container_id, str) and executor_container_id:
-        digest = _single_digest(
-            containers,
-            lambda container: container.get("container_id") == executor_container_id,
-        )
-        if digest is not None:
-            return digest
-
+    if not (isinstance(executor_container_id, str) and executor_container_id):
+        return None
     return _single_digest(
         containers,
-        lambda container: bool(
-            isinstance(container.get("name"), str) and _EXECUTOR_NAME.search(container["name"])
-        ),
+        lambda container: container.get("container_id") == executor_container_id,
     )
 
 
@@ -114,8 +104,12 @@ class ExecutorImageCheck:
         else:
             passed = is_rented
             impact = None  # the OUTDATED templates carry their own impact
+            remediation = outdated_image_remediation(report.expected_ref, report.status.value)
             if report.status is ImageVerdict.UNOFFICIAL:
                 template = Msg.UNOFFICIAL
+                if report.observed_digest is None:
+                    # same verdict, but nothing showed a mismatch: the scrape could not bind the executor's container
+                    template, remediation = Msg.UNVERIFIED, None
                 if is_rented:
                     impact = "Rental can continue, but no incentive until the image is official"
                 else:
@@ -128,7 +122,7 @@ class ExecutorImageCheck:
                 check_id=self.check_id,
                 what=what,
                 impact=impact,
-                remediation=outdated_image_remediation(report.expected_ref, report.status.value),
+                remediation=remediation,
                 extra={"executor_image_status": report.status.value},
             )
         return CheckResult(

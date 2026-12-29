@@ -224,5 +224,8 @@ class Settings(BaseSettings):
     # No lower bound here: a bad value must never stop the executor. The service clamps it to 10 with a warning.
     NODE_HEARTBEAT_INTERVAL_SECONDS: int = Field(env="NODE_HEARTBEAT_INTERVAL_SECONDS", default=60)
 
+    # Passive host readings every 30 s (services/telemetry_reports.py), to the host of COMPUTE_REST_API_URL.
+    TELEMETRY_REPORTS_ENABLED: bool = Field(env="TELEMETRY_REPORTS_ENABLED", default=True)
+
 
 settings = Settings()

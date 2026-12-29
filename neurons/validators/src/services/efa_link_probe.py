@@ -29,7 +29,7 @@ from services.roce_link_probe import (
     RDMA_DOCKER_FLAGS,
     RoceLinkMeasurement,
     _connected,
-    _is_active,
+    is_active,
     attach_measurement,
     budget_left_for_probe,
 )
@@ -57,7 +57,7 @@ def _probe_image() -> str:
 
 def has_live_efa_port(result: JobResult) -> bool:
     return any(
-        str(port.get("driver") or "").strip().lower() == EFA_DRIVER and _is_active(port)
+        str(port.get("driver") or "").strip().lower() == EFA_DRIVER and is_active(port)
         for port in (result.spec or {}).get("infiniband_ports") or []
     )
 

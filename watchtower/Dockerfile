@@ -16,7 +16,7 @@ COPY --from=datura . /datura
 # Install PDM and dependencies
 # pdm[locked]: pdm's own dependency pins; plain pdm took hishel 2.0.0, which crashes `pdm install` (DAH-5825)
 RUN pip install --no-cache-dir "pdm[locked]" && \
-    pdm install --prod --no-lock --no-editable
+    pdm install --prod --frozen-lockfile --no-editable
 
 # Copy source code
 COPY src/ ./src/

@@ -3,8 +3,9 @@
 The message is `lium-validator:<validator hotkey>:<revision>` (datura.validator_trust), the same one the executor
 takes. It comes from `<COMPUTE_REST_API_URL>/watchtower/validator-message` (a staging build:
 `<_STAGING_TRUST_API_URL>/...`) every few minutes, and from the image
-(`src/validator_trust_message.json`). A message is taken when the current subnet owner's coldkey signed it and its
-revision is higher than the held one's; on any error the held message stays. There is no expiry.
+(`src/validator_trust_message.json`). A message is taken when the owner coldkey signed it and its revision is higher
+than the held one's; on any error the held message stays. Release builds keep `RELEASE_SUBNET_OWNER_COLDKEY` and never
+read the owner from chain (`read_chain=False`, as the on-chain owner is a multisig). There is no expiry.
 
 Every message taken is kept in the miner database (table validator_trust_message), so a restarted miner keeps
 trusting the same validator with the backend and the chain both unreachable; at start the highest revision of the

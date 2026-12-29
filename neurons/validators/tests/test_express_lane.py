@@ -25,6 +25,7 @@ from core.express_lane import (
     EXPRESS_FAILED_EVENT,
     EXPRESS_PUBLISHED_EVENT,
     MAX_ATTEMPTS,
+    SECONDS_PER_BLOCK,
     SESSION_LOST_MAX_RUNS,
     CycleInputs,
     ExpressLane,
@@ -35,10 +36,14 @@ from fakeredis.aioredis import FakeRedis
 from fixtures.rest_miner_fixtures import VALIDATOR_HOTKEY
 from fixtures.rest_miner_fixtures import executor_info as _executor_info
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.miner_service import CYCLE_DONE, MinerService
-from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from services.machine_spec_publisher import MachineSpecPublisher
+from clients.miner_rest import MinerRestClient
+from services.miner_service import MinerService
+from services.node_check_locks import NodeCheckLocks
+from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock, gpu_anchor_holder_key
 from services.task.models import JobResult
+from services.wave_node_results import WaveNodeResults
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
 
@@ -77,6 +82,10 @@ def _job_result(
         gpu_model="NVIDIA H100 80GB HBM3",
         gpu_count=1,
     )
+
+
+def _rented_executor() -> RentedExecutor:
+    return RentedExecutor(miner_hotkey="miner-a", executor_ip_address="198.51.100.7", executor_ip_port="8001", pods=[])
 
 
 def _portal_executor(
@@ -168,7 +177,7 @@ async def test_the_cycle_asks_for_every_executor(rest_miner_service):
     submit = dict(rest_miner_service.rest_calls)["ssh-pubkey-submit"]
     assert submit["executor_id"] is None
     assert {r.executor_info.uuid for r in job["results"]} == {first, second}
-    assert rest_miner_service.in_flight == {first: CYCLE_DONE, second: CYCLE_DONE}
+    assert not rest_miner_service.node_locks.is_held(first) and not rest_miner_service.node_locks.is_held(second)
 
 
 @pytest.mark.asyncio
@@ -182,7 +191,7 @@ async def test_the_wave_leaves_a_node_the_express_lane_has_queued_to_it(rest_min
     job = await _request(rest_miner_service)
 
     assert {r.executor_info.uuid for r in job["results"]} == {known}
-    assert queued not in rest_miner_service.in_flight
+    assert not rest_miner_service.node_locks.is_held(queued)
 
 
 
@@ -234,14 +243,23 @@ class _Harness:
         self.redis_service = _redis_service()
         if miner_service is None:
             miner_service = MinerService.__new__(MinerService)
-            miner_service.in_flight = {}
+            miner_service.spec_publisher = MachineSpecPublisher(Mock(publish=AsyncMock(return_value=1)))
+            miner_service.node_locks = NodeCheckLocks()
+            miner_service.wave_results = WaveNodeResults(miner_service.spec_publisher.published_gpu_uuids)
+            miner_service.cleaning_up = {}
+            miner_service.outage_tally = None
+            miner_service.is_rented_fleet_reachable = True
+            miner_service.task_service = Mock()
             miner_service.miners_awaiting_wave_list = {}
             miner_service.express_queued = frozenset()
-            miner_service.express_published = {}
-            miner_service.express_published_miner = {}
-            miner_service.express_passed_at = {}
+            miner_service.spec_publisher.express_published = {}
+            miner_service.spec_publisher.express_published_miner = {}
+            miner_service.spec_publisher.express_passed_at = {}
         self.miner_service = miner_service
-        self.miner_service.publish_machine_specs = AsyncMock()
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        self.miner_service.spec_publisher.publish_machine_specs = AsyncMock(
+            side_effect=self.miner_service.spec_publisher.publish_machine_specs
+        )
         # A self-hosted miner that does not answer its executor list (the portal-snapshot cases).
         self.miner_service.list_executor_ids = AsyncMock(return_value=None)
         self.release = asyncio.Event()
@@ -275,6 +293,15 @@ class _Harness:
             cycle_inputs=lambda: self.inputs,
             portal_api=self.portal_api,
         )
+
+    async def passes(self, executor_id: str, gpu: str) -> bool:
+        """A passed check of miner-a's node: whether a node without a GPU of its own now holds this one."""
+        seen = await self.redis_service.redis.get(gpu_anchor_holder_key(gpu))
+        verified = await self.redis_service.get_verified_job_info("miner-a", executor_id)
+        lost = await self.redis_service.set_verified_job_info(
+            "miner-a", executor_id, verified, uuids=gpu, holders_seen={gpu: seen and seen.decode()}
+        )
+        return not lost
 
     async def tick_and_settle(self) -> int:
         launched = await self.lane.tick()
@@ -316,6 +343,77 @@ async def test_nothing_runs_before_the_first_cycle_has_started(monkeypatch, wall
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "central,registered,removed",
+    [
+        (True, ["other"], True),
+        (False, ["other"], False),
+        (True, ["old", "other"], False),
+        (True, [], False),
+        (True, None, False),
+    ],
+    ids=["removed", "self-hosted", "only-left-out-of-the-snapshot", "older-backend", "backend-read-failed"],
+)
+async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(
+    monkeypatch, wallet, central, registered, removed
+):
+    ids = {"old": str(uuid4()), "other": str(uuid4())}
+    old, other, new = ids["old"], ids["other"], str(uuid4())
+    kept = _portal_executor(other, registered_seconds_ago=None)
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(old, None), kept]}, [_Neuron("miner-a")])
+    if central:
+        harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset({"miner-a"})
+    harness.lane.backend_client.get_rented_executors_now = backend_read = AsyncMock(
+        return_value=None
+        if registered is None
+        else RentedExecutorsResponse(executors={}, executor_owner_hotkeys={ids[name]: "miner-a" for name in registered})
+    )
+    redis_service, passes = harness.redis_service, harness.passes
+
+    assert await passes(old, "gpu-1") and await passes(other, "gpu-2")
+    await harness.tick_and_settle()
+    assert not await passes(new, "gpu-1")  # both ids are listed: the first one holds the GPU
+
+    harness.portal_api.get_all_executors.return_value = {"miner-a": [kept]}
+    # a provider whose only node is gone leaves this list, maybe before the lane's next tick
+    harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset()
+    await harness.tick_and_settle()
+    if removed:
+        assert await passes(old, "gpu-1")  # a check that was running at the removal ends after it
+        await harness.tick_and_settle()
+        await harness.tick_and_settle()
+        assert backend_read.await_count == 2  # the backend is asked only while the node holds its GPUs
+    assert await passes(new, "gpu-1") is removed  # any other missing node can still be there
+    assert not await passes(str(uuid4()), "gpu-2")  # a node still listed keeps its GPU
+    assert (await redis_service.get_verified_job_info("miner-a", old))["uuids"] == "gpu-1"  # as after a lapse
+    if removed:
+        await harness.tick_and_settle()
+        await passes(old, "gpu-1")
+        assert await redis_service.redis.get(gpu_anchor_holder_key("gpu-1")) == f"miner-a:{new}".encode()
+
+
+@pytest.mark.asyncio
+async def test_a_node_removed_before_the_start_lets_its_gpus_go(monkeypatch, wallet):
+    removed, self_hosted, new = str(uuid4()), str(uuid4()), str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": []}, [_Neuron("miner-a")])
+    registered = RentedExecutorsResponse(executors={}, executor_owner_hotkeys={self_hosted: "miner-a", new: "miner-a"})
+    harness.lane.backend_client.get_rented_executors_now = backend_read = AsyncMock(return_value=None)
+    assert await harness.passes(removed, "gpu-1") and await harness.passes(self_hosted, "gpu-2")
+
+    await harness.tick_and_settle()
+    assert not await harness.passes(new, "gpu-1")  # the backend did not answer: the node can still be there
+
+    backend_read.return_value = registered
+    await harness.tick_and_settle()
+    assert await harness.passes(new, "gpu-1")
+    assert not await harness.passes(str(uuid4()), "gpu-2")  # its node is registered, though the snapshot leaves it out
+
+    backend_read.reset_mock()
+    await harness.tick_and_settle()
+    backend_read.assert_not_awaited()  # a registered node costs no further reads
+
+
+@pytest.mark.asyncio
 async def test_a_never_validated_executor_is_verified_alone_and_published_spec_only(
     monkeypatch, wallet, caplog
 ):
@@ -333,14 +431,14 @@ async def test_a_never_validated_executor_is_verified_alone_and_published_spec_o
     )
     assert request["encrypted_files"] is harness.inputs.encrypted_files
 
-    (results, miner_hotkey, miner_coldkey), _ = harness.miner_service.publish_machine_specs.await_args
+    (results, miner_hotkey, miner_coldkey), _ = harness.miner_service.spec_publisher.publish_machine_specs.await_args
     assert (miner_hotkey, miner_coldkey) == ("miner-a", "miner-coldkey")
     assert [r.executor_info.uuid for r in results] == [new_node]
     # spec-only: no incentive and no scored_at, so the backend writes no ledger row
     assert results[0].incentive is None and results[0].scored_at is None
     assert results[0].incentive_source == "unknown"
     assert await harness.redis_service.get_validated_executors() == {new_node}
-    assert harness.miner_service.in_flight == {}
+    assert harness.miner_service.node_locks.express_leases() == []
 
     published = [r for r in caplog.records if r.getMessage() == EXPRESS_PUBLISHED_EVENT]
     assert len(published) == 1
@@ -360,7 +458,7 @@ async def test_a_published_express_result_is_recorded_under_the_cycles_job_batch
 
     assert await harness.tick_and_settle() == 1
 
-    assert harness.miner_service.express_published == {new_node: harness.inputs.job_batch_id}
+    assert harness.miner_service.spec_publisher.express_published == {new_node: harness.inputs.job_batch_id}
 
 
 @pytest.mark.asyncio
@@ -375,8 +473,8 @@ async def test_a_failed_or_lost_express_run_is_not_recorded_under_the_cycles_job
 
     harness.job_for = failed
     assert await harness.tick_and_settle() == 1
-    harness.miner_service.publish_machine_specs.assert_awaited()
-    assert harness.miner_service.express_published == {}
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited()
+    assert harness.miner_service.spec_publisher.express_published == {}
 
     def lost(payload, executor_id):
         result = _job_result(executor_id, score=0.0)
@@ -384,12 +482,12 @@ async def test_a_failed_or_lost_express_run_is_not_recorded_under_the_cycles_job
         result.availability_errors = [{"reason_code": "GPU_MEMORY_HEALTH_FAILED"}]
         return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [result]}
 
-    harness.miner_service.publish_machine_specs.reset_mock()
+    harness.miner_service.spec_publisher.publish_machine_specs.reset_mock()
     harness.job_for = lost
     harness.lane._pending[new_node].not_before = 0.0
     assert await harness.tick_and_settle() == 1
-    harness.miner_service.publish_machine_specs.assert_awaited()
-    assert harness.miner_service.express_published == {}
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited()
+    assert harness.miner_service.spec_publisher.express_published == {}
 
 
 @pytest.mark.asyncio
@@ -402,21 +500,21 @@ async def test_a_failed_or_lost_recheck_after_a_pass_drops_the_cycles_record(mon
     def failed(payload, executor_id):
         return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [_job_result(executor_id, score=0.0)]}
 
-    harness.miner_service.express_published[new_node] = harness.inputs.job_batch_id
+    harness.miner_service.spec_publisher.express_published[new_node] = harness.inputs.job_batch_id
     harness.job_for = failed
     assert await harness.tick_and_settle() == 1
-    assert harness.miner_service.express_published == {}
+    assert harness.miner_service.spec_publisher.express_published == {}
 
     def lost(payload, executor_id):
         result = _job_result(executor_id, score=0.0)
         result.session_lost_in_port_check = True
         return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [result]}
 
-    harness.miner_service.express_published[new_node] = harness.inputs.job_batch_id
+    harness.miner_service.spec_publisher.express_published[new_node] = harness.inputs.job_batch_id
     harness.job_for = lost
     harness.lane._pending[new_node].not_before = 0.0
     assert await harness.tick_and_settle() == 1
-    assert harness.miner_service.express_published == {}
+    assert harness.miner_service.spec_publisher.express_published == {}
 
 
 @pytest.mark.asyncio
@@ -523,7 +621,9 @@ async def test_a_miners_executor_list_is_its_executors_route(wallet):
     plus the legacy signature over our own hotkey (DAH-6430). No answer is None, never an exception."""
     executor_id = str(uuid4())
     service = MinerService.__new__(MinerService)
-    service._make_rest_request = AsyncMock(
+    service.rest = MinerRestClient()
+    service.spec_publisher = MachineSpecPublisher(AsyncMock())
+    service.rest.request = AsyncMock(
         return_value=(
             200,
             {
@@ -534,7 +634,7 @@ async def test_a_miners_executor_list_is_its_executors_route(wallet):
     )
 
     assert await service.list_executor_ids(_Neuron("miner-self")) == [executor_id]
-    call = service._make_rest_request.await_args.kwargs
+    call = service.rest.request.await_args.kwargs
     assert (call["method"], call["url"]) == ("POST", "http://192.0.2.10:8091/executors")
     assert call["json_data"] == {"signature": "0x010203", "validator_hotkey": VALIDATOR_HOTKEY}
     assert call["timeout"] <= 10
@@ -542,9 +642,9 @@ async def test_a_miners_executor_list_is_its_executors_route(wallet):
     assert call["headers"]["X-Miner-Hotkey"] == "miner-self"
     assert call["headers"]["X-Validator-Hotkey"] == VALIDATOR_HOTKEY
 
-    service._make_rest_request = AsyncMock(return_value=(404, {"detail": "Not Found"}))
+    service.rest.request = AsyncMock(return_value=(404, {"detail": "Not Found"}))
     assert await service.list_executor_ids(_Neuron("miner-self")) is None
-    service._make_rest_request = AsyncMock(side_effect=asyncio.TimeoutError)
+    service.rest.request = AsyncMock(side_effect=asyncio.TimeoutError)
     assert await service.list_executor_ids(_Neuron("miner-self")) is None
 
 
@@ -569,7 +669,7 @@ async def test_every_miner_is_asked_under_the_cycles_block_time_id(
     validator.miner_service.request_job_to_miner = AsyncMock(side_effect=no_results)
     with (
         patch("core.validator.fetch_default_image_digests", new=AsyncMock(return_value={})),
-        patch("core.validator.fetch_executor_image_digest", new=AsyncMock(return_value=None)),
+        patch("core.wave_rollout.fetch_executor_image_digest", new=AsyncMock(return_value=None)),
     ):
         await validator.sync()
 
@@ -607,10 +707,10 @@ async def test_a_result_produced_after_the_job_files_vanished_is_not_the_nodes_v
     with caplog.at_level(logging.INFO):
         assert await harness.tick_and_settle() == 1
 
-    harness.miner_service.publish_machine_specs.assert_not_awaited()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
     assert await harness.redis_service.get_validated_executors() == set()
     assert harness.lane.directories_in_use() == set()
-    assert harness.miner_service.in_flight == {}
+    assert harness.miner_service.node_locks.express_leases() == []
     pending = harness.lane._pending[new_node]
     assert pending.attempts == 0 and pending.not_before > 0
     assert "[express] Job files were removed during the verification, result discarded" in caplog.text
@@ -621,7 +721,7 @@ async def test_a_result_produced_after_the_job_files_vanished_is_not_the_nodes_v
     harness.miner_service.request_job_to_miner = AsyncMock(side_effect=failed_job)
     pending.not_before = 0.0
     assert await harness.tick_and_settle() == 1
-    harness.miner_service.publish_machine_specs.assert_awaited_once()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
     assert harness.lane._pending[new_node].failed_runs == 1
 
 
@@ -686,7 +786,7 @@ async def test_a_failed_first_pass_logs_as_failed(monkeypatch, wallet, caplog):
     with caplog.at_level(logging.INFO):
         assert await harness.tick_and_settle() == 1
 
-    harness.miner_service.publish_machine_specs.assert_awaited_once()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
     assert not [r for r in caplog.records if r.getMessage() == EXPRESS_PUBLISHED_EVENT]
     (failed,) = [r for r in caplog.records if r.getMessage() == EXPRESS_FAILED_EVENT]
     assert failed.msg.extra["outcome"] == "failed"
@@ -708,18 +808,18 @@ async def test_a_session_lost_in_the_port_check_is_retried_not_a_failed_first_pa
 
     harness.job_for = lambda payload, executor_id: lost(payload, executor_id, [finding])
     assert await harness.tick_and_settle() == 1
-    (results, *_), _ = harness.miner_service.publish_machine_specs.await_args
+    (results, *_), _ = harness.miner_service.spec_publisher.publish_machine_specs.await_args
     assert results[0].availability_errors == [finding]
     pending = harness.lane._pending[new_node]
     assert (pending.failed_runs, pending.attempts) == (0, 0) and pending.not_before > 0
     assert await harness.redis_service.get_validated_executors() == set()
 
     # no finding: nothing is published
-    harness.miner_service.publish_machine_specs.reset_mock()
+    harness.miner_service.spec_publisher.publish_machine_specs.reset_mock()
     harness.job_for = lambda payload, executor_id: lost(payload, executor_id, None)
     pending.not_before = 0.0
     assert await harness.tick_and_settle() == 1
-    harness.miner_service.publish_machine_specs.assert_not_awaited()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
     assert (pending.failed_runs, pending.attempts, pending.lost_sessions) == (0, 0, 2)
 
     # review 4482976707: no finding but a container the stale cleanup reaped: its state is published
@@ -735,9 +835,9 @@ async def test_a_session_lost_in_the_port_check_is_retried_not_a_failed_first_pa
     harness.job_for = lost_with_reaped
     pending.not_before = 0.0
     assert await harness.tick_and_settle() == 1
-    (results, *_), _ = harness.miner_service.publish_machine_specs.await_args
+    (results, *_), _ = harness.miner_service.spec_publisher.publish_machine_specs.await_args
     assert results[0].pod_states == [reaped]
-    harness.miner_service.publish_machine_specs.reset_mock()
+    harness.miner_service.spec_publisher.publish_machine_specs.reset_mock()
     harness.job_for = lambda payload, executor_id: lost(payload, executor_id, None)
 
     # more lost sessions than MAX_ATTEMPTS keep the node queued, up to SESSION_LOST_MAX_RUNS
@@ -776,10 +876,37 @@ async def test_a_rental_probe_the_task_had_no_time_for_is_no_failed_first_pass(m
 
     harness.job_for = no_time
     assert await harness.tick_and_settle() == 1
-    harness.miner_service.publish_machine_specs.assert_not_awaited()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
     pending = harness.lane._pending[new_node]
     assert (pending.failed_runs, pending.attempts) == (0, 1) and pending.not_before > 0
     assert await harness.redis_service.get_validated_executors() == set()
+
+
+@pytest.mark.asyncio
+async def test_a_held_rental_probe_still_delivers_its_pod_states(monkeypatch, wallet):
+    """DAH-7816 review: a run held for a rental since the snapshot read the containers of the pods the backend is
+    deleting; with no verdict those states were dropped. They go out in the PodStatesReport alone, still no spec."""
+    from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
+    from services.task.messages import RentalVerificationMessages
+
+    new_node = str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(new_node)]}, [_Neuron("miner-a")])
+
+    def held(payload, executor_id):
+        result = _job_result(executor_id, score=0.0)
+        result.failure_reason_code = RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason
+        result.pod_states = [
+            PodContainerState(pod_id="pod-gone", container_state=ContainerState.ABSENT, observed_at=datetime.now(UTC))
+        ]
+        return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [result]}
+
+    harness.job_for = held
+    assert await harness.tick_and_settle() == 1
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
+    publish = harness.miner_service.spec_publisher.redis_service.publish
+    assert [call.args[0] for call in publish.await_args_list] == ["POD_STATES_CHANNEL"]
+    assert [s["pod_id"] for s in publish.await_args.args[1]["pod_states"]] == ["pod-gone"]
+    assert harness.lane._pending[new_node].failed_runs == 0
 
 
 @pytest.mark.asyncio
@@ -822,7 +949,7 @@ async def test_a_node_that_used_up_its_express_runs_is_left_to_the_cycle_unvalid
 
     assert await harness.tick_and_settle() == 1
 
-    harness.miner_service.publish_machine_specs.assert_awaited_once()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
     assert await harness.redis_service.get_validated_executors() == set()
     assert new_node in harness.lane._left_to_cycle and new_node not in harness.lane._pending
     assert await harness.tick_and_settle() == 0  # the lane does not run it again
@@ -849,8 +976,9 @@ async def test_wave_publishes_a_new_executor_that_passed_without_waiting_for_the
     """A wave result is listed as soon as its miner answers when the node is new and passed;
     a validated, failed or rented one waits for the cycle's publish."""
     service = MinerService.__new__(MinerService)
+    service.spec_publisher = MachineSpecPublisher(AsyncMock())
     service.redis_service = _redis_service()
-    service.publish_machine_specs = AsyncMock()
+    service.spec_publisher.publish_machine_specs = AsyncMock()
     new, known, failed, rented = (str(uuid4()) for _ in range(4))
     await service.redis_service.mark_executors_validated([known])
     rented_result = _job_result(rented)
@@ -863,8 +991,8 @@ async def test_wave_publishes_a_new_executor_that_passed_without_waiting_for_the
 
     await service.publish_new_executors_at_pass(job)
 
-    service.publish_machine_specs.assert_awaited_once()
-    args, kwargs = service.publish_machine_specs.await_args
+    service.spec_publisher.publish_machine_specs.assert_awaited_once()
+    args, kwargs = service.spec_publisher.publish_machine_specs.await_args
     assert [r.executor_info.uuid for r in args[0]] == [new]
     assert args[1:] == ("miner-hotkey", "miner-coldkey")
     assert kwargs == {"is_whole_miner_batch": False}
@@ -875,13 +1003,14 @@ async def test_wave_publishes_nothing_at_pass_while_the_validated_set_is_cold():
     """After a fresh box or Redis wipe the validated set is empty and every executor would look
     new; the first cycle publishes them, as the express lane waits for it."""
     service = MinerService.__new__(MinerService)
+    service.spec_publisher = MachineSpecPublisher(AsyncMock())
     service.redis_service = _redis_service()
-    service.publish_machine_specs = AsyncMock()
+    service.spec_publisher.publish_machine_specs = AsyncMock()
     job = {"miner_hotkey": "miner-hotkey", "miner_coldkey": "miner-coldkey", "results": [_job_result(str(uuid4()))]}
 
     await service.publish_new_executors_at_pass(job)
 
-    service.publish_machine_specs.assert_not_awaited()
+    service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
 
 # --- The first pass's Redis commands do not queue behind the wave's ------------------------
@@ -935,7 +1064,7 @@ async def test_a_recheck_request_is_queued_and_a_bad_id_is_ignored():
 
     redis_service = _redis_service()
     client = SimpleNamespace(
-        logging_extra={}, miner_service=SimpleNamespace(redis_service=redis_service)
+        logging_extra={}, container_service=SimpleNamespace(redis_service=redis_service)
     )
     node = str(uuid4())
     for executor_id in (node, "not-a-uuid"):
@@ -1054,12 +1183,12 @@ async def test_a_requested_validated_executor_is_rechecked_once_under_the_caps(m
         await harness.redis_service.request_executor_recheck(node)
     harness.release.clear()
     assert await harness.lane.tick() == 2  # per-miner cap
-    picked = set(harness.miner_service.in_flight)
+    picked = {lease.node.executor_id for lease in harness.miner_service.node_locks.express_leases()}
     (waiting,) = set(nodes) - picked
     assert waiting not in harness.lane._pending  # the wave does not leave a waiting recheck out
     harness.release.set()
     await asyncio.gather(*harness.lane._tasks)
-    assert harness.miner_service.publish_machine_specs.await_count == 2
+    assert harness.miner_service.spec_publisher.publish_machine_specs.await_count == 2
     assert await harness.redis_service.get_executor_recheck_requests() == {waiting}
 
     assert await harness.tick_and_settle() == 1
@@ -1086,7 +1215,7 @@ async def test_a_central_miner_hotkey_runs_past_the_per_miner_cap_under_the_glob
 
     # The self-hosted nodes are older: 2 of them (its cap), then 5 central ones fill the global 7.
     assert await harness.lane.tick() == 7
-    running = set(harness.miner_service.in_flight)
+    running = {lease.node.executor_id for lease in harness.miner_service.node_locks.express_leases()}
     assert len(running & set(self_hosted)) == 2
     assert len(running & set(central)) == 5
     assert await harness.lane.tick() == 0  # the global cap still holds
@@ -1119,7 +1248,7 @@ async def test_a_node_is_rechecked_once_when_its_maintenance_window_ends(monkeyp
     harness.inputs.maintenance_ends = {node: ends_at, others_node: ends_at}
     assert await harness.tick_and_settle() == 1
 
-    (results, _, _), _ = harness.miner_service.publish_machine_specs.await_args
+    (results, _, _), _ = harness.miner_service.spec_publisher.publish_machine_specs.await_args
     assert [r.executor_info.uuid for r in results] == [node]
     # still the cycle's id, so no counter moves; the backend reads the recheck's start against the window's end
     assert results[0].job_batch_id == CYCLE_BATCH_ID
@@ -1129,7 +1258,7 @@ async def test_a_node_is_rechecked_once_when_its_maintenance_window_ends(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_recheck_never_overlaps_the_next_wave(monkeypatch, wallet):
+async def test_a_recheck_of_a_fabric_host_never_overlaps_the_next_wave(monkeypatch, wallet):
     import core.express_lane as express_lane
 
     node = str(uuid4())
@@ -1138,6 +1267,7 @@ async def test_a_recheck_never_overlaps_the_next_wave(monkeypatch, wallet):
         {"miner-a": [_portal_executor(node, registered_seconds_ago=7 * 86400)]},
         [_Neuron("miner-a")],
     )
+    harness.miner_service.wave_results._roce_or_efa_executor_ids.add(node)
     await harness.redis_service.mark_executors_validated([node])
     await harness.redis_service.request_executor_recheck(node)
     period = harness.settings.BLOCKS_FOR_JOB * express_lane.SECONDS_PER_BLOCK
@@ -1154,9 +1284,34 @@ async def test_a_recheck_never_overlaps_the_next_wave(monkeypatch, wallet):
     )
     harness.release.clear()
     assert await harness.tick_and_settle() == 1
-    harness.miner_service.publish_machine_specs.assert_not_awaited()
-    assert harness.miner_service.in_flight == {}
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
+    assert harness.miner_service.node_locks.express_leases() == []
     assert await harness.redis_service.get_executor_recheck_requests() == {node}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_rented", [False, True])
+async def test_a_recheck_of_a_node_starts_right_before_the_next_wave(monkeypatch, wallet, is_rented: bool):
+    node = str(uuid4())
+    harness = _Harness(
+        monkeypatch,
+        {"miner-a": [_portal_executor(node, registered_seconds_ago=7 * 86400)]},
+        [_Neuron("miner-a")],
+    )
+    await harness.redis_service.mark_executors_validated([node])
+    await harness.redis_service.request_executor_recheck(node)
+    harness.inputs.started_at = time.monotonic() - harness.settings.BLOCKS_FOR_JOB * SECONDS_PER_BLOCK
+    if is_rented:
+        harness.lane.backend_client.get_all_rented_executors.return_value = RentedExecutorsResponse(
+            executors={node: _rented_executor()}
+        )
+
+    assert await harness.tick_and_settle() == 1
+
+    request = harness.miner_service.request_job_to_miner.await_args.kwargs
+    assert request["first_pass"] is False
+    assert request["job_timeout"] == harness.settings.JOB_TIME_OUT
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1182,7 +1337,7 @@ async def test_a_recheck_survives_a_deferral_and_ends_with_its_run_budget(monkey
         assert await harness.tick_and_settle() == 1
     assert await harness.redis_service.get_executor_recheck_requests() == set()
     assert await harness.tick_and_settle() == 0
-    harness.miner_service.publish_machine_specs.assert_not_awaited()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1256,7 +1411,7 @@ async def test_a_failed_recheck_runs_again_when_the_first_pass_retry_is_on(monke
     assert await harness.redis_service.get_executor_recheck_requests() == {node}
     harness.lane._recheck_pending[node].not_before = 0.0  # FIRST_PASS_FAILED_RETRY_SECONDS later
     assert await harness.tick_and_settle() == 1  # the retry, the budget's last run
-    assert harness.miner_service.publish_machine_specs.await_count == 2
+    assert harness.miner_service.spec_publisher.publish_machine_specs.await_count == 2
     assert await harness.redis_service.get_executor_recheck_requests() == set()
     assert await harness.tick_and_settle() == 0
 
@@ -1294,7 +1449,7 @@ async def test_a_recheck_whose_sessions_are_lost_keeps_its_runs_for_a_verdict(mo
         "results": [_job_result(executor_id, job_batch_id=payload.job_batch_id)]
     }
     assert await harness.tick_and_settle() == 1
-    harness.miner_service.publish_machine_specs.assert_awaited_once()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
     assert await harness.redis_service.get_executor_recheck_requests() == set()
 
     harness.job_for = lost
@@ -1339,11 +1494,30 @@ async def test_a_first_pass_the_rollout_explains_is_left_to_the_cycle_not_publis
     assert await harness.tick_and_settle() == 1
 
     if covers:
-        harness.miner_service.publish_machine_specs.assert_not_awaited()
+        harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
         assert new_node in harness.lane._left_to_cycle and new_node not in harness.lane._pending
     else:
-        harness.miner_service.publish_machine_specs.assert_awaited_once()
+        harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
 
+
+@pytest.mark.asyncio
+async def test_a_run_the_validators_redis_ended_is_left_to_the_cycle_not_published_as_a_zero(monkeypatch, wallet):
+    """DAH-5805: the cycle withholds a run its own Redis ended; the lane publishes no zero for it either."""
+    from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
+
+    node = str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
+
+    def redis_ended(payload, executor_id):
+        result = _job_result(executor_id, score=0.0)
+        result.failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
+        return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [result]}
+
+    harness.job_for = redis_ended
+    assert await harness.tick_and_settle() == 1
+
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
+    assert node in harness.lane._left_to_cycle and node not in harness.lane._pending
 
 
 @pytest.mark.asyncio
@@ -1376,10 +1550,10 @@ async def test_an_outdated_failure_after_a_push_that_landed_mid_cycle_is_left_to
 
     harness.lane.registry_digest.assert_awaited_once()
     if pushed_mid_cycle:
-        harness.miner_service.publish_machine_specs.assert_not_awaited()
+        harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
         assert node in harness.lane._left_to_cycle
     else:
-        harness.miner_service.publish_machine_specs.assert_awaited_once()
+        harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
 
 @pytest.mark.asyncio
 async def test_a_passed_result_is_published_without_reading_the_rollout_window(monkeypatch, wallet):
@@ -1406,4 +1580,4 @@ async def test_a_passed_result_is_published_without_reading_the_rollout_window(m
 
     grace.assert_not_called()
     harness.lane.registry_digest.assert_not_awaited()
-    harness.miner_service.publish_machine_specs.assert_awaited_once()
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()

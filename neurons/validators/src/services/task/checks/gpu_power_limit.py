@@ -10,6 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel
 from services.const import DEFAULT_JOB_OWNER_LIUM, FILLER_CONTAINER_PREFIX
+from services.gpu_spec_table import UNIFIED_MEMORY_GPU_MODELS
 from services.gpu_power_limit import (
     MIN_POWER_LIMIT_RATIO,
     RENTAL_START_RATIO_TTL_SECONDS,
@@ -18,6 +19,8 @@ from services.gpu_power_limit import (
     STALE_CAP_GRACE_SECONDS,
     GpuPowerCapRevert,
     GpuPowerRestoreRecord,
+    _pod_index_key,
+    cap_cards_a_node_move_brought,
     detect_cap_revert,
     read_gpu_power_restore_records,
     reapply_filler_cap_after_reboot,
@@ -169,6 +172,7 @@ class GpuPowerLimitCheck:
 
         measurements: list[GpuPowerMeasurement] = []
         incomplete: list[GpuPowerMeasurement] = []
+        unsupported: list[GpuPowerMeasurement] = []
         rejected: list[GpuPowerMeasurement] = []
         floors = await self._rented_floors(ctx)
 
@@ -186,6 +190,11 @@ class GpuPowerLimitCheck:
                 power_max_limit=max_limit,
             )
 
+            if current_limit is None and measurement.name in UNIFIED_MEMORY_GPU_MODELS:
+                # DAH-5863: the GB10 has no settable power limit (NVML answers Not Supported), so there is no cap
+                # to judge; every other model with no reading still fails below
+                unsupported.append(measurement)
+                continue
             if current_limit is None or default_limit is None or default_limit <= 0:
                 incomplete.append(measurement)
                 continue
@@ -272,6 +281,7 @@ class GpuPowerLimitCheck:
             what={
                 "threshold": MIN_POWER_LIMIT_RATIO,
                 "measurements": _dump_measurements(measurements),
+                "unsupported_gpus": _dump_measurements(unsupported),
             },
         )
         return CheckResult(passed=True, event=event)
@@ -391,6 +401,12 @@ class GpuPowerLimitCheck:
         # same reason the stale-cap rescue is gated: the dry-run pipeline must not write shared state
         if not self.restore_stale_caps:
             return LiveCapReadout(records, {})
+        if not records and not read_result.read_failed:
+            moved = await self._cap_cards_a_node_move_brought(ctx, live_watts_by_uuid)
+            if moved:
+                return LiveCapReadout(
+                    moved, {r.gpu_uuid: r.capped_to_watts for r in moved if r.capped_to_watts is not None}
+                )
         observed_at = time.time()
         reverts: list[GpuPowerCapRevert] = []
         for record in records:
@@ -416,6 +432,34 @@ class GpuPowerLimitCheck:
                 ctx.services.redis, ctx.executor.uuid, reverts, ctx.default_extra
             )
         return LiveCapReadout(records, recapped_watts)
+
+    async def _cap_cards_a_node_move_brought(
+        self, ctx: Context, live: dict[str, GpuPowerMeasurement]
+    ) -> list[GpuPowerRestoreRecord]:
+        """None of the live cards carries our cap while our filler runs; when a node move swapped its cards,
+        cap the new ones (cap_cards_a_node_move_brought). Only the node's one filler, and only while it runs."""
+        rented_data = ctx.state.rented_data
+        fillers = rented_data.get_filler_containers(ctx.executor.uuid) if rented_data else []
+        if ctx.ssh is None or len(fillers) != 1:
+            return []
+        # a split node: once the filler's cards drop, the cards left are a renter's and can match the count
+        rental = rented_data.executors.get(ctx.executor.uuid) if rented_data else None
+        if rental is not None and rental.pods:
+            return []
+        pod_id = fillers[0].removeprefix(FILLER_CONTAINER_PREFIX)
+        # no cap record for this run: nothing a move could have dropped, so no SSH read either
+        if not await ctx.services.redis.get(_pod_index_key(pod_id)):
+            return []
+        if pod_id not in await _filler_pods_running(ctx, {pod_id}):
+            return []
+        return await cap_cards_a_node_move_brought(
+            ctx.ssh,
+            ctx.services.redis,
+            pod_id,
+            ctx.executor.uuid,
+            {uuid: (m.power_limit, m.power_default_limit) for uuid, m in live.items()},
+            ctx.default_extra,
+        )
 
     async def _cap_again_after_reboot(
         self, ctx: Context, records: list[GpuPowerRestoreRecord], reverts: list[GpuPowerCapRevert]

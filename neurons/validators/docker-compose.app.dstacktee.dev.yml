@@ -66,6 +66,8 @@ services:
       - REDIS_PORT=6379
       - COMPUTE_APP_URI=wss://dev.lium.io/api
     command: pdm run src/connector.py
+    # a lost connector lead exits non-zero after its drain; a stop (SIGTERM) exits 0 and stays stopped
+    restart: on-failure
     volumes:
       - ${HOST_WALLET_DIR}:/root/.bittensor/wallets
     depends_on:

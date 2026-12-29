@@ -25,7 +25,7 @@ import re
 import shlex
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv6Address, ip_network
@@ -43,8 +43,8 @@ from services.task.models import JobResult
 logger = logging.getLogger(__name__)
 
 PROBE_IMAGE = "daturaai/lium-rdma-probe:0.0.1"
-# The image's own entrypoint, named again because the server run replaces it with `timeout`.
-PROBE_ENTRYPOINT = "/usr/local/bin/lium-roce-probe"
+# ARM hosts (GB10): a tag of its own, the x86 one has no ARM build.
+PROBE_IMAGE_ARM64 = "daturaai/lium-rdma-probe:0.0.2-arm64"
 # Both sides open this for the out-of-band handshake; the data path is card to card and never
 # touches it. Well above the ephemeral range so it cannot collide with a renter's published port.
 PROBE_HANDSHAKE_PORT = 18515
@@ -52,6 +52,10 @@ PROBE_HANDSHAKE_PORT = 18515
 # cycle has seconds for a miner's whole segment, not minutes. 1000 writes of 64 KiB finish in well
 # under a second on any wire worth selling; the reported rate is a side effect kept for the logs.
 PROBE_ITERATIONS = 1000
+# One queue pair stays on one cable, so on a bond of two active cables it shows half the speed (DAH-8447).
+PROBE_QUEUE_PAIRS = 4
+# What the pair is measured with again when a bad cable stopped only some of the queue pairs.
+FALLBACK_QUEUE_PAIRS = 1
 # Covers the one slow step — the first pull of the 38 MB image on a host that has never seen it.
 PROBE_TIMEOUT_SECONDS = 120
 # The whole sweep's ceiling. The real budget is whatever the cycle still has left (see
@@ -67,6 +71,9 @@ PROBE_TAIL_MARGIN_SECONDS = 30
 # Below this there is no room for even one pair, so the sweep is skipped rather than started and
 # cut off halfway.
 PROBE_MINIMUM_BUDGET_SECONDS = 20
+# How many pairs one sweep measures at once. A pair costs two SSH sessions and about 8 s, nearly all
+# of it connection and container start, so one pair at a time fits about 21 pairs in the budget.
+PROBE_CONCURRENT_PAIRS = 16
 # `ibv_reg_mr` pins the buffer it registers, so a real card needs both of these or the
 # registration fails and no pair ever measures (DAH-2571). Soft-RoCE does not need them,
 # which is why an emulated device hides the gap.
@@ -79,6 +86,7 @@ ROCE_LINK_LAYER = "ethernet"
 ROCE_SEGMENT_PREFIX_LENGTH = 24
 # `ib_write_bw --report_gbits` prints one data row: bytes, iterations, peak, average, message rate.
 _BANDWIDTH_ROW = re.compile(r"^\s*\d+\s+\d+\s+[\d.]+\s+([\d.]+)\s+[\d.]+\s*$", re.MULTILINE)
+_WRITES_FINISHED_BEFORE_THE_ERROR = re.compile(r"Completion with error at client.*?Failed status 12:.*?\bccnt=(\d+)", re.DOTALL)
 
 
 class RoceLinkMeasurement(BaseModel):
@@ -103,7 +111,7 @@ class RoceFabricHost:
     segment: str
 
 
-def _is_active(port: dict) -> bool:
+def is_active(port: dict) -> bool:
     return str(port.get("state") or "").split(":")[-1].strip().upper() == "ACTIVE"
 
 
@@ -139,7 +147,7 @@ def roce_fabric_host_of(result: JobResult) -> RoceFabricHost | None:
     which one a job would run on is ambiguous, so the backend refuses to sell it either way.
     """
     live_ports: list[dict] = [
-        port for port in (result.spec or {}).get("infiniband_ports") or [] if _is_active(port)
+        port for port in (result.spec or {}).get("infiniband_ports") or [] if is_active(port)
     ]
     if any(not _is_roce(port) for port in live_ports):
         return None
@@ -156,17 +164,23 @@ def roce_fabric_host_of(result: JobResult) -> RoceFabricHost | None:
     }
     if len(segments) != 1:
         return None
-    return RoceFabricHost(roce_address=str(addresses[0]), segment=segments.pop())
+    # The lowest as text: a cluster rent dials that one, so both probes test the address a renter gets.
+    return RoceFabricHost(roce_address=min(str(address) for address in addresses), segment=segments.pop())
 
 
-def pairs_to_measure(results: list[JobResult]) -> list[tuple[JobResult, JobResult]]:
-    """EVERY pair of free hosts on one segment, in the order they will be measured.
+def rounds_to_measure(results: list[JobResult]) -> list[list[tuple[JobResult, JobResult]]]:
+    """EVERY pair of free hosts on one segment, in rounds whose pairs share no host.
 
     Every pair, because the backend sells the whole segment as one cluster — proving a-b and c-d
-    says nothing about a-c, and each run costs well under a second. Free hosts only: a rented host
-    is carrying someone's job, and the pair could not be sold anyway. Two hosts claiming ONE
-    address are not neighbours but two machines behind different NATs, so both are dropped — the
-    same rule the backend's grouping applies, and for the same reason.
+    says nothing about a-c. Free hosts only: a rented host is carrying someone's job, and the pair
+    could not be sold anyway. Two hosts claiming ONE address are not neighbours but two machines
+    behind different NATs, so both are dropped — the same rule the backend's grouping applies, and
+    for the same reason.
+
+    Rounds, because a host runs one probe at a time (one container name, one handshake port) while
+    pairs with no host in common can run together. A segment of n hosts takes n-1 rounds in place
+    of n(n-1)/2 turns, and round k holds round k of every segment, so a two-host segment is
+    measured in the first round and does not wait behind a large one.
     """
     hosts_by_segment: dict[str, list[tuple[JobResult, RoceFabricHost]]] = {}
     for result in results:
@@ -177,14 +191,53 @@ def pairs_to_measure(results: list[JobResult]) -> list[tuple[JobResult, JobResul
             continue
         hosts_by_segment.setdefault(host.segment, []).append((result, host))
 
-    pairs: list[tuple[JobResult, JobResult]] = []
+    rounds: list[list[tuple[JobResult, JobResult]]] = []
     for members in hosts_by_segment.values():
         addressed = _without_addresses_claimed_twice(members)
         addressed.sort(key=lambda member: member[1].roce_address)
-        for index, (server, _) in enumerate(addressed):
-            for client, _ in addressed[index + 1 :]:
-                pairs.append((server, client))
-    return pairs
+        segment_rounds = _rounds_of_disjoint_pairs([result for result, _ in addressed])
+        for index, segment_round in enumerate(segment_rounds):
+            if index == len(rounds):
+                rounds.append([])
+            rounds[index].extend(segment_round)
+    return rounds
+
+
+def _rounds_not_measured_yet(results: list[JobResult]) -> list[list[tuple[JobResult, JobResult]]]:
+    unmeasured_rounds = [
+        [
+            (server, client)
+            for server, client in pairs
+            if not (_names_peer(server, client) and _names_peer(client, server))
+        ]
+        for pairs in rounds_to_measure(results)
+    ]
+    return [pairs for pairs in unmeasured_rounds if pairs]
+
+
+def _names_peer(result: JobResult, peer: JobResult) -> bool:
+    # The result handler drops entries a host reports, so an entry here is this job's early sweep.
+    return any(
+        entry.get("peer_executor_uuid") == peer.executor_info.uuid
+        for entry in (result.spec or {}).get(SPEC_KEY) or []
+    )
+
+
+def _rounds_of_disjoint_pairs(hosts: list[JobResult]) -> list[list[tuple[JobResult, JobResult]]]:
+    """Round-robin schedule (circle method): every pair once, each host once per round."""
+    # An odd count gets an empty seat; the host paired with it sits that round out.
+    seats: list[JobResult | None] = [*hosts, None] if len(hosts) % 2 else list(hosts)
+    rounds: list[list[tuple[JobResult, JobResult]]] = []
+    for _ in range(len(seats) - 1):
+        rounds.append(
+            [
+                (server, client)
+                for server, client in zip(seats[: len(seats) // 2], reversed(seats))
+                if server is not None and client is not None
+            ]
+        )
+        seats = [seats[0], seats[-1], *seats[1:-1]]
+    return rounds
 
 
 def _without_addresses_claimed_twice(
@@ -202,6 +255,15 @@ def measured_gigabits_per_second(ib_write_bw_output: str) -> float | None:
     if match is None:
         return None
     return float(match.group(1))
+
+
+def link_carried_nothing(ib_write_bw_errors: str) -> bool:
+    """Whether a second run would only take time from the other pairs of the sweep: the client reached
+    no server, or the peer confirmed none of the writes (`ccnt` counts the finished ones)."""
+    if "Couldn't connect to" in ib_write_bw_errors:
+        return True
+    match = _WRITES_FINISHED_BEFORE_THE_ERROR.search(ib_write_bw_errors)
+    return match is not None and int(match.group(1)) == 0
 
 
 def attach_measurement(
@@ -225,23 +287,64 @@ def attach_measurement(
     result.spec[spec_key] = kept + [measurement.model_dump(mode="json")]
 
 
-def _server_command() -> str:
+def probe_image_of(host: JobResult) -> str:
+    return PROBE_IMAGE_ARM64 if (host.spec or {}).get("machine_arch") == "aarch64" else PROBE_IMAGE
+
+
+# The images' own entrypoint takes no queue pair count, so this script picks the rail and GID the same way.
+# $1 is the queue pair count. The rest is the server address on the client and empty on the server.
+_BANDWIDTH_SCRIPT = f"""
+set -euo pipefail
+queue_pairs=$1
+shift
+fabric=$(python3 /usr/local/bin/lium-fabric-env)
+rails=$(sed -n 's/^NCCL_IB_HCA==*//p' <<< "$fabric")
+gid_index=$(sed -n 's/^NCCL_IB_GID_INDEX=//p' <<< "$fabric")
+if [[ -z "$rails" || -z "$gid_index" ]]; then
+    echo "this host names no single RoCE rail, nothing to measure" >&2
+    exit 1
+fi
+rail=${{rails%%,*}}
+exec ib_write_bw -d "${{rail%%:*}}" -i "${{rail##*:}}" -x "$gid_index" -p {PROBE_HANDSHAKE_PORT} \
+    -n {PROBE_ITERATIONS} -q "$queue_pairs" --report_gbits "$@"
+"""
+
+
+def _server_command(probe_image: str, queue_pairs: int) -> str:
     # `timeout` in front of the probe, because the server waits for a client forever and the
     # cleanup below can be cancelled with the sweep. A container that outlives its measurement
     # holds a card a renter is about to take, so it ends itself even if nobody comes back for it.
     return (
         f"docker rm -f {PROBE_CONTAINER_NAME} >/dev/null 2>&1; "
+        # A server that has just ended is removed by Docker itself, and its name is taken until then.
+        f"for _ in $(seq 25); do docker inspect {PROBE_CONTAINER_NAME} >/dev/null 2>&1 || break; sleep 0.2; done; "
         f"docker run --rm -d --name {PROBE_CONTAINER_NAME} --network host --device /dev/infiniband "
-        f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {PROBE_IMAGE} {PROBE_TIMEOUT_SECONDS} "
-        f"{PROBE_ENTRYPOINT} server {PROBE_HANDSHAKE_PORT} {PROBE_ITERATIONS}"
+        f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {probe_image} {PROBE_TIMEOUT_SECONDS} "
+        f"bash -c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs}"
     )
 
 
-def _client_command(server_roce_address: str) -> str:
+def _client_command(probe_image: str, server_roce_address: str, queue_pairs: int) -> str:
     return (
-        f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} {PROBE_IMAGE} "
-        f"client {PROBE_HANDSHAKE_PORT} {PROBE_ITERATIONS} {shlex.quote(server_roce_address)}"
+        f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} "
+        f"--entrypoint bash {probe_image} "
+        f"-c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs} {shlex.quote(server_roce_address)}"
     )
+
+
+async def _run_pair(
+    server_ssh: asyncssh.SSHClientConnection,
+    client_ssh: asyncssh.SSHClientConnection,
+    server: JobResult,
+    client: JobResult,
+    server_roce_address: str,
+    queue_pairs: int,
+) -> asyncssh.SSHCompletedProcess:
+    """One run needs a server of its own: a server ends with its client."""
+    server_command = _server_command(probe_image_of(server), queue_pairs)
+    client_command = _client_command(probe_image_of(client), server_roce_address, queue_pairs)
+    await server_ssh.run(server_command, check=False, timeout=PROBE_TIMEOUT_SECONDS)
+    return await client_ssh.run(client_command, check=False, timeout=PROBE_TIMEOUT_SECONDS)
 
 
 async def _measure_pair(
@@ -250,21 +353,39 @@ async def _measure_pair(
     decrypted_private_key: str,
     log_extra: dict,
 ) -> float | None:
-    """Run the probe across one pair and return the bandwidth the client saw."""
+    """Run the probe across one pair and return the bandwidth the client saw.
+
+    A run on several queue pairs can fail where one queue pair works: a bond with one bad cable does.
+    The pair would leave cluster sale, so it is then measured again with one queue pair.
+    """
     server_host = roce_fabric_host_of(server)
     if server_host is None:
         return None
 
+    pair_log_extra = {
+        **log_extra,
+        "server_executor": server.executor_info.uuid,
+        "client_executor": client.executor_info.uuid,
+    }
     pkey = asyncssh.import_private_key(decrypted_private_key)
     async with _connected(server.executor_info, pkey) as server_ssh:
-        await server_ssh.run(_server_command(), check=False, timeout=PROBE_TIMEOUT_SECONDS)
         try:
             async with _connected(client.executor_info, pkey) as client_ssh:
-                completed = await client_ssh.run(
-                    _client_command(server_host.roce_address),
-                    check=False,
-                    timeout=PROBE_TIMEOUT_SECONDS,
+                completed = await _run_pair(
+                    server_ssh, client_ssh, server, client, server_host.roce_address, PROBE_QUEUE_PAIRS
                 )
+                if measured_gigabits_per_second(str(completed.stdout or "")) is None and not link_carried_nothing(
+                    str(completed.stderr or "")
+                ):
+                    logger.warning(
+                        _m(
+                            "RoCE pair gave no rate with several queue pairs, measuring it with one",
+                            extra=get_extra_info({**pair_log_extra, "stderr": str(completed.stderr or "")[:500]}),
+                        ),
+                    )
+                    completed = await _run_pair(
+                        server_ssh, client_ssh, server, client, server_host.roce_address, FALLBACK_QUEUE_PAIRS
+                    )
         finally:
             # The server holds a card until it is stopped, and a probe must never outlive its own
             # measurement on a host a renter is about to take.
@@ -279,14 +400,7 @@ async def _measure_pair(
         logger.info(
             _m(
                 "RoCE link probe measured nothing",
-                extra=get_extra_info(
-                    {
-                        **log_extra,
-                        "server_executor": server.executor_info.uuid,
-                        "client_executor": client.executor_info.uuid,
-                        "stderr": str(completed.stderr or "")[:500],
-                    }
-                ),
+                extra=get_extra_info({**pair_log_extra, "stderr": str(completed.stderr or "")[:500]}),
             ),
         )
     return gigabits
@@ -337,8 +451,8 @@ async def measure_and_attach(
     # Nothing in here may reach the caller: an exception in the probe would abort the miner's whole
     # job and score it zero for the cycle, which is a far worse outcome than an unmeasured pair.
     try:
-        pairs = pairs_to_measure(results)
-        if not pairs:
+        rounds = _rounds_not_measured_yet(results)
+        if not rounds:
             return
 
         budget_seconds = budget_left_for_probe(job_started_at)
@@ -355,12 +469,17 @@ async def measure_and_attach(
             _m(
                 "Measuring RoCE links before the backend sells them",
                 extra=get_extra_info(
-                    {**log_extra, "pairs": len(pairs), "budget_seconds": budget_seconds}
+                    {
+                        **log_extra,
+                        "pairs": sum(len(pairs) for pairs in rounds),
+                        "rounds": len(rounds),
+                        "budget_seconds": budget_seconds,
+                    }
                 ),
             ),
         )
         await asyncio.wait_for(
-            _measure_every_pair(pairs, decrypted_private_key, log_extra),
+            _measure_every_round(rounds, decrypted_private_key, log_extra),
             timeout=budget_seconds,
         )
     except asyncio.TimeoutError:
@@ -376,65 +495,120 @@ async def measure_and_attach(
         )
 
 
-async def _measure_every_pair(
-    pairs: list[tuple[JobResult, JobResult]], decrypted_private_key: str, log_extra: dict
+async def gather_with_early_sweep(
+    tasks: list[asyncio.Task], decrypted_private_key: str, log_extra: dict, job_started_at: float
+) -> list[JobResult | BaseException | None]:
+    """`asyncio.gather(*tasks, return_exceptions=True)` that sweeps the hosts already done while a
+    few slow tasks still run.
+
+    Waiting for every task let a few slow hosts of a large miner leave the end-of-job sweep a
+    fraction of its budget. So once only the sweep's full budget is left, the finished hosts are
+    measured; the other tasks keep running, and the end-of-job sweep takes only the pairs still
+    unmeasured. Awaited in place: a cancel of the job stops the sweep and the tasks together.
+    """
+    gathered = asyncio.gather(*tasks, return_exceptions=True)
+    sweep_at: float = (
+        job_started_at
+        + settings.JOB_TIME_OUT
+        - CYCLE_JOB_WAIT_SECONDS
+        - PROBE_TAIL_MARGIN_SECONDS
+        - PROBE_BUDGET_SECONDS
+    )
+    try:
+        await asyncio.wait([gathered], timeout=max(0.0, sweep_at - time.monotonic()))
+        if not gathered.done():
+            finished: list[JobResult] = [
+                task.result()
+                for task in tasks
+                if task.done()
+                and not task.cancelled()
+                and task.exception() is None
+                and isinstance(task.result(), JobResult)
+            ]
+            await measure_and_attach(
+                finished, decrypted_private_key, {**log_extra, "sweep": "early"}, job_started_at
+            )
+        return await gathered
+    except BaseException:
+        gathered.cancel()
+        # as a plain gather: the caller frees the nodes next, so every task must end its cleanup first
+        with suppress(asyncio.CancelledError):
+            await gathered
+        raise
+
+
+async def _measure_every_round(
+    rounds: list[list[tuple[JobResult, JobResult]]], decrypted_private_key: str, log_extra: dict
 ) -> None:
-    """Run each pair in turn, recording the answer — including a failure — on both hosts."""
-    for server, client in pairs:
-        server_host = roce_fabric_host_of(server)
-        client_host = roce_fabric_host_of(client)
-        if server_host is None or client_host is None:
-            continue
+    """Run the rounds in turn and the pairs of one round together."""
+    concurrent_pairs = asyncio.Semaphore(PROBE_CONCURRENT_PAIRS)
 
-        try:
-            gigabits: float | None = await _measure_pair(
-                server, client, decrypted_private_key, log_extra
-            )
-        except Exception as error:
-            gigabits = None
-            logger.warning(
-                _m(
-                    "RoCE link probe failed",
-                    extra=get_extra_info(
-                        {
-                            **log_extra,
-                            "server_executor": server.executor_info.uuid,
-                            "client_executor": client.executor_info.uuid,
-                            "error": str(error),
-                        }
-                    ),
-                ),
-            )
+    async def measure_within_the_limit(server: JobResult, client: JobResult) -> None:
+        async with concurrent_pairs:
+            await _measure_and_record_pair(server, client, decrypted_private_key, log_extra)
 
-        measured_at: str = datetime.now(timezone.utc).isoformat()
-        attach_measurement(
-            server,
-            RoceLinkMeasurement(
-                peer_executor_uuid=client.executor_info.uuid,
-                peer_address=client_host.roce_address,
-                gigabits_per_second=gigabits,
-                measured_at=measured_at,
-            ),
+    for pairs in rounds:
+        await asyncio.gather(*(measure_within_the_limit(server, client) for server, client in pairs))
+
+
+async def _measure_and_record_pair(
+    server: JobResult, client: JobResult, decrypted_private_key: str, log_extra: dict
+) -> None:
+    """Measure one pair and record the answer — including a failure — on both hosts."""
+    server_host = roce_fabric_host_of(server)
+    client_host = roce_fabric_host_of(client)
+    if server_host is None or client_host is None:
+        return
+
+    try:
+        gigabits: float | None = await _measure_pair(
+            server, client, decrypted_private_key, log_extra
         )
-        attach_measurement(
-            client,
-            RoceLinkMeasurement(
-                peer_executor_uuid=server.executor_info.uuid,
-                peer_address=server_host.roce_address,
-                gigabits_per_second=gigabits,
-                measured_at=measured_at,
-            ),
-        )
-        logger.info(
+    except Exception as error:
+        gigabits = None
+        logger.warning(
             _m(
-                "RoCE link measured" if gigabits is not None else "RoCE link did not answer",
+                "RoCE link probe failed",
                 extra=get_extra_info(
                     {
                         **log_extra,
                         "server_executor": server.executor_info.uuid,
                         "client_executor": client.executor_info.uuid,
-                        "gigabits_per_second": gigabits,
+                        "error": str(error),
                     }
                 ),
             ),
         )
+
+    measured_at: str = datetime.now(timezone.utc).isoformat()
+    attach_measurement(
+        server,
+        RoceLinkMeasurement(
+            peer_executor_uuid=client.executor_info.uuid,
+            peer_address=client_host.roce_address,
+            gigabits_per_second=gigabits,
+            measured_at=measured_at,
+        ),
+    )
+    attach_measurement(
+        client,
+        RoceLinkMeasurement(
+            peer_executor_uuid=server.executor_info.uuid,
+            peer_address=server_host.roce_address,
+            gigabits_per_second=gigabits,
+            measured_at=measured_at,
+        ),
+    )
+    logger.info(
+        _m(
+            "RoCE link measured" if gigabits is not None else "RoCE link did not answer",
+            extra=get_extra_info(
+                {
+                    **log_extra,
+                    "server_executor": server.executor_info.uuid,
+                    "client_executor": client.executor_info.uuid,
+                    "gigabits_per_second": gigabits,
+                }
+            ),
+        ),
+    )

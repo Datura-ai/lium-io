@@ -1,3 +1,6 @@
+import fcntl
+import hashlib
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -39,6 +42,28 @@ def test_bootstrap_installs_only_missing_python_support(tmp_path: Path, manager:
     assert (calls[-1] == "venv") == expected[1]
 
 
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs util-linux flock")
+@pytest.mark.parametrize("held", [False, True])
+def test_the_apt_install_waits_for_the_pods_ssh_bootstrap_install(tmp_path: Path, held: bool) -> None:
+    # Arrange: the SSH bootstrap's background apt install holds the shared lock
+    for name, body in {"apt": "exit 0", "python3": "exit 0", "apt-get": 'echo "$1" >> "$LOG"'}.items():
+        (tmp_path / name).write_text("#!/bin/sh\n" + body + "\n")
+        (tmp_path / name).chmod(0o755)
+    (tmp_path / "flock").symlink_to(shutil.which("flock"))
+    functions = (Path(__file__).parents[1] / "run_jupyter.sh").read_text().split('# Parse command line arguments\nparse_arguments "$@"')[0]
+    with open(tmp_path / "lium-apt.lock", "a") as lock:
+        if held:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        # Act
+        result = subprocess.run(["/bin/sh", "-c", functions + "\ninstall_system_packages\n"], capture_output=True, text=True, timeout=5,
+                                env={"PATH": str(tmp_path), "LOG": str(tmp_path / "calls"), "LIUM_RUN_DIR": str(tmp_path), "LIUM_APT_LOCK_WAIT_SECS": "0"})
+    # Assert: a held lock fails loudly with a word the validator raises on, and apt never runs under it
+    assert (result.returncode != 0) is held, result.stdout + result.stderr
+    assert ("Error:" in result.stderr) is held
+    calls = (tmp_path / "calls").read_text().splitlines() if (tmp_path / "calls").exists() else []
+    assert calls == ([] if held else ["update", "install"])
+
+
 def test_the_jupyter_launch_is_kept_as_a_root_only_restart_script(tmp_path: Path) -> None:
     # Arrange: the validator rewrites root_dir as it copies the script; installs and the launch itself are stubbed.
     source = (Path(__file__).parents[1] / "run_jupyter.sh").read_text()
@@ -55,5 +80,8 @@ def test_the_jupyter_launch_is_kept_as_a_root_only_restart_script(tmp_path: Path
     kept = restart.read_text()
     assert f"--IdentityProvider.token='{token}'" in kept and "--port=9001" in kept
     assert "--ServerApp.root_dir=/workspace" in kept
+    path = hashlib.sha256(token.encode()).hexdigest()[:32]  # as docker_service._jupyter_url
+    assert f"--ServerApp.base_url=/{path}/ " in kept
+    assert "allow_origin" not in kept and "disable_check_xsrf" not in kept
     assert restart.stat().st_mode & 0o777 == 0o600
     assert subprocess.run(["/bin/sh", "-n", str(restart)]).returncode == 0

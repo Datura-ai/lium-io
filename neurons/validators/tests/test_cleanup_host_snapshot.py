@@ -10,7 +10,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from core.docker_utils import DockerCommand
-from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from protocol.vc_protocol.compute_requests import (
+    PodRentalActiveResponse,
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedPod,
+)
 from services.container_cleanup import (
     FREE_DISK_UNDER_DOCKER_ROOT,
     HOST_SNAPSHOT,
@@ -34,13 +39,15 @@ def _created_at(age_min: float) -> str:
 class Host:
     """The executor: answers the snapshot from its sections and records every other command."""
 
-    def __init__(self, rental=(), dangling=(), created=(), vol=(), filler=(), rc=None, free_gb=500):
+    def __init__(self, rental=(), dangling=(), created=(), vol=(), filler=(), helper=(), rc=None, free_gb=500):
         self.sections = {
-            "RENTAL": [json.dumps(row) for row in rental],
+            "RENTAL": [json.dumps([*row, row[0]]) for row in rental],
             "DANGLING": list(dangling),
             "CREATED": list(created),
             "VOL": list(vol),
             "FILLER": list(filler),
+            "SWAP": [],
+            "HELPER": list(helper),
         }
         self.rc = rc or {}
         self.free_gb = free_gb
@@ -74,6 +81,7 @@ def _ctx(host: Host):
     redis = AsyncMock()
     redis.sadd.return_value = 0  # seen before: no first-sight grace
     redis.hgetall.return_value = {}
+    redis.backend_create_inflight.return_value = False
     rented = RentedExecutorsResponse(
         executors={
             "another-node": RentedExecutor(
@@ -84,11 +92,17 @@ def _ctx(host: Host):
             )
         },
     )
-    return make_context(
+    backend = AsyncMock()
+    ctx = make_context(
         ssh=host,
-        services=build_services(container_cleanup=ContainerCleanup(), redis=redis),
+        services=build_services(container_cleanup=ContainerCleanup(), redis=redis, backend=backend),
         state=build_state(rented_data=rented, gpu_processes=[]),
     )
+    # an unlisted pod_ goes only on the backend's record of its rental closed on this node
+    backend.get_pod_rental_active.return_value = PodRentalActiveResponse(
+        active=False, rental_closed_at=datetime(2026, 1, 1, tzinfo=UTC), executor_id=str(ctx.executor.uuid)
+    )
+    return ctx
 
 
 async def _run(host: Host, hourly: bool = True):
@@ -136,7 +150,7 @@ async def test_a_cache_with_no_running_filler_adds_only_the_one_disk_measurement
     [
         ("RENTAL", {"rental": [[f"pod_{STRAY}", STRAY, _created_at(600)]]}),
         ("DANGLING", {"dangling": ["a" * 64]}),
-        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef"]}),
+        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef 2 days ago"]}),
         ("VOL", {"vol": [CACHE]}),
         ("FILLER", {"vol": [CACHE]}),  # a failed filler read counts as a running filler: no reclaim
     ],
@@ -213,5 +227,5 @@ def test_the_snapshot_runs_under_sh_and_reports_each_section_with_its_status(tmp
     rental = next(a for a in answers.values() if a.stdout.startswith(tuple("0123456789")))
     assert rental.stdout.splitlines()[1] == "row"
     assert int(rental.stdout.splitlines()[0]) > 0  # the host clock
-    assert len(answers) == 5
+    assert len(answers) == 7
     assert "\\t" in (tmp_path / "docker.log").read_text()  # docker gets the tab escape, not a raw tab

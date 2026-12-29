@@ -29,28 +29,34 @@ _MANIFEST_ACCEPT = (
     "application/vnd.docker.distribution.manifest.list.v2+json,"
     " application/vnd.docker.distribution.manifest.v2+json"
 )
-# Executor image only: a multi-arch executor tag pushed by buildx is an OCI index, which Docker Hub
+# The executor image and a rented image: a multi-arch tag pushed by buildx is an OCI index, which a registry
 # does not serve to the Docker types alone. Template digests keep the Docker types the executor's
 # cache side resolves with, so the two sides of the cache check cannot diverge.
-_EXECUTOR_MANIFEST_ACCEPT = (
+OCI_OR_DOCKER_MANIFEST_ACCEPT = (
     "application/vnd.oci.image.index.v1+json,"
     " application/vnd.oci.image.manifest.v1+json, "
     + _MANIFEST_ACCEPT
 )
 _REGISTRY_AUTH_URL = "https://auth.docker.io/token"
 _REGISTRY_API = "https://registry-1.docker.io/v2"
-# `[docker.io/][namespace/]name:tag` with Docker Hub's own charset: a namespace has no dot, so a
-# registry host (`ghcr.io/app`, `localhost:5000/app`) never matches
-_DOCKER_HUB_TAGGED_REFERENCE = re.compile(
-    r"(?:docker\.io/)?((?:[a-z0-9]+(?:[_-][a-z0-9]+)*/)?[a-z0-9]+(?:[._-][a-z0-9]+)*)"
-    r":([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})"
+# registry host -> (token URL, token service, API): the registries the connector asks itself for a rent
+_REGISTRIES = {
+    "docker.io": (_REGISTRY_AUTH_URL, "registry.docker.io", _REGISTRY_API),
+    "public.ecr.aws": ("https://public.ecr.aws/token/", "public.ecr.aws", "https://public.ecr.aws/v2"),
+    "ghcr.io": ("https://ghcr.io/token", "ghcr.io", "https://ghcr.io/v2"),
+}
+# `[host/]repository[:tag][@digest]` in the registries' own charset
+_IMAGE_REFERENCE = re.compile(
+    rf"(?:({'|'.join(map(re.escape, _REGISTRIES))})/)?"
+    r"([a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*)"
+    r"(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(sha256:[0-9a-f]{64}))?"
 )
-# the host daemon's own registry check costs ~2 s (staging "Docker image inspect" 2490 ms) and a
-# normal lookup ~0.2-0.4 s: a lookup still out after 2 s can no longer beat the daemon path
-_RENT_PATH_DIGEST_TIMEOUT_SECONDS = 2
+# A normal lookup takes 0.2-1.7 s and runs while the SSH connects. The daemon path after it is no safe fallback:
+# on some nodes the registry rate-limits or never answers the daemon, and the rent fails.
+_RENT_PATH_DIGEST_TIMEOUT_SECONDS = 5
 
 
-def _shared_config_image_refs() -> tuple[str, ...]:
+def shared_config_image_refs() -> tuple[str, ...]:
     """Default cache-template image refs derived from the backend shared config.
 
     The single source of truth is the backend ``DOCKER_IMAGES`` list, published
@@ -74,19 +80,22 @@ def _shared_config_image_refs() -> tuple[str, ...]:
 
 
 async def fetch_registry_digest(
-    session: aiohttp.ClientSession, image_ref: str, accept: str = _MANIFEST_ACCEPT  # type only  # noqa: TID251
+    session: aiohttp.ClientSession,  # type only  # noqa: TID251
+    image_ref: str,
+    accept: str = _MANIFEST_ACCEPT,
+    host: str = "docker.io",
+    credentials: tuple[str, str] | None = None,
 ) -> str | None:
-    """Return the registry manifest digest for ``repository:tag``, or None on any error."""
-    repository, _, tag = image_ref.partition(":")
-    if not repository or not tag:
+    """Return the registry manifest digest for ``repository:tag`` or ``repository@digest``, or None on any error."""
+    repository, _, reference = image_ref.partition("@" if "@" in image_ref else ":")
+    if not repository or not reference:
         return None
+    auth_url, service, api = _REGISTRIES[host]
     try:
         async with session.get(
-            _REGISTRY_AUTH_URL,
-            params={
-                "service": "registry.docker.io",
-                "scope": f"repository:{repository}:pull",
-            },
+            auth_url,
+            params={"service": service, "scope": f"repository:{repository}:pull"},
+            auth=aiohttp.BasicAuth(*credentials, encoding="utf-8") if credentials else None,
         ) as token_response:
             token_response.raise_for_status()
             token = (await token_response.json()).get("token")
@@ -94,7 +103,7 @@ async def fetch_registry_digest(
             return None
 
         async with session.head(
-            f"{_REGISTRY_API}/{repository}/manifests/{tag}",
+            f"{api}/{repository}/manifests/{reference}",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": accept,
@@ -116,7 +125,7 @@ async def fetch_default_image_digests() -> dict[str, str]:
     (rather than mismatching a re-pushed tag and zeroing an honest miner's score —
     DAH-2380). The list of refs comes from the backend shared config.
     """
-    image_refs = _shared_config_image_refs()
+    image_refs = shared_config_image_refs()
     digests: dict[str, str] = {}
     timeout = aiohttp.ClientTimeout(total=30)
     async with trusted_session(timeout=timeout) as session:
@@ -141,37 +150,48 @@ async def fetch_default_image_digests() -> dict[str, str]:
     return digests
 
 
-async def fetch_docker_hub_digest(image: str) -> str | None:
-    """Registry digest of a Docker Hub `repository:tag` image; None for any other reference or error.
+async def fetch_image_digest(
+    image: str, accept: str = _MANIFEST_ACCEPT, credentials: tuple[str, str] | None = None
+) -> str | None:
+    """Registry digest of a Docker Hub, public ECR or ghcr.io image; None for any other reference or error.
 
-    Used on the rent path: the connector answers in ~0.2 s what the host's daemon answers in ~2 s.
-    The renter writes the image name, so only a plain Docker Hub reference reaches the URL — any
-    other registry, a digest reference or an odd name stays with the host's daemon.
+    Asked with the rent's `credentials` if it has any, then anonymously. The renter writes the image name, so
+    only these registries and their own charset reach the URL; any other name stays with the host's daemon.
     """
-    match = _DOCKER_HUB_TAGGED_REFERENCE.fullmatch(image)
+    match = _IMAGE_REFERENCE.fullmatch(image)
     if match is None:
         return None
-    repository, tag = match.groups()
-    if repository.startswith("localhost/"):  # docker reads `localhost/` as a registry host
-        return None
-    if "/" not in repository:
-        repository = f"library/{repository}"
-    # one bound for the token request and the HEAD together; aiohttp's `total` bounds each request alone
-    try:
-        async with asyncio.timeout(_RENT_PATH_DIGEST_TIMEOUT_SECONDS), trusted_session() as session:
-            return await fetch_registry_digest(session, f"{repository}:{tag}")
-    except TimeoutError:
-        logger.warning(
-            "Docker Hub digest lookup for %s gave no answer in %s s", image, _RENT_PATH_DIGEST_TIMEOUT_SECONDS
-        )
-        return None
+    host, repository, tag, digest = match.groups()
+    host = host or "docker.io"
+    if host == "docker.io":
+        namespace, slash, _ = repository.partition("/")
+        if not slash:
+            repository = f"library/{repository}"
+        elif "." in namespace or namespace == "localhost":  # docker reads it as another registry's host
+            return None
+    reference = f"{repository}@{digest}" if digest else f"{repository}:{tag or ''}"
+    for login in dict.fromkeys((credentials, None)):
+        # one bound for the token request and the HEAD together; aiohttp's `total` bounds each request alone
+        try:
+            async with asyncio.timeout(_RENT_PATH_DIGEST_TIMEOUT_SECONDS), trusted_session() as session:
+                if found := await fetch_registry_digest(session, reference, accept, host, login):
+                    return found
+        except TimeoutError:
+            logger.warning("Digest lookup for %s gave no answer in %s s", image, _RENT_PATH_DIGEST_TIMEOUT_SECONDS)
+    return None
+
+
+def _executor_image_ref() -> str:
+    """EXECUTOR_IMAGE_REF as Docker Hub's registry API names it: an image without a namespace is under library/."""
+    ref = settings.EXECUTOR_IMAGE_REF
+    return ref if "/" in ref.partition(":")[0] else f"library/{ref}"
 
 
 async def fetch_executor_image_digest() -> str | None:
-    ref = settings.EXECUTOR_IMAGE_REF
+    ref = _executor_image_ref()
     timeout = aiohttp.ClientTimeout(total=30)
     async with trusted_session(timeout=timeout) as session:
-        return await fetch_registry_digest(session, ref, accept=_EXECUTOR_MANIFEST_ACCEPT)
+        return await fetch_registry_digest(session, ref, accept=OCI_OR_DOCKER_MANIFEST_ACCEPT)
 
 
 # digest -> (published, monotonic time read). A build stays published; "not ours" is re-read after the TTL.
@@ -188,7 +208,7 @@ async def executor_build_published(digest: str | None) -> bool | None:
     now = asyncio.get_running_loop().time()
     if cached is not None and (cached[0] or now - cached[1] < _NOT_PUBLISHED_TTL_SECONDS):
         return cached[0]
-    repository = settings.EXECUTOR_IMAGE_REF.partition(":")[0]
+    repository = _executor_image_ref().partition(":")[0]
     try:
         async with trusted_session(timeout=aiohttp.ClientTimeout(total=15)) as session:
             async with session.get(
@@ -199,7 +219,7 @@ async def executor_build_published(digest: str | None) -> bool | None:
                 token = (await token_response.json()).get("token")
             async with session.head(
                 f"{_REGISTRY_API}/{repository}/manifests/{digest}",
-                headers={"Authorization": f"Bearer {token}", "Accept": _EXECUTOR_MANIFEST_ACCEPT},
+                headers={"Authorization": f"Bearer {token}", "Accept": OCI_OR_DOCKER_MANIFEST_ACCEPT},
             ) as response:
                 if response.status == 404:
                     published = False

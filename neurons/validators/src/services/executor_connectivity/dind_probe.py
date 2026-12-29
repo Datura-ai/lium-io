@@ -10,6 +10,7 @@ from asyncssh import SSHClientConnection, SSHKey
 
 from core.docker_utils import DockerCommand
 from core.utils import _m, get_extra_info
+from services.const import DOCKER_DIND_IMAGE, DOCKER_DIND_IMAGE_AARCH64
 from services.executor_connectivity.models import (
     DIND_INNER_DOCKERD_DOWN,
     DIND_INNER_DOCKERD_IPTABLES,
@@ -97,7 +98,10 @@ _HOOK_LINE_START = "nvidia-container-cli:"
 _SYSBOX_HOOK_ERROR = "nvidia-container-cli: mount error:"
 # The toolkit's CDI mode refuses `--gpus`; that line has no `nvidia-container-cli:` prefix.
 _CDI_HOOK_ERROR = "invoking the NVIDIA Container Runtime Hook directly"
-_HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR)
+# nvidia-cdi-hook's refusal when Docker routes --gpus through CDI: under sysbox it cannot read the
+# container's config.json (a logrus `level=error msg=` line, so it has no `nvidia-container-cli:` prefix).
+_OCI_SPEC_HOOK_ERROR = "failed to open OCI spec file"
+_HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR, _OCI_SPEC_HOOK_ERROR)
 
 # /proc/self/uid_map inside the sysbox probe container (G21), logged as `uid_map` on "Sysbox check ok"
 UID_MAP_USER_NAMESPACE = "user_namespace"
@@ -121,6 +125,14 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
         ),
     ),
     (
+        # the GPUs work; CDI mode does not work with sysbox, so "make nvidia-smi work" would be the wrong advice
+        _OCI_SPEC_HOOK_ERROR,
+        DindLogCause(
+            "NVIDIA_HOOK_SPEC_UNREADABLE",
+            "the NVIDIA container hook cannot read the container's spec",
+        ),
+    ),
+    (
         _HOOK_LINE_START,
         DindLogCause(
             "NVIDIA_CONTAINER_HOOK_FAILED",
@@ -129,11 +141,28 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
     ),
 )
 DOCKER_RUN_ERROR_LINE_MAX_CHARS = 400
+# `docker run` was killed while it still downloaded the probe's own image, so nothing about the node was measured
+DIND_IMAGE_PULL_UNFINISHED = "DIND_IMAGE_PULL_UNFINISHED"
+
+
+def _unfinished_image_pull(stderr: str) -> DindLogCause | None:
+    # docker ends a finished pull with `Status:` and a failed run with `docker:`; a killed one has neither
+    if any(line.startswith(("Status:", "docker:")) for line in stderr.splitlines()):
+        return None
+    for image in (DOCKER_DIND_IMAGE, DOCKER_DIND_IMAGE_AARCH64):
+        if f"Unable to find image '{image}' locally" in stderr:
+            return DindLogCause(
+                DIND_IMAGE_PULL_UNFINISHED,
+                f"the node was still downloading our test image when the time was up. Run `docker pull {image}` on the "
+                "host once",
+            )
+    return None
 
 
 def diagnose_docker_run_error(stderr: str | None) -> DindLogCause | None:
-    """Name the cause when the NVIDIA container hook refused `docker run` of the DinD container;
-    None for anything else (a bound host port, a name conflict, a sysbox mount error).
+    """Name the cause when the NVIDIA container hook refused `docker run` of the DinD container, or the
+    download of its image did not finish; None for anything else (a bound host port, a name conflict, a sysbox
+    mount error).
 
     The message quotes the hook's own line (from `nvidia-container-cli:` on, capped), so the
     provider sees the hook's error in the event and not only the validator's reading of it.
@@ -150,7 +179,7 @@ def diagnose_docker_run_error(stderr: str | None) -> DindLogCause | None:
                 cause.code,
                 f"{cause.message}. docker said: {line[:DOCKER_RUN_ERROR_LINE_MAX_CHARS]}",
             )
-    return None
+    return _unfinished_image_pull(stderr or "")
 
 
 def diagnose_dind_log(log_text: str | None) -> DindLogCause:
@@ -190,8 +219,21 @@ def ssh_ready_timeout(deadline_monotonic: float | None) -> float:
     return max(DIND_MIN_SSH_READY_TIMEOUT_SECONDS, min(DIND_SSH_READY_TIMEOUT_SECONDS, left))
 
 
-# How long the removal of the probe container may take on the way out of a probe.
-REMOVE_TIMEOUT_SECONDS = 20
+# How long the removal of a probe container may take. Enforced on the node, as DIND_RUN_TIMEOUT_SECONDS is;
+# the grace covers an SSH link that died. 20 s in all: it runs inside the 60 s limit of a semi-batch chunk.
+REMOVE_TIMEOUT_SECONDS = 15
+REMOVE_SSH_GRACE_SECONDS = 5
+
+
+async def remove_probe_container(ssh_client: SSHClientConnection, name: str) -> None:
+    """Raises TimeoutError when the node's Docker did not answer in time."""
+    async with asyncio.timeout(REMOVE_TIMEOUT_SECONDS + REMOVE_SSH_GRACE_SECONDS):
+        result = await ssh_client.run(
+            f"timeout -s KILL {REMOVE_TIMEOUT_SECONDS} {DockerCommand.remove_with_volumes(name)}"
+        )
+    # `timeout` sent SIGKILL: 137 from a shell, -1 from asyncssh, 124 from the Rust coreutils of newer Ubuntu
+    if result.exit_status in (124, 137, -1):
+        raise TimeoutError(f"docker rm did not end within {REMOVE_TIMEOUT_SECONDS} s")
 
 
 class DindVerifier:
@@ -320,8 +362,7 @@ class DindVerifier:
 
     async def _remove_container(self, ssh_client: SSHClientConnection, name: str, log_ctx: dict[str, Any]) -> None:
         try:
-            async with asyncio.timeout(REMOVE_TIMEOUT_SECONDS):
-                await ssh_client.run(DockerCommand.remove_with_volumes(name))
+            await remove_probe_container(ssh_client, name)
         except Exception as e:  # noqa: BLE001 — the probe's own verdict is already decided
             logger.warning(
                 _m("DinD container removal failed", extra=get_extra_info({**log_ctx, "error": str(e)}))

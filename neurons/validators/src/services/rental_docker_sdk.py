@@ -8,30 +8,39 @@ import socket as socket_module
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import requests
 import urllib3
 
 from core.utils import _m, get_extra_info
+from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
-from services.const import RENTAL_CPU_COUNT_LABEL
+from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
+from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
 # 1 h: no rental pull that succeeded in 30 days took more than 44 min (DAH-3720).
-# A stuck pull looks like a slow pull, so only this deadline stops it.
 DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS = 60 * 60
+# A stuck pull is told from a slow one by its own progress: a pull that moves under this many bytes and
+# advances in no other unit (a layer status change, an unpack's seconds counter) in a whole window has stalled,
+# and fails then instead of at the 1 h deadline.
+# 64 MiB in 10 min is under 1 Mbps; the slowest rental pulls that finished moved far more.
+PULL_STALL_WINDOW_SECONDS = 10 * 60
+PULL_STALL_MIN_BYTES = 64 * 1024 * 1024
 _REGISTRY_DIGEST_TIMEOUT_SECONDS = 10
 _DOCKER_EXEC_READY_TIMEOUT_SECONDS = 15
 _DOCKER_EXEC_READY_POLL_INTERVAL_SECONDS = 0.5
 _DOCKER_EXEC_TRANSIENT_RETRY_DELAYS_SECONDS = (1, 2, 4, 8)
+RENTAL_CREATE_TOKEN_LABEL = "io.lium.create-token"
 # Docker's default pools give each bridge a /16 or /20, about 30 per host; past that every create fails
 # "fully subnetted". A pod bridge then gets a /28 of its own from this range, never one a host route uses.
 POD_NETWORK_FALLBACK_RANGE = ipaddress.ip_network("10.200.0.0/16")
@@ -101,24 +110,18 @@ _DOCKER_EXECUTOR = ThreadPoolExecutor(
 # a link: the host is the only other station on it. `lium-rentals` stays as the host's template (its
 # MTU, set by the provider, is copied into every rental's own bridge) and as the network the
 # validator's own probes measure on. Published ports still arrive through the host and NAT egress is
-# untouched.
-RENTAL_NETWORK_NAME = "lium-rentals"
+# untouched. The names and the pod label are the ones the executor's egress rules follow (datura.rental_egress).
 RENTAL_NETWORK_ICC_OPTION = "com.docker.network.bridge.enable_icc"
 RENTAL_NETWORK_MTU_OPTION = "com.docker.network.driver.mtu"
 RENTAL_NETWORK_OPTIONS = {RENTAL_NETWORK_ICC_OPTION: "false"}
 RENTAL_NETWORK_LABELS = {"io.lium.purpose": "rental-isolation"}
 # marks a rental's own bridge; only these are ever removed, and only once no container references them
-POD_NETWORK_LABEL = "io.lium.network"
 POD_NETWORK_LABELS = {**RENTAL_NETWORK_LABELS, POD_NETWORK_LABEL: "pod"}
 
 
 def rental_network_for(container_name: str) -> str:
     """The bridge of this rental container alone (DAH-6737); a renamed-aside edit original keeps sharing it."""
     return f"{RENTAL_NETWORK_NAME}-{container_name}"
-
-
-def is_rental_network(name: str) -> bool:
-    return name == RENTAL_NETWORK_NAME or name.startswith(f"{RENTAL_NETWORK_NAME}-")
 # a filler create sweeps only unmounted volumes with this label: a customer's volume never has it
 FILLER_VOLUME_LABELS = {"io.lium.workload": "filler"}
 logger = logging.getLogger(__name__)
@@ -130,8 +133,24 @@ async def _in_docker_thread(func: Callable, /, *args, **kwargs):
     return await loop.run_in_executor(_DOCKER_EXECUTOR, partial(func, *args, **kwargs))
 
 
+async def _in_own_thread(func: Callable, /, *args, **kwargs):
+    # a kept-layer recreate waits up to an hour per step for the helper on the node, and its undo half an hour for the
+    # old container's start: 32 of them would hold every thread of the pool above, and every other Docker call would
+    # queue behind them
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="docker-kept-layer")
+    try:
+        return await asyncio.get_running_loop().run_in_executor(executor, partial(func, *args, **kwargs))
+    finally:
+        executor.shutdown(wait=False)
+
+
 class RentalDockerConnectionError(RuntimeError):
     """Raised when Docker SDK over SSH cannot be constructed safely."""
+
+
+class HostDockerUnresponsive(RentalDockerConnectionError):
+    """The host's dockerd gave no answer over a live SSH session (its version request at connect, or a
+    `docker version` once a filler's rm timed out): a host fault, never retried on the same host."""
 
 
 class ContainerCreateRefused(Exception):
@@ -141,6 +160,10 @@ class ContainerCreateRefused(Exception):
 
 class RentalDockerOperationError(RuntimeError):
     """Raised when Docker SDK reports a rental Docker operation failure."""
+
+
+class RentalDockerPullStalled(RentalDockerOperationError):
+    """The pull moved under PULL_STALL_MIN_BYTES and advanced no other way in a PULL_STALL_WINDOW_SECONDS window."""
 
 
 class InflightCreateNameStillHeld(RentalDockerOperationError):
@@ -167,6 +190,10 @@ class ContainerNameTakenOnRetry(RentalDockerOperationError):
     """A transport retry of `run_container` found the spec's name already held by a container on another image."""
 
 
+class ContainerNameHeldByOtherCreate(ContainerNameTakenOnRetry):
+    """The same name, image and bridge, but another create's label: never this create's own leftover to remove."""
+
+
 class RentalDockerTransportDropped(RentalDockerConnectionError):
     """The SSH channel under a Docker SDK call is gone.
 
@@ -191,6 +218,10 @@ _TRANSPORT_DROP_TYPES = (
 
 class RentalDockerTransportError(RentalDockerOperationError):
     """A Docker SDK call failed on a dropped SSH transport and its one retry did not recover it."""
+
+
+class RentalDockerStartTimedOut(RentalDockerOperationError):
+    """Docker gave no answer to a start within the time the caller allows: our limit, not a dropped connection."""
 
 
 class RentalDockerTransportNotReopened(RentalDockerTransportError):
@@ -224,6 +255,11 @@ def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
                 stack.append(arg)
 
 
+def is_rental_docker_start_timeout(exc: BaseException) -> bool:
+    """True when our own limit ended a start, also when the cleanup after it failed with another error."""
+    return any(isinstance(item, RentalDockerStartTimedOut) for item in _iter_exception_chain(exc))
+
+
 def is_rental_docker_transport_error(exc: BaseException) -> bool:
     """True when `exc` (or anything in its cause chain) is a dropped-SSH-transport failure.
 
@@ -234,7 +270,7 @@ def is_rental_docker_transport_error(exc: BaseException) -> bool:
     too. A Docker daemon answer (409, 500, no such image) is never a transport error.
     """
     for item in _iter_exception_chain(exc):
-        if isinstance(item, (RentalDockerTransportDropped, *_TRANSPORT_ERROR_TYPES)):
+        if isinstance(item, _TRANSPORT_DROP_TYPES):
             return True
         # urllib3/requests raise these when the reply over the SSH channel is cut off mid-body
         # ("Connection broken: IncompleteRead", "Response ended prematurely"); by type, as a container's
@@ -389,6 +425,14 @@ class DriverVolumeMount:
 
 
 @dataclass(slots=True)
+class VolumeFileMount:
+    """One file of a named volume, read-only; dockerd resolves it inside the volume (Docker 26 or newer)."""
+    source: str
+    target: str
+    subpath: str
+
+
+@dataclass(slots=True)
 class DeviceMount:
     path_on_host: str
     path_in_container: str | None = None
@@ -424,9 +468,12 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    cached_model: list[VolumeFileMount] = field(default_factory=list)
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
+    # JSON of a seccomp profile; None keeps the daemon's default. Not in the repr: it is 12 KB
+    seccomp_profile: str | None = field(default=None, repr=False)
     sysctls: dict[str, str] = field(default_factory=dict)
     ulimits: tuple[ContainerUlimit, ...] = ()
     devices: tuple[DeviceMount, ...] = ()
@@ -445,7 +492,7 @@ class ContainerRunSpec:
     shm_size: str | None = None
     # json-file log options (max-size, max-file); empty keeps the daemon's log driver
     log_opts: dict[str, str] = field(default_factory=dict)
-    entrypoint: str | None = None
+    entrypoint: str | tuple[str, ...] | None = None
     # None keeps the daemon's default bridge (the CVM quote broker talks over unix sockets only)
     network: str | None = None
     # the ID of the pod's own bridge its egress drop was applied to (DAH-6737): the container is bound to this ID, so
@@ -462,6 +509,10 @@ class ContainerRunSpec:
     # runs in the Docker thread right before the start call, on every path (created or adopted); may raise
     # ContainerCreateRefused, and the container is then left unstarted
     before_start_call: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # a pod_layer_keep.KeptLayer: the create and the start call go through the layer helper on the node (DAH-8672)
+    keep_layer: Any = field(default=None, repr=False, compare=False)
+    # stamped on this spec's create as RENTAL_CREATE_TOKEN_LABEL: a transport retry adopts only the container it made
+    create_token: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # DAH-6302: Docker reads nano_cpus 0 as no limit, so a share that rounded down to 0 gets one core
@@ -558,10 +609,12 @@ class RentalDockerSdkClient:
         api_client,
         *,
         pull_timeout_seconds: int | float | None = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
+        pull_stall_window_seconds: float = PULL_STALL_WINDOW_SECONDS,
     ):
         self._api_client = api_client
         self._pull_timeout_seconds = pull_timeout_seconds
-        # DAH-6025: layer id -> [bytes downloaded, done], filled by the running pull for the renter log
+        self._pull_stall_window_seconds = pull_stall_window_seconds
+        # DAH-6025: layer id -> [bytes downloaded, done, bytes extracted], filled by the running pull
         self.pull_progress: dict[str, list] = {}
 
     async def login(self, *, username: str, password: str, image: str) -> None:
@@ -586,8 +639,10 @@ class RentalDockerSdkClient:
         try:
             # a pull is idempotent (dockerd keeps finished layers), so a dropped SSH channel
             # mid-stream gets the same one re-open + retry as other calls, inside the one deadline
-            pull_call = self._retry_once_on_transport_drop(
-                operation="pull", attempt=lambda: _in_docker_thread(self._pull_sync, image)
+            pull_call = self._unless_pull_stalls(
+                self._retry_once_on_transport_drop(
+                    operation="pull", attempt=lambda: _in_docker_thread(self._pull_sync, image)
+                )
             )
             if timeout_seconds is not None:
                 await asyncio.wait_for(
@@ -602,10 +657,46 @@ class RentalDockerSdkClient:
             raise RentalDockerOperationError(
                 f"Docker SDK pull timed out after {timeout_seconds} seconds"
             ) from exc
+        except RentalDockerPullStalled:
+            # closing the client ends the pull's SSH stream, as at the deadline
+            with suppress(Exception):
+                await self.aclose()
+            raise
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK pull failed", exc)
             ) from exc
+
+    async def _unless_pull_stalls(self, pull_call: Awaitable[None]) -> None:
+        """Run the pull, judging its progress once per stall window; raise RentalDockerPullStalled when a whole
+        window moved under PULL_STALL_MIN_BYTES and advanced no step (see _track_pull_progress)."""
+        pull_task = asyncio.ensure_future(pull_call)
+        try:
+            # progress exists only once the registry answered and _pull_sync made a fresh map; until then the
+            # attempt is judged by the 1 h deadline alone, so a late-starting docker thread is never a stall
+            before = self.pull_progress
+            seen, (moved, steps) = before, _pull_moved(before)
+            while True:
+                finished, _ = await asyncio.wait({pull_task}, timeout=self._pull_stall_window_seconds)
+                if finished:
+                    return pull_task.result()
+                now = _pull_moved(self.pull_progress)
+                # a transport retry starts a fresh progress map: judge the new attempt from its own start
+                if (
+                    self.pull_progress is seen
+                    and seen is not before
+                    and now[0] - moved < PULL_STALL_MIN_BYTES
+                    and now[1] <= steps
+                ):
+                    raise RentalDockerPullStalled(
+                        f"Docker image pull stalled: under {PULL_STALL_MIN_BYTES // (1024 * 1024)} MB moved in "
+                        f"{int(self._pull_stall_window_seconds)} s "
+                        f"({pull_progress_text(self.pull_progress) or 'no layer listed'})"
+                    )
+                seen, (moved, steps) = self.pull_progress, now
+        finally:
+            if not pull_task.done():
+                pull_task.cancel()
 
     async def image_exists(self, *, image: str) -> bool:
         return await self._retry_once_on_transport_drop(
@@ -625,7 +716,8 @@ class RentalDockerSdkClient:
         return True
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
-        """The local image's RepoDigests (`repo@sha256:…`); None when the image is not on the host."""
+        """The local image's RepoDigests (`repo@sha256:…`); None when the image is not on the host, or is only
+        a record with no image config (a half-finished pull), so the create pulls it instead of using it."""
         try:
             local_image = await _in_docker_thread(self._api_client.inspect_image, image)
         except Exception as exc:
@@ -634,6 +726,8 @@ class RentalDockerSdkClient:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
+        if local_image.get("Config") is None:
+            return None
         return tuple(local_image.get("RepoDigests") or ())
 
     async def image_default_command(self, *, image: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -647,29 +741,56 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
-    async def local_image_is_current(
-        self, *, image: str, auth_config: dict[str, str] | None = None
-    ) -> bool:
-        """True when the local image has the digest that the registry has now for this tag."""
-        if "@sha256:" in image:
-            return True  # a digest reference cannot move
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        """The digest the registry gives this rent for the image; raises when the registry does not answer it.
+
+        Asked with the rent's credentials, then anonymously (a public image whose attached credential expired), inside
+        one deadline. Never with credentials this client holds from elsewhere: docker-py reads `auth_config=None` as
+        "use the client's own config", so the anonymous ask sends an explicit `{}`. A dropped SSH session is no
+        registry answer: it gets the one re-open and retry every call gets, never the anonymous ask, and a second
+        drop reaches the caller as a transport failure.
+        """
+
+        credentialed: list[Exception] = []
+
+        async def digest(auth: dict[str, str]) -> str:
+            distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
+            return distribution["Descriptor"]["digest"]
+
+        async def ask() -> str:
+            credentialed.clear()
+            if auth_config:
+                try:
+                    return await digest(auth_config)
+                except Exception as exc:
+                    if is_rental_docker_transport_error(exc):
+                        raise
+                    credentialed.append(exc)
+            try:
+                return await digest({})
+            except Exception as anonymous:
+                # a connection lost on the anonymous ask is the host's fault whatever the credentialed ask got
+                if not credentialed or is_rental_docker_transport_error(anonymous):
+                    raise
+            # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
+            raise credentialed[0]
+
+        async def attempt() -> str:
+            try:
+                return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                # the fallback ran out of time: what the registry said to this rent's credentials still names the cause
+                if credentialed:
+                    raise credentialed[0] from None
+                raise
+
         try:
-            local_image = await _in_docker_thread(self._api_client.inspect_image, image)
-            distribution = await asyncio.wait_for(
-                _in_docker_thread(
-                    self._api_client.inspect_distribution, image, auth_config=auth_config
-                ),
-                timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS,
-            )
+            # the deadline bounds each attempt, never the re-open between them: a cut re-open would read as the registry's
+            return await self._retry_once_on_transport_drop(operation="registry digest", attempt=attempt)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
             ) from exc
-        remote_digest = distribution["Descriptor"]["digest"]
-        return any(
-            repo_digest.endswith(f"@{remote_digest}")
-            for repo_digest in local_image.get("RepoDigests") or ()
-        )
 
     async def run_container(self, spec: ContainerRunSpec) -> str | None:
         """Creates and starts the container; returns its ID (None if Docker gave none).
@@ -716,7 +837,8 @@ class RentalDockerSdkClient:
 
     async def _run_container_once(self, spec: ContainerRunSpec, *, adopt_existing: bool) -> str | None:
         try:
-            return await _in_docker_thread(self._run_container_sync, spec, adopt_existing=adopt_existing)
+            in_thread = _in_docker_thread if spec.keep_layer is None else _in_own_thread
+            return await in_thread(self._run_container_sync, spec, adopt_existing=adopt_existing)
         except (RentalDockerOperationError, ContainerCreateRefused):
             raise
         except Exception as exc:
@@ -810,26 +932,43 @@ class RentalDockerSdkClient:
         `host_networks` (the host's IPv4 routes) allows a /28 of its own when Docker's pools are used up."""
         return await _in_docker_thread(self._ensure_rental_network_sync, name, host_networks)
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
-        # starting a running container answers 304, so a second start after a drop is safe
+    async def start(
+        self,
+        *,
+        container_name: str,
+        network: str | None = None,
+        network_id: str | None = None,
+        timeout: int | None = None,
+    ) -> None:
+        # starting a running container answers 304, so a second start after a drop is safe; ``timeout`` is for both
         if network:
             await _in_docker_thread(
                 self._move_stopped_container_to_network_sync, container_name, network, network_id
             )
+        if timeout is None:
+            attempt = partial(self._call_api, container_name, operation_label="start", api_method=self._api_client.start)
+        else:
+            attempt = partial(self._start_within, container_name, timeout, time.monotonic() + timeout)
         try:
-            await self._retry_once_on_transport_drop(
-                operation="start",
-                attempt=lambda: self._call_api(
-                    container_name,
-                    operation_label="start",
-                    api_method=self._api_client.start,
-                ),
-            )
+            await self._retry_once_on_transport_drop(operation="start", attempt=attempt)
         except RentalDockerOperationError:
             if network and network != RENTAL_NETWORK_NAME:
                 # the bridge removed between the move and the start: the same refusal, the host's
                 await _in_docker_thread(self._guarded_pod_network_sync, network, network_id)
             raise
+
+    async def _start_within(self, container_name: str, timeout: int, ends_at: float) -> None:
+        def start() -> None:
+            with self._request_timeout(max(1, round(ends_at - time.monotonic()))):
+                self._api_client.start(container_name)
+
+        try:
+            return await self._call_api(operation_label="start", api_method=start, in_thread=_in_own_thread)
+        except RentalDockerOperationError as exc:
+            if not any(isinstance(item, requests.exceptions.ReadTimeout) for item in _iter_exception_chain(exc)):
+                raise
+        # outside the handler: with the read timeout in its chain it would count as a drop and be retried
+        raise RentalDockerStartTimedOut(f"Docker did not answer the start within {timeout} s")
 
     async def stop(self, *, container_name: str, stop_grace_seconds: int | None = None) -> None:
         # stop_grace_seconds is the SIGTERM grace window: dockerd waits this many seconds for
@@ -1114,9 +1253,11 @@ class RentalDockerSdkClient:
         if close is not None:
             await _in_docker_thread(close)
 
-    async def _call_api(self, *args, operation_label: str, api_method, **kwargs) -> None:
+    async def _call_api(
+        self, *args, operation_label: str, api_method, in_thread=_in_docker_thread, **kwargs
+    ) -> None:
         try:
-            await _in_docker_thread(api_method, *args, **kwargs)
+            await in_thread(api_method, *args, **kwargs)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message(f"Docker SDK {operation_label} failed", exc)
@@ -1259,23 +1400,30 @@ class RentalDockerSdkClient:
             # runs below, once a container exists for the caller's removal by name to find.
             if spec.before_create is not None and not adopt_existing:
                 spec.before_create()
+            config = dict(
+                image=spec.image,
+                command=list(spec.command) or None,
+                detach=True,
+                ports=_container_ports(spec.ports) or None,
+                environment=spec.environment or None,
+                volumes=_container_volumes(spec.volumes) or None,
+                entrypoint=spec.entrypoint or None,
+                host_config=host_config,
+                labels={
+                    **spec.labels,
+                    **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
+                    # with the create token: an image LABEL of this key cannot hold it, so the check tells ours apart
+                    **({RENTAL_MEMORY_GB_LABEL: f"{spec.memory_gb}:{spec.create_token}"} if spec.memory_gb else {}),
+                    RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
+                },
+            )
             try:
-                created = self._api_client.create_container(
-                    image=spec.image,
-                    command=list(spec.command) or None,
-                    detach=True,
-                    ports=_container_ports(spec.ports) or None,
-                    environment=spec.environment or None,
-                    volumes=_container_volumes(spec.volumes) or None,
-                    name=spec.name,
-                    entrypoint=spec.entrypoint or None,
-                    host_config=host_config,
-                    labels={
-                        **spec.labels,
-                        **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
-                    }
-                    or None,
-                )
+                if spec.keep_layer is not None:
+                    created = spec.keep_layer.create(
+                        self._api_client.api_version, self._api_client.create_container_config(**config)
+                    )
+                else:
+                    created = self._api_client.create_container(name=spec.name, **config)
             except Exception:
                 if spec.network and spec.network != RENTAL_NETWORK_NAME:
                     # the bridge removed between the check above and the create: the same refusal, the host's
@@ -1299,7 +1447,10 @@ class RentalDockerSdkClient:
             if spec.before_start_call is not None:
                 spec.before_start_call()
             try:
-                self._api_client.start(container_id or spec.name)
+                if spec.keep_layer is not None:
+                    spec.keep_layer.start()
+                else:
+                    self._api_client.start(container_id or spec.name)
             except Exception:
                 if spec.network and spec.network != RENTAL_NETWORK_NAME:
                     self._guarded_pod_network_sync(spec.network, spec.network_id)
@@ -1332,6 +1483,12 @@ class RentalDockerSdkClient:
             raise ContainerNameTakenOnRetry(
                 "Docker SDK run container refused after a transport retry: a container named "
                 f"{spec.name} already exists on network {mode!r}, not the guarded {spec.network_id!r}"
+            )
+        labels = (config.get("Labels") if isinstance(config, dict) else None) or {}
+        if existing_image == spec.image and labels.get(RENTAL_CREATE_TOKEN_LABEL) != spec.create_token:
+            raise ContainerNameHeldByOtherCreate(
+                "Docker SDK run container refused after a transport retry: a container named "
+                f"{spec.name} already exists, but this create did not make it"
             )
         if existing_image == spec.image:
             existing_id = info.get("Id")
@@ -1535,6 +1692,16 @@ class RentalDockerSdkClient:
     ) -> None:
         if adopt_existing and self._adopt_volume_by_name_sync(volume_name, driver):
             return
+        with self._request_timeout(timeout):
+            self._api_client.create_volume(
+                name=volume_name,
+                driver=driver,
+                driver_opts=driver_opts,
+                labels=labels,
+            )
+
+    @contextmanager
+    def _request_timeout(self, timeout: int | None) -> Iterator[None]:
         original_timeout = getattr(self._api_client, "timeout", None)
         should_override_timeout = timeout is not None and hasattr(
             self._api_client,
@@ -1543,12 +1710,7 @@ class RentalDockerSdkClient:
         if should_override_timeout:
             self._api_client.timeout = None if timeout == 0 else timeout
         try:
-            self._api_client.create_volume(
-                name=volume_name,
-                driver=driver,
-                driver_opts=driver_opts,
-                labels=labels,
-            )
+            yield
         finally:
             if should_override_timeout:
                 self._api_client.timeout = original_timeout
@@ -1697,6 +1859,8 @@ class RentalDockerSdkClientFactory:
             try:
                 try:
                     api_client = await create()
+                except HostDockerUnresponsive:
+                    raise
                 except Exception as exc:
                     # the client asks the daemon for its version: a drop there costs one more
                     # connect (nothing on the host has changed yet), never a third
@@ -1715,6 +1879,8 @@ class RentalDockerSdkClientFactory:
                         )
                     )
                     api_client = await create()
+            except HostDockerUnresponsive:
+                raise
             except Exception as exc:
                 raise RentalDockerConnectionError(
                     _wrap_error_message("Docker SDK client construction failed", exc)
@@ -1917,7 +2083,7 @@ def build_environment_exec_spec(
         return None
     return ContainerExecSpec(
         container_name=container_name,
-        argv=("sh", "-c", "cat >> /etc/environment"),
+        argv=("sh", "-c", ENVIRONMENT_SCRIPT),
         stdin="".join(f"{line}\n" for line in env_lines),
     )
 
@@ -1979,12 +2145,35 @@ def _create_docker_api_client_with_rental_ssh_adapter(
             # same errors as before (paramiko's own auth/connect failure), just outside the lock
             adapter.connect_deferred()
         if resolve_version:
-            api_client._version = api_client._retrieve_server_version()
+            try:
+                api_client._version = api_client._retrieve_server_version()
+            except Exception as exc:
+                if isinstance(adapter, adapter_class) and _daemon_gave_no_answer(adapter, exc):
+                    raise HostDockerUnresponsive(
+                        f"the host's Docker daemon did not answer its version request: {_error_text(exc)}"
+                    ) from exc
+                raise
     except BaseException:
         with suppress(Exception):
             api_client.close()
         raise
     return api_client
+
+
+def _daemon_gave_no_answer(adapter, exc: BaseException) -> bool:
+    # the SSH session is still up and the failure is not the channel's: the request reached
+    # `docker system dial-stdio` and dockerd did not answer it within the client's timeout, or is down
+    import paramiko
+
+    transport = adapter.ssh_client.get_transport() if adapter.ssh_client else None
+    return (
+        transport is not None
+        and transport.is_active()
+        and not any(
+            isinstance(item, (paramiko.SSHException, RentalDockerTransportDropped))
+            for item in _iter_exception_chain(exc)
+        )
+    )
 
 
 # The Docker SDK SSH session idles through a long build, so it needs a keepalive.
@@ -2169,19 +2358,22 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _mounts(spec.driver_volumes, spec.cached_model),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
+        "security_opt": [f"seccomp={spec.seccomp_profile}"] if spec.seccomp_profile else None,
         "sysctls": spec.sysctls or None,
         "ulimits": _ulimits(spec.ulimits),
         "devices": _devices(spec.devices),
         "device_requests": _device_requests(spec.device_requests),
         "nano_cpus": spec.cpu_count * 1_000_000_000 if spec.cpu_count else None,
         "mem_limit": f"{spec.memory_gb}g" if spec.memory_gb else None,
-        # Docker refuses --memory-swap without --memory
+        # Docker refuses --memory-swap without --memory. The byte on top: at exactly 0 swap, runc and sysbox-runc leave
+        # MemorySwapMax off the systemd unit, so a daemon-reload on the host lifts the limit
+        # (opencontainers/cgroups#74); 1 byte is kept on the unit and the kernel rounds it down to 0.
         "memswap_limit": (
-            f"{spec.memory_swap_gb}g" if spec.memory_gb and spec.memory_swap_gb else None
+            spec.memory_swap_gb * 1024**3 + 1 if spec.memory_gb and spec.memory_swap_gb else None
         ),
         "oom_score_adj": spec.oom_score_adj,
         "pids_limit": spec.pids_limit if spec.pids_limit else None,
@@ -2234,10 +2426,16 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
     return networks
 
 
-def _require_icc_off(name: str, network: dict) -> None:
+def rental_network_isolated(network: dict) -> bool:
+    """A Docker network inspect the rental create runs pods on; RentalNetworkCheck lists a node by the same rule."""
     options = network.get("Options") or {}
-    if network.get("Driver") == "bridge" and options.get(RENTAL_NETWORK_ICC_OPTION) == "false":
+    return network.get("Driver") == "bridge" and options.get(RENTAL_NETWORK_ICC_OPTION) == "false"
+
+
+def _require_icc_off(name: str, network: dict) -> None:
+    if rental_network_isolated(network):
         return
+    options = network.get("Options") or {}
     raise RentalDockerOperationError(
         f"Docker network {name} exists on the executor but is not a bridge with "
         f"{RENTAL_NETWORK_ICC_OPTION}=false (driver={network.get('Driver')!r}, options={options!r}); "
@@ -2277,14 +2475,17 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
+def _mounts(volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]) -> list | None:
+    if not volumes and not files:
         return None
     from docker.types import DriverConfig, Mount
 
     return [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
         for volume in volumes
+    ] + [
+        Mount(target=file.target, source=file.source, read_only=True, no_copy=True, subpath=file.subpath)
+        for file in files
     ]
 
 
@@ -2442,21 +2643,43 @@ def _raise_pull_event_error(event) -> None:
 _LAYER_DONE_STATUSES = ("Pull complete", "Already exists")
 
 
+_LAYER_STATUSES = (
+    "Pulling fs layer", "Waiting", "Downloading", "Verifying Checksum", "Download complete", "Extracting",
+    *_LAYER_DONE_STATUSES,
+)
+
+
 def _track_pull_progress(progress: dict[str, list], event) -> None:
+    """Per layer: [bytes downloaded, done, bytes extracted, steps, last status, last non-byte counter]. A step is
+    work advancing in a unit other than bytes: the layer moving to a new status, or a non-byte counter growing."""
     if not isinstance(event, dict) or not event.get("id"):
         return
     status = str(event.get("status") or "")
-    if status in ("Pulling fs layer", "Waiting"):
-        progress.setdefault(event["id"], [0, False])
-    elif status == "Downloading":
-        current = (event.get("progressDetail") or {}).get("current")
-        if isinstance(current, int):
-            progress.setdefault(event["id"], [0, False])[0] = current
-    elif status == "Extracting":
+    # "Pulling from <repo>" carries the tag as its id, not a layer
+    if status not in _LAYER_STATUSES:
+        return
+    layer = progress.setdefault(event["id"], [0, False, 0, 0, None, 0])
+    if status != layer[4]:
+        layer[3] += 1
+        layer[4] = status
+    detail = event.get("progressDetail") or {}
+    current = detail.get("current")
+    if not isinstance(current, int):
+        current = None
+    if current is not None and detail.get("units") not in (None, "", "B", "bytes"):
+        # containerd image store: Extracting counts elapsed seconds ("units": "s"), which are not bytes
+        if current > layer[5]:
+            layer[3] += 1
+            layer[5] = current
+    elif status == "Downloading" and current is not None:
+        layer[0] = current
+    elif status == "Extracting" and current is not None:
+        layer[2] = current
+    if status == "Extracting":
         # a cached blob can still need unpacking: Already exists -> Extracting -> Pull complete
-        progress.setdefault(event["id"], [0, False])[1] = False
+        layer[1] = False
     elif status in _LAYER_DONE_STATUSES:
-        progress.setdefault(event["id"], [0, False])[1] = True
+        layer[1] = True
 
 
 def pull_progress_text(progress: dict[str, list] | None) -> str | None:
@@ -2464,9 +2687,15 @@ def pull_progress_text(progress: dict[str, list] | None) -> str | None:
     if not progress:
         return None
     layers = list(progress.values())
-    done = sum(1 for _, finished in layers if finished)
-    downloaded_gb = sum(nbytes for nbytes, _ in layers) / 1e9
+    done = sum(1 for layer in layers if layer[1])
+    downloaded_gb = sum(layer[0] for layer in layers) / 1e9
     return f"{done} of {len(layers)} layers done, {downloaded_gb:.1f} GB downloaded"
+
+
+def _pull_moved(progress: dict[str, list]) -> tuple[int, int]:
+    """(bytes downloaded plus bytes extracted, steps): what the stall check compares across a window. Byte counters
+    sum only byte counters of their own layer and phase; every other advance is a step."""
+    return sum(layer[0] + layer[2] for layer in progress.values()), sum(layer[3] for layer in progress.values())
 
 
 def _with_default_tag(driver: str) -> str:

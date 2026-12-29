@@ -65,7 +65,7 @@ def rest_miner_service(mocker, wallet, monkeypatch, miner_task_result):
                 ).model_dump(mode="json")
             return 200, {"message_type": "SSHKeyRemoved"}
 
-        service._make_rest_request = _make_rest_request
+        service.rest.request = _make_rest_request
 
     service.miner_returns = miner_returns
     return service

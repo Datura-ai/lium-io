@@ -2,7 +2,8 @@
 
 Run from anywhere inside the repository: `python lium_protocol/scripts/release.py`. It takes the highest bump
 among `lium_protocol/changes/*.md` (first line `minor` or `major`), writes the new version to every file that
-carries it, adds one line to the README's version list and deletes the fragments. Commit the result as the
+carries it, adds one line to the README's version list, deletes the fragments and empties
+neurons/validators/unreleased_protocol_changes. Commit the result as the
 release PR; tag the merge commit `lium-protocol-v<version>`.
 """
 
@@ -27,6 +28,8 @@ VERSION_FILES = {
 SNAPSHOT_DIR = "lium_protocol/lium_protocol/snapshots"
 SNAPSHOT_PATTERN = r'^  "protocol_version": "([^"]+)",$'
 CHANGES = "lium_protocol/changes"
+# the validator image build's copy of the fragment names: its prod build refuses while one is listed
+UNRELEASED = "neurons/validators/unreleased_protocol_changes"
 
 
 class Fragment(NamedTuple):
@@ -98,6 +101,7 @@ def release_and_return_new_version(root: Path) -> str:
 
     for path in fragments:
         path.unlink()
+    (root / UNRELEASED).write_text("")
     return new
 
 
