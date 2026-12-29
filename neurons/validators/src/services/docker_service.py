@@ -13099,7 +13099,7 @@ class DockerService:
             async with asyncio.timeout(15):  # the delete waits for this
                 try:
                     _kept_pulls[executor_key(payload)] = payload.docker_image
-                    log = executor_payload.KEPT_PULL_LOG
+                    log = executor_payload.KEPT_PULL_LOG + secrets.token_hex(4)
                     pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
                     # it has joined once it lists the layers; it is gone when a speed check runs
                     await ssh_client.run(
@@ -14208,6 +14208,12 @@ class DockerService:
                 )
                 prev_timestamp = now_ms()
 
+                own_pull = None if is_custom_build else payload.docker_image
+                if not image_present and _kept_pulls.pop(executor_key(payload), own_pull) != own_pull:
+                    # a download nobody waits for must not slow this pull or build
+                    with contextlib.suppress(Exception):
+                        await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=10)
+
                 # When `dockerfile_content` is set, build the image on the executor
                 # instead of pulling. Otherwise pull the requested image through the
                 # rental Docker SDK client.
@@ -14271,10 +14277,6 @@ class DockerService:
                         )
                         prev_timestamp = now_ms()
                     else:
-                        if _kept_pulls.pop(executor_key(payload), payload.docker_image) != payload.docker_image:
-                            # a download nobody waits for must not slow this one
-                            with contextlib.suppress(Exception):
-                                await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=10)
                         await self.stream_log(
                             f"Pulling docker image {payload.docker_image}",
                             "success",

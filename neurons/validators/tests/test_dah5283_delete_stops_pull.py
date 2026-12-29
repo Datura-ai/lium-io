@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import time
 from types import SimpleNamespace
@@ -89,7 +90,9 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
 
     assert [f"/usr/bin/docker pull {payload.docker_image} & p=$!; while" in c for c in commands[:joins]] == [True] * joins
     # DAH-8833 review: nothing slow comes before ours leaves, so a speed check never samples beside it
-    after = [f"rm -f {KEPT_PULL_LOG}", "disk read"] + [END_KEPT_PULL] * disk_low
+    logs = set(re.findall(rf"{re.escape(KEPT_PULL_LOG)}\w+", " ".join(commands)))
+    assert len(logs) == joins
+    after = [f"rm -f {''.join(logs)}", "disk read"] + [END_KEPT_PULL] * disk_low
     assert commands[joins:] == ["ours left"] + after * joins
 
     _patch_happy(svc, monkeypatch, ssh_client)
@@ -99,6 +102,15 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
         start = _payload(executor_id=payload.executor_id, docker_image=image)
         assert not isinstance(await _run(svc, start), FailedContainerRequest)
         assert any("pkill -f" in c and "docker pull" in c for c in commands) == ended
+
+    await svc._leave_pull(ssh_client, docker, payload)
+    assert logs.isdisjoint(re.findall(rf"{re.escape(KEPT_PULL_LOG)}\w+", " ".join(commands)))  # each has its own log
+    commands.clear()
+    # a custom build pulls its own base image, whatever image its request names
+    build = AsyncMock(side_effect=lambda **_: commands.append("build") or (False, "docker_build", ""))
+    monkeypatch.setattr(svc, "_custom_build_image", build)
+    await _run(svc, _payload(executor_id=payload.executor_id, dockerfile_content="FROM alpine\n"))
+    assert (END_KEPT_PULL in commands[: commands.index("build")]) == joins
 
 
 @pytest.mark.parametrize(
@@ -165,19 +177,21 @@ def test_a_speed_check_samples_only_once_the_kept_download_has_ended(tmp_path):
         pull.kill()
 
     # the check starts while the deleted pod's own pull has not left yet: no kept download to see, it waits all the same
-    log = tmp_path / "lium-kept-pull.log"
-    log.touch()
+    logs = [tmp_path / f"lium-kept-pull.{n}" for n in "ab"]
+    for log in logs:
+        log.touch()
     check = subprocess.Popen(["sh", "-c", END_KEPT_PULL.replace("/tmp/", f"{tmp_path}/")])
-    time.sleep(0.6)
-    assert check.poll() is None
-    log.unlink()
+    for log in logs:
+        time.sleep(0.6)
+        assert check.poll() is None
+        log.unlink()
     assert check.wait(timeout=3) == 0
 
 
 @pytest.mark.asyncio
 async def test_a_speed_check_measures_nothing_while_the_deleted_pods_pull_outlasts_its_wait(tmp_path, monkeypatch):
     """DAH-8833 review: after 5 s the check removed the handoff's log itself and sampled beside the pod's own pull."""
-    log = tmp_path / "lium-kept-pull.log"
+    log = tmp_path / "lium-kept-pull.a"
     log.touch()
     check = END_KEPT_PULL.replace("/tmp/", f"{tmp_path}/").replace("sleep 0.2", "sleep 0.01") + "echo sampled"
 
@@ -197,7 +211,20 @@ async def test_a_speed_check_measures_nothing_while_the_deleted_pods_pull_outlas
     assert await verifyx.validate_verifyx_and_process_job(None, None, {}, {}, run_dir=".vx") is None
     assert await run() == SSHCapture(stdout="", stderr="", exit_status=PULL_NOT_ENDED)
 
-    os.utime(log, (time.time() - 17 * 60,) * 2)  # a handoff that broke off holds no check for good
+    # a handoff that broke off 17 minutes ago: its log goes, but only once no SDK connection of that age is left
+    os.utime(log, (time.time() - 17 * 60,) * 2)
+    check = check.replace("-O 900", "-O 0")  # the test's connection has just started
+    sdk = subprocess.Popen(
+        ["bash", "-c", 'exec -a "docker system dial-stdio" cat'], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    try:
+        sdk.stdin.write(b"up\n")
+        sdk.stdin.flush()
+        assert sdk.stdout.readline() == b"up\n"
+        assert (await run()).exit_status == PULL_NOT_ENDED
+    finally:
+        sdk.kill()
+        sdk.wait()
     assert (await run()).stdout == "sampled\n"
 
 

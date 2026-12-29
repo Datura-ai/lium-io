@@ -43,16 +43,19 @@ SAME_MOUNT_NS = '--ns "$$" --nslist mnt'
 
 # DAH-8833: a renter's pod deleted mid-pull leaves its download running this long (DockerService._leave_pull)
 KEPT_PULL = "timeout -k 3 900 /usr/bin/docker pull"
-# its log; _leave_pull removes it once the deleted pod's own pull has ended, so while it exists that one may still run
-KEPT_PULL_LOG = "/tmp/lium-kept-pull.log"
-# exit status of a speed check that found one of the two still there after the wait: it has measured nothing
+# its log, one per handoff (a suffix follows); _leave_pull removes it once the deleted pod's own pull has ended, so while
+# it exists that one may still run
+KEPT_PULL_LOG = "/tmp/lium-kept-pull."
+# exit status of a speed check that found one of them still there after the wait: it has measured nothing
 PULL_NOT_ENDED = 75
-# Ends it and waits until both are gone (5 s at most; its -k kills it after 3), else exits. Every speed check runs this
+# Ends it and waits until all are gone (5 s at most; its -k kills it after 3), else exits. Every speed check runs this
 # before it samples: the download's own look for a check comes only once a second. A log older than 15 minutes is from
-# a handoff that broke off: by then the create has closed that pull's connection, or TCP has given up on it.
+# a handoff that broke off; it goes once pgrep finds no SDK connection of that age on the node (exit 1, not an error).
+# [o]: the executor takes a command line with that word in it for a rental's (DOCKER_OVER_SSH_MARKER).
 END_KEPT_PULL = (
-    f"find {KEPT_PULL_LOG} -mmin +15 -delete 2>/dev/null; i=0; "
-    f"while pkill -f {SAME_MOUNT_NS} -- '^{KEPT_PULL}' || [ -e {KEPT_PULL_LOG} ]; do "
+    f"pgrep -O 900 -f {SAME_MOUNT_NS} -- '^docker system dial-stdi[o]' >/dev/null; "
+    f"[ $? -ne 1 ] || find {KEPT_PULL_LOG}* -mmin +15 -delete 2>/dev/null; i=0; "
+    f"while pkill -f {SAME_MOUNT_NS} -- '^{KEPT_PULL}' || ls {KEPT_PULL_LOG}* >/dev/null 2>&1; do "
     f"i=$((i+1)); [ $i -le 25 ] || exit {PULL_NOT_ENDED}; sleep 0.2; done; "
 )
 
