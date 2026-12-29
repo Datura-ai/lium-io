@@ -1574,6 +1574,8 @@ async def _restore_missing_volume_mount(
             # by the id the pod was read as, when it has one: a container that takes the name meanwhile is not probed
             if not await recovery.encrypted_volume_mount_missing(ctx.ssh, container_id or container_name, local_volume_path):
                 return True
+            if not local_volume_path:  # one lost answer of the backend must not cost the pod a stop until the next cycle
+                local_volume_path = await _plaintext_volume_path(ctx, pod_id)
             async with _no_create_in_flight(ctx, pod_id, pod_status) as clear:
                 if not clear:
                     return True

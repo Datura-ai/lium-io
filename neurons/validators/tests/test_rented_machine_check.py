@@ -1486,6 +1486,24 @@ async def test_tenant_enforcement_remounts_a_running_pods_missing_encrypted_volu
         docker.restore_volume_mount_of_running_container.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_tenant_enforcement_asks_for_the_volume_path_again_after_a_lost_answer(context_factory):
+    ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
+    docker = AsyncMock()
+    docker.encrypted_volume_mount_missing.return_value = True
+    backend = DummyBackendClient(active=True, local_volume_path="/workspace")
+    answer = backend.get_pod_rental_active
+    backend.get_pod_rental_active = AsyncMock(side_effect=[None, await answer("pod-1")])
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    ctx = build_recovery_context(context_factory, ssh, docker, backend=backend, redis=_recovery_redis(lock, {}))
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is True, result.event
+    kwargs = docker.restore_volume_mount_of_running_container.await_args.kwargs
+    assert kwargs["local_volume_path"] == "/workspace"
+
+
 @pytest.mark.parametrize("probe_fits", [False, True])
 @pytest.mark.asyncio
 async def test_tenant_enforcement_mount_probe_comes_out_of_the_cycle_budget(context_factory, monkeypatch, probe_fits):
