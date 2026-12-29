@@ -2350,12 +2350,13 @@ def test_backup_keeps_its_snapshot_during_lock_cleanup(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize("listing", [
-    "saved", "saved-after-expiry", "saved-then-stalled", "saved-then-failed", "cut-off", "not-saved", "refused", "stalled",
+    "saved", "saved-after-expiry", "saved-not-renewed", "saved-then-stalled", "saved-then-failed",
+    "cut-off", "not-saved", "refused", "stalled",
 ])
 def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
     monkeypatch: pytest.MonkeyPatch, listing: str
 ) -> None:
-    session = _RenewalSession()
+    session = _RenewalSession(410 if listing == "saved-not-renewed" else 200)
     operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
     reporter = StorageEventReporter(
         OPERATION_ID,
@@ -2380,12 +2381,13 @@ def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
     saved = [{"id": SNAPSHOT_ID, "summary": {"files_new": 3, "total_files_processed": 7, "total_bytes_processed": 9}}]
     answers = {
         "saved": ["echo", json.dumps(saved)],
+        # with an expired session restic 0.19.1 retries for minutes and prints only "Stat: 400 Bad Request"
         "saved-after-expiry": [
-            "sh", "-c", 'if [ "$AWS_SESSION_TOKEN" = token-1 ]; then echo "$0"; else echo "$1" >&2; exec sleep 20; fi',
-            json.dumps(saved), EXPIRED_LINE,
+            "sh", "-c", '[ "$AWS_SESSION_TOKEN" = token-1 ] || exec sleep 20; echo "$0"', json.dumps(saved),
         ],
+        "saved-not-renewed": ["echo", json.dumps(saved)],
         "saved-then-stalled": ["sh", "-c", 'echo "$0"; exec sleep 20', json.dumps(saved)],
-        "saved-then-failed": ["sh", "-c", 'echo "$0"; echo "$1" >&2; exit 1', json.dumps(saved), EXPIRED_LINE],
+        "saved-then-failed": ["sh", "-c", 'echo "$0"; exit 1', json.dumps(saved)],
         "cut-off": ["sh", "-c", 'printf %s "$0"; exec sleep 20', json.dumps(saved)[:-5]],
         "not-saved": ["echo", "[]"],
         "refused": ["false"],
@@ -2410,8 +2412,7 @@ def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
         events.diagnostic(str(error.value))
         events.result(ResticResult("FAILED", None, None, 1))
         assert session.puts[-1]["json"]["error_message"] == str(error.value)  # not restic's shutdown error
-    assert len(session.posts) == (1 if listing == "saved-after-expiry" else 0)
-    assert all(0 < post["timeout"] < 1.5 for post in session.posts)
+    assert [0 < post["timeout"] <= 0.75 for post in session.posts] == [True]  # leaves half the time to the lookup
     assert asked[1:] == [["snapshots", "--json", "--tag", f"lium-operation:{OPERATION_ID}"]]  # after the backup itself
 
 
