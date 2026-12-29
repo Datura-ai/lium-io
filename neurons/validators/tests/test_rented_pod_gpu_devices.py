@@ -171,6 +171,40 @@ async def test_a_card_lost_later_counts_from_the_read_that_showed_it_while_repor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost_together", [False, True])
+async def test_a_card_back_after_an_unanswered_report_ends_its_loss_at_the_read_that_shows_it(
+    context_factory, lost_together
+):
+    services = _services(None if lost_together else NOTIFIED)
+    for _ in range(2):
+        await _split_cycle(context_factory, services, FakeSSH(NONE_LEFT if lost_together else SHORT), ECC)
+    services.backend.report_rented_gpu_drop.return_value = None
+    [both] = await _split_cycle(context_factory, services, FakeSSH(NONE_LEFT), ECC)
+    assert both["missing_uuids"] == UUIDS[:2]
+
+    before = datetime.now(UTC).isoformat()
+    [back] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    after = datetime.now(UTC).isoformat()
+    [retry] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+
+    # the backend may have booked `both`: a lower count dated like it would take the second card's credit away
+    for post in (back, retry):
+        assert post["missing_uuids"] == UUIDS[:1] and post["first_seen_at"] == both["first_seen_at"]
+        assert both["observed_at"] < before <= post["observed_at"] == back["observed_at"] <= after
+
+
+@pytest.mark.asyncio
+async def test_a_card_back_before_any_report_of_the_loss_does_not_move_the_start_of_the_other(context_factory):
+    services = _services()
+    await _split_cycle(context_factory, services, FakeSSH(FULL), ECC)
+    before = datetime.now(UTC).isoformat()
+    assert await _split_cycle(context_factory, services, FakeSSH(NONE_LEFT), ECC) == []
+    after = datetime.now(UTC).isoformat()
+    [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    assert loss["missing_uuids"] == UUIDS[:1] and before <= loss["observed_at"] == loss["first_seen_at"] <= after
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status, prior_fault", [("RUNNING", False), ("REBOOT_PENDING", True), ("REBOOT_FAILED", True)])
 async def test_one_short_read_does_not_hide_a_new_fault_while_devices_are_unread(context_factory, status, prior_fault):
     services = _services()
