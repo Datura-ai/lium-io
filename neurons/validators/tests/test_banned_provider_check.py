@@ -92,6 +92,17 @@ async def test_node_of_banned_pool_account_fails(context_factory):
     assert result.updates["is_provider_banned"] is True
 
 
+@pytest.mark.parametrize("owner, banned", [(None, True), ("miner-hotkey", True), ("other-hotkey", False)])
+def test_a_node_ban_applies_under_the_hotkey_the_node_is_listed_under(owner, banned):
+    rented_data = RentedExecutorsResponse(
+        executors={},
+        banned_executor_ids=["executor-123"],
+        executor_owner_hotkeys={"executor-123": owner} if owner else {},
+    )
+
+    assert rented_data.is_provider_banned(miner_hotkey="miner-hotkey", executor_uuid="EXECUTOR-123") is banned
+
+
 def test_response_without_banned_executor_ids_bans_no_node():
     rented_data = RentedExecutorsResponse.model_validate({"executors": {}})
 

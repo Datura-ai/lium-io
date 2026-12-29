@@ -17,7 +17,7 @@ from protocol.vc_protocol.compute_requests import MaintenanceWindow
 
 from ..messages import ProviderMaintenanceMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
-from .rental_owner import rental_of_this_node
+from .rental_owner import listed_under_another_miner, rental_of_this_node
 
 JOB_BATCH_ID_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -34,13 +34,25 @@ def cycle_started_at(job_batch_id: str | None) -> datetime:
         return datetime.now(UTC)
 
 
+def _node_anchoring_every_card(ctx: Context) -> str | None:
+    """The node of this miner whose anchor holds every card listed here (this one, once anchored), else None."""
+    holders = set((ctx.gpu_anchor_holders_seen or {}).values())
+    hotkey, _, executor_id = ((holders.pop() if len(holders) == 1 else None) or "").rpartition(":")
+    return executor_id if hotkey == ctx.miner_hotkey else None
+
+
 def maintenance_window_at_cycle_start(ctx: Context) -> MaintenanceWindow | None:
-    """The executor's maintenance window when it was running at the cycle's snapshot, else None."""
+    """The executor's maintenance window when it was running at the cycle's snapshot, else None. It is read under
+    the reported UUID, unless another miner's node is listed there, and under the node the cards are anchored to."""
     rented_data = ctx.state.rented_data
-    executor_id = str(ctx.executor.uuid)
-    if not rented_data or executor_id not in rented_data.maintenance_executor_ids:
+    if not rented_data:
         return None
-    return rented_data.maintenance_windows_by_executor.get(executor_id)
+    for executor_id in (str(ctx.executor.uuid), _node_anchoring_every_card(ctx)):
+        if executor_id in rented_data.maintenance_executor_ids and not listed_under_another_miner(
+            rented_data, executor_id, ctx.miner_hotkey
+        ):
+            return rented_data.maintenance_windows_by_executor.get(executor_id)
+    return None
 
 
 def maintenance_failure(

@@ -175,3 +175,53 @@ async def test_after_the_window_a_downed_pod_is_pod_not_running_again(context_fa
 
     assert result.event.reason_code == TenantEnforcementMessages.POD_NOT_RUNNING.reason
     assert result.updates["clear_verified_job_info"] is True
+
+
+OTHER_NODE = "executor-456"
+
+
+@pytest.mark.parametrize(
+    "listed, owners, holders, in_window",
+    [
+        (EXECUTOR, {}, None, True),  # no owner sent: as before
+        (EXECUTOR, {EXECUTOR: "miner-hotkey"}, None, True),
+        (EXECUTOR, {EXECUTOR: "other-hotkey"}, None, False),
+        # the cards are anchored to another node of this miner
+        (OTHER_NODE, {OTHER_NODE: "miner-hotkey"}, [f"miner-hotkey:{OTHER_NODE}"] * 2, True),
+        (OTHER_NODE, {}, [f"miner-hotkey:{OTHER_NODE}"] * 2, True),
+        # one card moved over, a free card, another miner's anchor, a record without a hotkey, no read this cycle
+        (OTHER_NODE, {}, [f"miner-hotkey:{OTHER_NODE}", f"miner-hotkey:{EXECUTOR}"], False),
+        (OTHER_NODE, {}, [f"miner-hotkey:{OTHER_NODE}", None], False),
+        (OTHER_NODE, {}, [f"other-hotkey:{OTHER_NODE}"] * 2, False),
+        (OTHER_NODE, {}, [OTHER_NODE] * 2, False),
+        (OTHER_NODE, {}, [None, None], False),
+        (OTHER_NODE, {}, None, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_window_is_read_for_this_miners_node(context_factory, listed, owners, holders, in_window):
+    rented_data = RentedExecutorsResponse(
+        executors={},
+        maintenance_executor_ids=[listed],
+        maintenance_windows_by_executor={listed: WINDOW},
+        executor_owner_hotkeys=owners,
+    )
+    ctx = context_factory(
+        state=build_state(rented_data=rented_data),
+        config=build_context_config(job_batch_id=_batch(START)),
+        miner_hotkey="miner-hotkey",
+    ).model_copy(
+        update={"gpu_anchor_holders_seen": holders and {f"gpu-{i}": holder for i, holder in enumerate(holders)}}
+    )
+
+    result = await ProviderMaintenanceCheck().run(ctx)
+
+    assert result.passed is not in_window
+    assert OTHER_NODE not in str(result.event.what_we_saw)
+
+
+@pytest.mark.parametrize("fast_path", [False, True])
+def test_the_idle_check_runs_after_the_cards_are_read(fast_path):
+    names = [type(chk).__name__ for chk in PipelineFactory.build_checks(fast_path=fast_path)]
+
+    assert names.index("GpuAttestationIdentityCheck") < names.index("ProviderMaintenanceCheck")
