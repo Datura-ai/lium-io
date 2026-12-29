@@ -342,7 +342,7 @@ class Settings(BaseSettings):
     POD_VOLUME_WIPE_BEFORE_STOP_ENABLED: bool = Field(
         env="POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", default=False
     )
-    # A rental container with a memory limit runs with swap off (--memory-swap = --memory) and
+    # A rental container with a memory limit runs with swap off (--memory-swap = --memory plus one byte) and
     # at most RENTAL_CONTAINER_OOM_SCORE_ADJ (docker_service._rental_oom_score_adj), so a host-wide OOM prefers
     # its processes to the executor and a storage helper to both. The
     # memory limit stays the backend's memory_gb. 0 or below would protect the renter over host services, and Docker
@@ -393,13 +393,12 @@ class Settings(BaseSettings):
     FIRST_PASS_VERIFYX_STORAGE_TEST_GB: int = Field(
         env="FIRST_PASS_VERIFYX_STORAGE_TEST_GB", default=1
     )
-    # The shortest VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle
-    # alike. The library sizes each speed-test direction from its transfer at the acceptance floor plus a
-    # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. The package download is not sized: all its
-    # tries share one NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
-    # (DAH-7126). A library without sizing ignores the keys and waits the full time.
+    # The VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle alike. It ends
+    # just after the library's partial reading of a running download: never set it below that, or a slow download
+    # gives no reading (DAH-8879). The package download is not sized: all its tries share one VERIFYX
+    # NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node (DAH-7126).
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(
-        env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45
+        env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=31
     )
     # `GET /version` connect timeout; twice this is its whole budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(
@@ -745,6 +744,12 @@ class Settings(BaseSettings):
     RECLAIMABLE_SECURE_ENFORCE_FROM: AwareDatetime = Field(
         env="RECLAIMABLE_SECURE_ENFORCE_FROM", default=datetime(2026, 12, 26, 12, tzinfo=UTC)
     )
+
+    # GpuProofCheck: once a day per node that is not rented, matrix work and a memory read on every card, logged as
+    # GPU_PROOF_SHADOW. Log only: no score, listing or verdict reads it.
+    GPU_PROOF_SHADOW_ENABLED: bool = Field(env="GPU_PROOF_SHADOW_ENABLED", default=False)
+    # how long a card may take to open what the validator picked; without it the check does not run. Kept out of the repo
+    GPU_PROOF_OPEN_SECONDS: float | None = Field(env="GPU_PROOF_OPEN_SECONDS", default=None)
 
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs

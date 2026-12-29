@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import dataclasses
 import enum
+import hashlib
 import ipaddress
 import json
 import logging
@@ -220,6 +221,8 @@ from services.loopback_plugin_setup import (
 from services.nvidia_devices import (
     COUNTED_HOST_GPU_LIST_CMD,
     build_gpu_docker_config_for_executor,
+    is_missing_gpu_link_error,
+    link_gpus,
     parse_complete_counted_gpu_list,
 )
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
@@ -301,6 +304,10 @@ from services.rental_docker_sdk import (
     build_authorized_keys_exec_spec,
     build_container_command_argv,
     keep_alive_command_for,
+    START_COMMAND_WRAPPER_ENTRYPOINT,
+    START_COMMAND_WRAPPER_ENVIRONMENT,
+    sh_holds_env_names,
+    wrapped_start_argv,
     is_docker_container_not_running_error,
     is_docker_not_found_error,
     is_transport_not_reopened,
@@ -457,6 +464,19 @@ S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 LEGACY_S3FS_PLUGIN_ALIAS = "s3fs"
 
 
+def _start_command_to_wrap(payload, custom_options, image_default_command) -> tuple[str, ...]:
+    """DAH-7429: a customer pod's start command runs under the keep-alive wrapper; sysbox keeps its own init."""
+    if payload.is_sysbox or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+        return ()
+    if not sh_holds_env_names(custom_options.environment or {}):
+        return ()
+    return wrapped_start_argv(
+        custom_options.entrypoint,
+        build_container_command_argv(custom_options.startup_commands),
+        image_default_command,
+    )
+
+
 def _published_ports(
     port_maps: list[tuple[int, int, int]],
     cluster_udp_ports: tuple[int, ...],
@@ -481,6 +501,9 @@ def _published_ports(
 def _s3fs_plugin_is_current(reference: str, plugin_image: str) -> bool:
     # `docker plugin create` records the name without the registry, a pull with it
     return reference.removeprefix("docker.io/") == plugin_image
+
+
+_ATTACHED_VOLUME_READ_TIMEOUT_SECONDS = 10
 
 
 def _s3fs_plugin_alias(volume_name: str) -> str:
@@ -4610,10 +4633,18 @@ async def _run_closing_channel_on_timeout(
     try:
         async with asyncio.timeout(timeout):
             process = await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        # Shield leaves the open running when its caller exits. Close any late answer.
+        opening.add_done_callback(_close_process_opened_late)
+        raise
     except TimeoutError:
         # a cancelled open whose answer comes late leaves its session taken: never cancel it;
         # give it one more timeout to answer and close, else close it whenever it answers
-        done, _ = await asyncio.wait({opening}, timeout=timeout)
+        try:
+            done, _ = await asyncio.wait({opening}, timeout=timeout)
+        except asyncio.CancelledError:
+            opening.add_done_callback(_close_process_opened_late)
+            raise
         if not done:
             opening.add_done_callback(_close_process_opened_late)
             raise ChannelOpenUnanswered(
@@ -4625,6 +4656,10 @@ async def _run_closing_channel_on_timeout(
     try:
         async with asyncio.timeout(timeout):
             return await process.wait()
+    except asyncio.CancelledError:
+        # an abandoned command's open channel keeps the host's only session (MaxSessions=1)
+        process.close()
+        raise
     except TimeoutError:
         await _close_channel_within(process, timeout)
         raise
@@ -5220,6 +5255,12 @@ _RUN_JUPYTER_PATHS = (
 )
 
 
+def _jupyter_url(address: str, port: int, token: str) -> str:
+    """The link to a Jupyter that run_jupyter.sh started: the script serves it under the same path."""
+    path = hashlib.sha256(token.encode()).hexdigest()[:32]
+    return f"http://{address}:{port}/{path}/lab?token={token}"
+
+
 @cache
 def _run_jupyter_script() -> str:
     for path in _RUN_JUPYTER_PATHS:
@@ -5228,6 +5269,18 @@ def _run_jupyter_script() -> str:
         except OSError:
             continue
     raise FileNotFoundError("run_jupyter.sh is not bundled with this validator")
+
+
+@cache
+def pod_seccomp_profile() -> str:
+    """Docker's default seccomp profile plus the two calls `numactl --interleave` and `--membind` need.
+
+    This replaces the daemon's profile. Our copy of moby/profiles seccomp/default.json (tag seccomp/v0.3.0)
+    leaves socketcall off the allow list to preserve Docker 29.4.2's restriction.
+    """
+    profile = json.loads((Path(__file__).resolve().parent / "assets" / "docker_default_seccomp.json").read_text())
+    profile["syscalls"].append({"names": ["get_mempolicy", "set_mempolicy"], "action": "SCMP_ACT_ALLOW"})
+    return json.dumps(profile, separators=(",", ":"))
 
 
 _DIND_STOP_ATTEMPTS = 3
@@ -6306,6 +6359,8 @@ class DockerService:
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
         cached_model: tuple[VolumeFileMount, ...] = (),
+        image_default_command: tuple[tuple[str, ...], tuple[str, ...]] | None = None,
+        image_runs_shell: bool = False,
     ) -> ContainerRunSpec:
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
         # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
@@ -6370,13 +6425,18 @@ class DockerService:
         device_mounts.extend(gpu_devices.device_mounts)
         devices = tuple(device_mounts)
 
+        custom_command = build_container_command_argv(custom_options.startup_commands)
+        # DAH-7429: a customer pod outlives its start command (sysbox keeps its own init as PID 1). The wrapper is a
+        # shell script: an image with no `sh` on its PATH runs its own command, as before
+        start_argv = _start_command_to_wrap(payload, custom_options, image_default_command) if image_runs_shell else ()
+        if start_argv:
+            environment.update(START_COMMAND_WRAPPER_ENVIRONMENT)
+
         return ContainerRunSpec(
             image=payload.docker_image,
             name=container_name,
-            command=(
-                build_container_command_argv(custom_options.startup_commands)
-                or image_command_fallback
-            ),
+            command=start_argv or custom_command or image_command_fallback,
+            init=bool(start_argv),
             environment=environment,
             ports=_published_ports(port_maps, cluster_udp_ports),
             volumes=tuple(volumes),
@@ -6395,6 +6455,9 @@ class DockerService:
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
             cap_add=self._capabilities_for(devices),
+            # Keep the daemon's policy for runc, where we cannot assume Sysbox's user namespace isolation.
+            # Only a pod that takes the whole node gets ours (DAH-9031); whole_host is None from an older backend.
+            seccomp_profile=pod_seccomp_profile() if payload.is_sysbox and payload.whole_host else None,
             # A sysbox pod owns its network namespace, so its root (wg-quick) sets this itself; preset by sysbox-runc
             # it is written through sysbox-fs on every start, and a Docker restart where that path is not up yet
             # fails the pod (OCI create "src_valid_mark: no such file"). runc pods cannot write /proc/sys, so keep it.
@@ -6416,7 +6479,7 @@ class DockerService:
             # Docker's json-file log is unbounded by default and sits outside --storage-opt, so a
             # pod printing to stdout could fill the host disk under the Docker root
             log_opts={"max-size": settings.RENTAL_LOG_MAX_SIZE, "max-file": str(settings.RENTAL_LOG_MAX_FILE)},
-            entrypoint=custom_options.entrypoint,
+            entrypoint=START_COMMAND_WRAPPER_ENTRYPOINT if start_argv else custom_options.entrypoint,
             network=rental_network_for(container_name),
             labels={LIUM_POD_ID_LABEL: payload.pod_id, LIUM_CREATE_COMMAND_LABEL: payload.command_id},
             before_create=lambda: _refuse_filler_during_customer_create(payload),
@@ -11134,6 +11197,28 @@ class DockerService:
             await ssh_client.run(f"/usr/bin/docker volume rm {volume_name}"),
         ]
 
+    async def _attached_s3fs_volume(
+        self, ssh_client: asyncssh.SSHClientConnection, container_name: str
+    ) -> str | None:
+        """The renter's Volume mounted in this container, by the plugin instance that serves it. Best effort."""
+        try:
+            listed = await _run_with_host_timeout(
+                ssh_client,
+                "/usr/bin/docker inspect --format '{{range .Mounts}}{{println .Driver .Name}}{{end}}' "
+                f"{shlex.quote(container_name)}",
+                _ATTACHED_VOLUME_READ_TIMEOUT_SECONDS,
+            )
+        except SshSessionMayStillBeTakenError:
+            raise  # the create stops here, before any host side effect, as after the host reads
+        except Exception as exc:  # noqa: BLE001 — a reboot never fails on an unread answer
+            logger.warning(_m("Attached volume not read", extra=get_extra_info({"error": str(exc)})))
+            return None
+        for line in (listed.stdout or "").splitlines():
+            driver, _, name = line.strip().partition(" ")
+            if name and driver.removesuffix(":latest") == _s3fs_plugin_alias(name):
+                return name
+        return None
+
     async def _remove_host_volumes_of_refused_create(
         self,
         ssh_client: asyncssh.SSHClientConnection,
@@ -13739,6 +13824,16 @@ class DockerService:
                 if local_volume:
                     start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                     connections.push_async_callback(start_lock_ssh.aclose)
+                detached_volume: str | None = None  # read below, once the host reads have left the session
+
+                async def remove_detached_volume() -> None:
+                    # pushed before the swap below, so it runs once the swap removed the old container
+                    if detached_volume and edit_swap is not None and edit_swap.replacement_is_up:
+                        await self._remove_host_volumes_of_refused_create(
+                            ssh_client, default_extra, local_volume=None, external_volume_name=detached_volume
+                        )
+
+                connections.push_async_callback(remove_detached_volume)
                 swap_class = _EditSwap
                 if payload.keep_container_layer:
                     if not local_volume:
@@ -13772,6 +13867,10 @@ class DockerService:
                 except SshSessionMayStillBeTakenError:
                     current_step = host_read_step
                     raise
+                if local_volume and not external_volume_info:
+                    # an edit starts no early probe, so nothing else is on the session here
+                    current_step = "attached_volume_read"
+                    detached_volume = await self._attached_s3fs_volume(ssh_client, self.get_container_name(payload))
 
                 # DAH-2728: cheapest place to notice the delete — the image pull/build below is
                 # where a cancelled create spends its minutes, and nothing is on the host yet.
@@ -14804,6 +14903,9 @@ class DockerService:
                     default_extra=default_extra,
                     host_probe=host_probe,
                     whole_host=payload.whole_host,
+                    # a Default Job runs on one server; a network card's device number can change at a reboot, and
+                    # Docker then refuses to start the job again
+                    rdma=payload.workload_kind != WorkloadKind.FILLER,
                 )
 
                 if payload.cluster_membership is not None:
@@ -14876,13 +14978,13 @@ class DockerService:
                     # the broker cold start (image pull, socket wait) must not read as port-check wait
                     prev_timestamp = now_ms()
                 image_command_fallback: tuple[str, ...] = ()
-                if not build_container_command_argv(custom_options.startup_commands) and not (
-                    custom_options.entrypoint and custom_options.entrypoint.strip()
-                ):
+                image_default_command = None
+                if not (custom_options.entrypoint and custom_options.entrypoint.strip()):
                     try:
-                        image_command_fallback = keep_alive_command_for(
-                            *await docker_client.image_default_command(image=payload.docker_image)
-                        )
+                        # DAH-7429: the start-command wrapper runs the image's Entrypoint, so it is read for a given Cmd too
+                        image_default_command = await docker_client.image_default_command(image=payload.docker_image)
+                        if not build_container_command_argv(custom_options.startup_commands):
+                            image_command_fallback = keep_alive_command_for(*image_default_command)
                     except Exception as exc:
                         logger.warning(
                             _m(
@@ -14961,6 +15063,11 @@ class DockerService:
                     gpu_share=rental_gpu_share,
                     quote_socket=quote_socket,
                     image_command_fallback=image_command_fallback,
+                    image_default_command=image_default_command,
+                    image_runs_shell=(
+                        bool(_start_command_to_wrap(payload, custom_options, image_default_command))
+                        and await docker_client.image_runs_shell(image=payload.docker_image)
+                    ),
                     docker_data_volume_driver=local_volume_driver,
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
@@ -14979,11 +15086,11 @@ class DockerService:
                     run_spec.storage_limit_gb = kept_limit
                 # shortcut: a pod with a variable `sh` cannot hold (`discovery.type`) starts as before, since dash would
                 # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
-                if use_encrypted_volume and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in run_spec.environment):
+                if use_encrypted_volume and sh_holds_env_names(run_spec.environment):
                     start = " ".join((run_spec.entrypoint or "", *run_spec.command))
                     if wait := _start_after_mount(local_volume_path, start):
                         current_step = "encrypted_volume_image_inspect"
-                        entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else (
+                        entrypoint = tuple(shlex.split(run_spec.entrypoint)) if run_spec.entrypoint else (
                             await docker_client.image_default_command(image=payload.docker_image)
                         )[0]
                         run_spec.entrypoint = (*wait, *entrypoint)
@@ -15494,7 +15601,15 @@ class DockerService:
                                     container_name=container_name,
                                     failure="Jupyter setup's docker exec failed",
                                 )
-                                raise
+                                # The pod works without Jupyter, and the renter can install it again on the pod page.
+                                # Not worth keeping: a pod whose image has ended (a crash loop), and one that nobody
+                                # could reach: no SSH (no key, or the bootstrap above failed) and no command of its own.
+                                if (
+                                    (not payload.user_public_keys or soft_failed_step)
+                                    and not (custom_options and (custom_options.startup_commands or "").strip())
+                                ) or await _image_exited(jupyter_exc, docker_client, container_name=container_name):
+                                    raise
+                                jupyter_token = None
                             # run_jupyter's last exec does not check its exit status: a kill mid-exec
                             # returns normally, so read the State here too.
                             await _raise_if_killed_after_exec(
@@ -15502,7 +15617,13 @@ class DockerService:
                                 container_name=container_name,
                                 failure="Jupyter setup's docker exec ended",
                             )
-                        jupyter_url = f"http://{executor_info.address}:{jupyter_port_map[1]}/lab?token={jupyter_token}"
+                        if jupyter_token:
+                            if image_managed_jupyter:  # the image's start.sh serves Jupyter at the root path
+                                jupyter_url = (
+                                    f"http://{executor_info.address}:{jupyter_port_map[1]}/lab?token={jupyter_token}"
+                                )
+                            else:
+                                jupyter_url = _jupyter_url(executor_info.address, jupyter_port_map[1], jupyter_token)
 
                     # Add profiler for ssh service installation (covers key
                     # injection + bootstrap + jupyter since the running check)
@@ -16425,15 +16546,15 @@ class DockerService:
                 except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
-                stale_mount_error: Exception | None = None
+                start_error: Exception | None = None
                 try:
                     # inside the cleanup: the SDK call runs in a thread, so a cancel can land after Docker started the pod
                     try:
                         await _start()
                     except Exception as exc:
-                        if not _is_stale_vloopback_mountpoint_error(str(exc)):
+                        if not _is_stale_vloopback_mountpoint_error(str(exc)) and not is_missing_gpu_link_error(str(exc)):
                             raise
-                        stale_mount_error = exc
+                        start_error = exc
                     async with node_ssh_connect(
                         host=executor_info.address,
                         port=executor_info.ssh_port,
@@ -16441,14 +16562,15 @@ class DockerService:
                         client_keys=[pkey],
                         known_hosts=known_hosts_policy,
                     ) as ssh_client:
-                        if stale_mount_error is not None:
+                        if start_error is not None:
                             # a GPU reset's restart of a stopped pod hit "file exists" and left the pod down
                             # (5 Nov): the same repair as the edit undo, rmdir only an empty, unmounted
-                            # mountpoint, then start once more
+                            # mountpoint, then start once more. A reboot leaves both: the mountpoint and no GPU links
                             if not await self._repair_stale_mountpoint_of_container_volume(
                                 ssh_client, container_id, default_extra
-                            ):
-                                raise stale_mount_error
+                            ) and not is_missing_gpu_link_error(str(start_error)):
+                                raise start_error
+                            await link_gpus(ssh_client)
                             await _start()
                         await self._restore_mount_and_sshd_after_start(
                             docker_client=docker_client,
@@ -17170,8 +17292,13 @@ class DockerService:
         # so it opens recovery too; the start below clears the cgroup and tries once more.
         orphaned_task_id = _orphaned_task_id(container_error or "")
         stale_cgroup = _is_stale_container_cgroup_error(container_error or "")
+        # a reboot removes the links the pod's GPUs are attached by; the start below makes them again
+        missing_gpu_link = is_missing_gpu_link_error(container_error or "")
         if not container_error or not (
-            orphaned_task_id or stale_cgroup or _is_stale_vloopback_mountpoint_error(container_error)
+            orphaned_task_id
+            or stale_cgroup
+            or missing_gpu_link
+            or _is_stale_vloopback_mountpoint_error(container_error)
         ):
             return False
         # one recovery per pod at a time: a second check cycle acting on the same stale verdict
@@ -17188,7 +17315,7 @@ class DockerService:
                 container_name=container_name,
                 pod_id=pod_id,
                 orphaned_task_id=orphaned_task_id,
-                stale_cgroup=stale_cgroup,
+                start_without_repair=stale_cgroup or missing_gpu_link,
                 local_volume_path=local_volume_path,
                 default_extra=default_extra,
                 recorded_id=recorded_id,
@@ -17208,7 +17335,7 @@ class DockerService:
         orphaned_task_id: str | None,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
-        stale_cgroup: bool = False,
+        start_without_repair: bool = False,
         recorded_id: str | None = None,
     ) -> bool:
         log_extra = {**default_extra, "container_name": container_name}
@@ -17252,8 +17379,8 @@ class DockerService:
                 )
             )
             return False
-        # an orphaned-shim or leftover-cgroup pod may have no stale mountpoint at all; its start is the test
-        if not repaired_volume and not orphaned_task_id and not stale_cgroup:
+        # an orphaned-shim, leftover-cgroup or missing-GPU-link pod may have no stale mountpoint at all; its start is the test
+        if not repaired_volume and not orphaned_task_id and not start_without_repair:
             logger.warning(
                 _m(
                     "POD_STALE_MOUNT_RECOVERY_REPAIR_FAILED",
@@ -19026,7 +19153,7 @@ class DockerService:
                     executor_id=payload.executor_id,
                     pod_id=payload.pod_id,
                     workload_kind=payload.workload_kind,
-                    jupyter_url=f"http://{executor_info.address}:{payload.jupyter_port_map[1]}/lab?token={jupyter_token}",
+                    jupyter_url=_jupyter_url(executor_info.address, payload.jupyter_port_map[1], jupyter_token),
                 )
         except Exception as e:
             log_text = _m(

@@ -18,8 +18,8 @@ ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "static_sshd"
 IN_CONTAINER_DIR = "/opt/lium/ssh"
 # the executor keeps one verified copy per build, so a create hands the files over from there instead of streaming
 # ~26 MB through the validator each time. In the executor container's own writable layer (the SSH session runs there
-# as root, as /var/lib/lium in executor/src does), not on the host's root, which a host may keep read-only; a
-# recreated executor container just gets the next create's upload.
+# as root, as /var/lib/lium in executor/src does), not on the host's root, which a host may keep read-only. The executor
+# image ships the build of its release there (executor/Dockerfile); after a newer pin the next create uploads it.
 HOST_CACHE_DIR = "/var/lib/lium/static_sshd"
 # host_install_command's exit status when the host has no verified copy of the build yet
 HOST_CACHE_MISSING = 7

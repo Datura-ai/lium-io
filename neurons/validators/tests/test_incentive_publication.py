@@ -176,6 +176,7 @@ async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_pub
     validator.redis_service.hgetall.return_value = {}
     service = _publisher(monkeypatch)
     validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock(wraps=service.publish_machine_specs)
+    validator.miner_service.spec_publisher.publish_pod_states = AsyncMock(wraps=service.publish_pod_states)
     first, reset, changed, duplicate, stale, last, placeholder = _cycle_rows(service)
     rows = [first, reset, changed, duplicate, stale, last, placeholder]
     inputs = _scoring_inputs({MINER: rows})

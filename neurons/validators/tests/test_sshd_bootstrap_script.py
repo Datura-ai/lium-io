@@ -251,6 +251,39 @@ def test_adopt_path_hardens_config_for_key_only_auth(harness):
     assert "no sshd pidfile to reload" in result.stdout
 
 
+@pytest.mark.parametrize("args", [(), ("--vulkan-icd-only",)])
+@pytest.mark.parametrize("tail", ["", "Match User user\n  X11Forwarding no\n"])
+@pytest.mark.parametrize(
+    "image_line, included, max_startups",
+    [
+        ("#MaxStartups 10:30:100", {}, ["60:30:200"]),
+        ("# lium-hardened", {}, ["60:30:200"]),
+        ("MaxStartups 500", {}, ["500"]),
+        ("Include sshd_config.d/*.conf", {"sshd_config.d/image.conf": "MaxStartups 500"}, []),
+        # outside sshd_config.d, through a second Include; a file that includes itself does not hang the script
+        (
+            'include none/* "{root}/image/*.conf" # ours',
+            {"image/a.conf": "Include {root}/image/a.conf image/limits", "image/limits": "maxstartups=500"},
+            [],
+        ),
+        ("#Include image/limits", {"image/limits": "MaxStartups 500"}, ["60:30:200"]),
+    ],
+)
+def test_scanners_cannot_fill_the_login_slots(harness, image_line, included, max_startups, tail, args):
+    harness.mark_sshd_running()
+    harness.sshd_config.write_text(f"{image_line.format(root=harness.root)}\n{tail}")
+    for name, text in included.items():
+        (harness.root / name).parent.mkdir(exist_ok=True)
+        (harness.root / name).write_text(text.format(root=harness.root))
+
+    assert harness.run(*args).returncode == 0
+    assert harness.run(*args).returncode == 0
+
+    before_match = harness.sshd_config.read_text().split("Match User")[0].splitlines()
+    assert [line.split()[1] for line in before_match if line.startswith("MaxStartups")] == max_startups
+    assert before_match.count("LoginGraceTime 30") == 1
+
+
 def test_adopts_sshd_that_appears_during_grace(harness):
     harness.set_pgrep_countdown(3)
     harness.install_sshd_bin(SSHD_STARTS)
@@ -422,11 +455,19 @@ def test_leaves_vulkan_alone_without_the_nvidia_egl_library_or_with_an_egl_icd(h
     assert sorted(p.name for p in harness.vulkan_icd_dir.iterdir()) == ["image_icd.json"]
 
 
-def test_vulkan_icd_only_registers_the_driver_and_leaves_sshd_alone(harness):
+def test_vulkan_icd_only_registers_the_driver_and_starts_no_sshd(harness):
     (harness.nvidia_lib_dir / "libEGL_nvidia.so.0").touch()
+    master = subprocess.Popen(["/bin/sleep", "60"])
+    (harness.run_dir / "sshd.pid").write_text(f"{master.pid}\n")
+    harness.sshd_config.write_text("PasswordAuthentication yes\n")
 
-    result = harness.run("--vulkan-icd-only")
+    try:
+        result = harness.run("--vulkan-icd-only")
+        assert master.wait(timeout=5) == -signal.SIGHUP  # the image's sshd loads the login limits
+    finally:
+        master.kill()
 
+    assert harness.sshd_config.read_text().startswith("PasswordAuthentication yes\n")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (harness.vulkan_icd_dir / "nvidia_egl_icd.json").exists()
     assert harness.sshd_start_attempts() == []
@@ -791,6 +832,7 @@ def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harn
     assert _lines(harness.state / "static_sshd_started") == [f"-f {static_dir}/sshd_config"]
     config = (static_dir / "sshd_config").read_text()
     for line in ("AuthenticationMethods publickey", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
+                 "LoginGraceTime 30", "MaxStartups 60:30:200",
                  f"Subsystem sftp {static_dir}/sftp-server", f"PidFile {harness.run_dir}/sshd.pid",
                  "PermitUserEnvironment yes"):
         assert f"\n{line}\n" in config

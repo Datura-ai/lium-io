@@ -554,6 +554,50 @@ async def test_every_uuid_new_in_the_same_slots_is_a_swap(context_factory):
     assert "same cards" not in result.event.event
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_name", ["H100", "H200"], ids=["passes", "passes with a shadow finding"])
+@pytest.mark.parametrize("no_board_part", [None, ""])
+async def test_the_board_part_number_goes_out_with_the_gpu_details(context_factory, second_name, no_board_part):
+    ca = FakeCa()
+    names = {"GPU-a": "H100", "GPU-b": second_name}
+    details = [{"uuid": uuid, "name": name, "capacity": 81559} for uuid, name in names.items()]
+    ctx = _ctx(
+        context_factory,
+        ca,
+        lambda n: [_hw("GPU-a"), {**_hw("GPU-b"), "board_part": no_board_part}],
+        gpus=("GPU-a", "GPU-b"),
+        details=details,
+        specs={"os": "Ubuntu", "gpu": {"count": 2, "details": details}},
+        redis=_service(),
+    )
+
+    result = await _run(ctx, ca, enforce=False)
+
+    assert result.passed is True
+    assert bool(result.event.what_we_saw["findings"]) is (second_name == "H200")
+    sent = [{**details[0], "board_part_number": "900-21010"}, {**details[1], "board_part_number": None}]
+    assert result.updates["state"].specs == {"os": "Ubuntu", "gpu": {"count": 2, "details": sent}}
+
+
+@pytest.mark.asyncio
+async def test_a_backend_without_the_board_part_field_reads_the_details_as_before(context_factory):
+    from pydantic import BaseModel
+
+    # Like lium-platform's ReportedGpuDetail until lium-platform#4929: an undeclared key is ignored, not refused.
+    class BackendDetail(BaseModel):
+        uuid: str
+
+    ca = FakeCa()
+    specs = {"gpu": {"details": [{"uuid": "GPU-a"}]}}
+    ctx = _ctx(context_factory, ca, lambda n: [_hw("GPU-a")], specs=specs, redis=_service())
+
+    result = await _run(ctx, ca, enforce=False)
+
+    [sent] = result.updates["state"].specs["gpu"]["details"]
+    assert sent["board_part_number"] == "900-21010"
+    assert BackendDetail(**sent).model_dump() == {"uuid": "GPU-a"}
+
+
 A_SLOTS = ("00000000:17:00.0", "00000000:65:00.0")
 
 
@@ -809,9 +853,10 @@ def _cc_b200_ctx(context_factory, ca, vbios, rented=False):
     return _ctx(
         context_factory,
         ca,
-        lambda n: [{**_row(g, cards[g], n), "vbios": vbios} for g in gpus],
+        lambda n: [{**_row(g, cards[g], n), "vbios": vbios, "board_part": "900-21010"} for g in gpus],
         gpus=gpus,
         details=details,
+        specs={"gpu": {"details": details}},
         rented=rented,
     )
 
@@ -850,6 +895,8 @@ async def test_cc_vbios_below_minimum_fails_only_under_its_flag(
     if identity_finding:  # another node's card already pinned under GPU-a: identity_changed
         await ctx.services.redis.set("gpu_identity:uuid:GPU-a", "another-card")
     result = await _run(ctx, ca, enforce, enforce_cc_vbios=enforce_cc)
+    details = result.updates["state"].specs["gpu"]["details"]
+    assert [d["board_part_number"] for d in details] == ["900-21010", "900-21010"]
     expected_failure = enforce_cc or (enforce and identity_finding)
     assert result.passed is (not expected_failure)
     if expected_failure:
@@ -873,7 +920,7 @@ async def test_cc_vbios_at_minimum_passes_under_its_flag(context_factory):
     assert (
         ok.passed is True
         and set(ok.updates)
-        <= {"gpu_anchor_holders_seen", "gpu_attested_identities", "gpu_claimed_identities", "gpu_identity_pins"}
+        <= {"gpu_anchor_holders_seen", "gpu_attested_identities", "gpu_claimed_identities", "gpu_identity_pins", "state"}
         and "cc_vbios" not in ok.event.what_we_saw
     )
 

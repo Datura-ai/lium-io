@@ -25,11 +25,9 @@ from unittest.mock import patch
 
 import pytest
 
-from neurons.validators.src.services.task.checks import verifyx as verifyx_check
 from neurons.validators.src.services.task.checks.network_ema import compute_ema
 from neurons.validators.src.services.task.checks.verifyx import (
     MAX_KEPT_UPLOAD_PROBES,
-    MAX_PACKAGE_FALLBACK_PROBES,
     MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
     VerifyXCheck,
 )
@@ -102,9 +100,7 @@ DOWNLOAD_TIMEOUT_ERROR = "Cloudflare down speedtest timeout after 120 seconds"
 def _cloudflare_unreachable_payload(
     single_stream_mbps: float = HOST_SINGLE_STREAM_MBPS, *, error: str = DOWNLOAD_RATE_LIMITED_ERROR
 ) -> dict:
-    """The package downloaded, then the Cloudflare download failed, so the verifier skipped the
-    upload: `execute_speedtest_fn` (network.rs) reports both directions as 0.0, the download's
-    error, and the probe as failed."""
+    """A failed Cloudflare probe with both directions reported as 0.0."""
     return {
         "speedtest": {"download_mbps": 0.0, "upload_mbps": 0.0},
         "download": {
@@ -238,38 +234,52 @@ async def test_capacity_under_the_gate_fails_the_host_even_when_one_stream_reads
 
 
 @pytest.mark.asyncio
-async def test_the_partial_download_reading_is_logged_and_changes_nothing(context_factory, caplog):
+async def test_a_full_reading_is_gated_alone_beside_a_partial_one(context_factory):
     payload = _probe_payload(capacity_mbps=80.0, single_stream_mbps=900.0)
-    without = await _run_check(context_factory, _judge(payload), prev_ema=None)
-    assert "VerifyX partial download" not in caplog.text
+    payload["speedtest"]["partial_download_mbps"] = 170.0
 
-    payload["speedtest"]["partial_download_mbps"] = 70.0
-    with caplog.at_level("INFO", logger=verifyx_check.__name__):
-        judged = await _run_check(context_factory, _judge(payload), prev_ema=None)
+    judged = await _run_check(context_factory, _judge(payload), prev_ema=None)
 
-    assert (judged.passed, judged.event.reason_code) == (without.passed, without.event.reason_code)
-    assert judged.event.what_we_saw == without.event.what_we_saw
-    assert judged.updates["state"].specs == without.updates["state"].specs
-    [logged] = [r.msg.extra for r in caplog.records if r.getMessage() == "VerifyX partial download"]
-    assert (logged["result"], logged["result_with_partial"]) == ("too_slow", "pass")
+    assert judged.event.what_we_saw["ema_verifyx_download_speed"] == 80.0
+
+
+@pytest.mark.parametrize(
+    "partial, package, gated, fallback",
+    [(300.0, 180.0, 300.0, False), (120.0, 180.0, 180.0, True)],
+    ids=["partial-is-larger", "package-is-larger"],
+)
+def test_without_a_full_reading_the_larger_of_partial_and_package_is_gated(partial, package, gated, fallback):
+    payload = _cloudflare_unreachable_payload(package, error=DOWNLOAD_TIMEOUT_ERROR)
+    payload["speedtest"]["partial_download_mbps"] = partial
+
+    judged = _judge(payload)
+
+    assert judged["success"] is True and judged["errors"] == []
+    assert judged["network"]["download_speed"] == gated
+    assert judged["network"]["cloudflare_fallback"] is fallback
 
 
 @pytest.mark.asyncio
-async def test_the_partial_log_leaves_out_a_package_reading_that_is_no_longer_accepted(
-    context_factory, caplog
-):
-    payload = _cloudflare_unreachable_payload(900.0)
-    payload["speedtest"]["partial_download_mbps"] = 70.0
-    with caplog.at_level("INFO", logger=verifyx_check.__name__):
-        for _ in range(MAX_PACKAGE_FALLBACK_PROBES + 1):
-            await _run_check(
-                context_factory, _judge(payload), prev_ema=None, miner_hotkey="partial-log-hotkey"
-            )
+async def test_a_partial_download_still_counts_a_zero_upload(context_factory):
+    payload = _cloudflare_unreachable_payload(
+        error="Cloudflare down speedtest timeout after 31 seconds. Cloudflare up: no upload finished within 31s"
+    )
+    payload["speedtest"]["partial_download_mbps"] = 300.0
 
-    logged = [r.msg.extra for r in caplog.records if r.getMessage() == "VerifyX partial download"]
-    assert [(line["package_accepted"], line["result_with_partial"]) for line in logged] == [
-        (True, "pass")
-    ] * MAX_PACKAGE_FALLBACK_PROBES + [(False, "too_slow")]
+    judged = _judge(payload)
+    assert "cloudflare_upload_fallback" not in judged["network"]
+    result = await _run_check(context_factory, judged, prev_ema=HOST_CAPACITY_MBPS, prev_upload=10.0)
+
+    assert result.passed is False
+    assert result.event.what_we_saw["direction"] == "upload"
+    assert result.event.what_we_saw["ema_verifyx_upload_speed"] == 5.0
+
+
+def test_a_partial_reading_stands_when_the_package_download_failed_too():
+    payload = _cloudflare_unreachable_payload(0.0, error=DOWNLOAD_TIMEOUT_ERROR)
+    payload["speedtest"]["partial_download_mbps"] = 300.0
+
+    assert _judge(payload)["network"]["download_speed"] == 300.0
 
 
 def test_package_floor_reads_the_single_stream_figure_only():
@@ -405,7 +415,6 @@ async def test_two_miner_hotkeys_on_one_executor_uuid_count_kept_upload_probes_a
     payloads = {
         "429": _cloudflare_unreachable_payload,
         "measured": _probe_payload,
-        # an upload timeout after a measured download is judged; a download fault would count as kept
         "timeout": lambda: _upload_only_failure_payload("Cloudflare up speedtest timeout after 120 seconds"),
     }
     uploads = {hotkey: [HOST_UPLOAD_MBPS] for hotkey in expected}
@@ -453,14 +462,23 @@ def _package_and_cloudflare_failed_payload(error: str) -> dict:
     return payload
 
 
-# (payload, previous upload EMA, upload EMA after). None after: no upload EMA is written. A download
-# that fell back on a Cloudflare fault never ran the upload, so its 0.0 keeps the EMA (capped at
-# MAX_KEPT_UPLOAD_PROBES, review 5695182456); after a measured download only Cloudflare's 429 keeps it.
+@pytest.mark.parametrize("upload_error", [UPLOAD_TRANSPORT_ERROR, UPLOAD_RATE_LIMITED_ERROR])
+def test_a_partial_download_reports_only_the_upload_error(upload_error):
+    payload = _cloudflare_unreachable_payload(error=f"{DOWNLOAD_TIMEOUT_ERROR}. {upload_error}")
+    payload["speedtest"]["partial_download_mbps"] = 300.0
+
+    judged = _judge(payload, network_flag=True)
+
+    assert judged["success"] is True
+    assert judged["errors"] == [f"Network execution failed: {upload_error}"]
+
+
+# (payload, previous upload EMA, upload EMA after). None after: no upload EMA is written.
 UPLOAD_OUTCOMES = [
     (_cloudflare_unreachable_payload(error=DOWNLOAD_RATE_LIMITED_ERROR), HOST_UPLOAD_MBPS, 1900.0),
     (_cloudflare_unreachable_payload(error=DOWNLOAD_RATE_LIMITED_ERROR), None, None),
-    (_cloudflare_unreachable_payload(error=DOWNLOAD_TRANSPORT_ERROR), HOST_UPLOAD_MBPS, 1900.0),
-    (_cloudflare_unreachable_payload(error=DOWNLOAD_TIMEOUT_ERROR), HOST_UPLOAD_MBPS, 1900.0),
+    (_cloudflare_unreachable_payload(error=DOWNLOAD_TRANSPORT_ERROR), HOST_UPLOAD_MBPS, 950.0),
+    (_cloudflare_unreachable_payload(error=DOWNLOAD_TIMEOUT_ERROR), HOST_UPLOAD_MBPS, 950.0),
     (_package_and_cloudflare_failed_payload(DOWNLOAD_RATE_LIMITED_ERROR), HOST_UPLOAD_MBPS, 1900.0),
     (_upload_only_failure_payload(UPLOAD_RATE_LIMITED_ERROR), HOST_UPLOAD_MBPS, 1900.0),
     (_upload_only_failure_payload(PACKAGE_404 + UPLOAD_RATE_LIMITED_ERROR), HOST_UPLOAD_MBPS, 1900.0),
@@ -658,8 +676,8 @@ _XET_OK = {
 @pytest.mark.parametrize(
     "record_tally, xet_execution, message, logged",
     [
-        (True, None, "VerifyX Cloudflare probe failed", True),
-        (False, None, "VerifyX Cloudflare probe failed", False),
+        (True, None, "VerifyX has no full Cloudflare reading", True),
+        (False, None, "VerifyX has no full Cloudflare reading", False),
         (True, _XET_OK, "VerifyX Xet execution passed", True),
         (False, _XET_OK, "VerifyX Xet execution passed", False),
         (True, {"status": "failed", "error": "boom"}, "VerifyX Xet execution failed", True),

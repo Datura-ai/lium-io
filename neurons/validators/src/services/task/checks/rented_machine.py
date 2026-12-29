@@ -30,7 +30,12 @@ from ...const import (
 )
 from core.config import settings
 from services.gpu_reset import renter_gpu_reset_in_progress
-from services.rental_docker_sdk import _authorized_keys_lock
+from services.nvidia_devices import is_missing_gpu_link_error, link_gpus
+from services.rental_docker_sdk import (
+    START_COMMAND_EXIT_CODE_FILE,
+    START_COMMAND_WRAPPER_ENVIRONMENT,
+    _authorized_keys_lock,
+)
 from services.redis_service import (
     EXECUTOR_CREATE_LOCK_TIMEOUT,
     RECENT_FILLER_PREFIX,
@@ -299,6 +304,84 @@ class HalfStartedStopRetryCheck:
         return CheckResult(passed=True, event=event)
 
 
+class MissingGpuLinkCheck:
+    """DAH-8897: a host reboot removes the links a partial rental's GPUs are attached by, so Docker refuses its start.
+    Makes the links and starts every rental and Default Job refused for that, before any pod is judged and in a
+    maintenance window too: Docker started them at boot itself while they had device numbers. A container that does not
+    start never keeps the next one down."""
+
+    check_id = "executor.recover.missing_gpu_links"
+    # starts containers on the host: never replayed after a dropped session
+    replays_after_session_drop = False
+    fatal = False
+
+    async def run(self, ctx: Context) -> CheckResult:
+        started: list[str] = []
+        try:
+            await self._start_refused(ctx, started)
+        except Exception as exc:  # noqa: BLE001 — a dead transport is judged by the checks after this one
+            _log_recovery_failed("MISSING_GPU_LINK_START_FAILED", ctx, None, None, exc)
+        event = render_message(
+            Msg.MISSING_GPU_LINKS_CHECKED, ctx=ctx, check_id=self.check_id, what={"started_containers": started}
+        )
+        return CheckResult(passed=True, event=event)
+
+    async def _start_refused(self, ctx: Context, started: list[str]) -> None:
+        rented_executor, rented_data = rental_of_this_node(ctx), ctx.state.rented_data
+        pods = {pod.docker_container_name: pod for pod in (rented_executor.pods if rented_executor else [])}
+        names = [*pods, *(rented_data.get_filler_containers(ctx.executor.uuid) if rented_data else [])]
+        if not names or not ctx.executor_ssh_private_key:
+            return
+        # a name without a container only adds a line to stderr
+        listed = await ctx.ssh.run(
+            "/usr/bin/docker inspect -f "
+            "'{{if not .State.Running}}{{.Name}} {{.State.FinishedAt}} {{json .State.Error}}{{end}}' "
+            f"{shlex.join(names)}",
+            timeout=POD_READ_RESERVE_SECONDS,
+        )
+        rows = [line.lstrip("/").split(" ", 2) for line in (listed.stdout or "").splitlines() if line.strip()]
+        refused = [row for row in rows if is_missing_gpu_link_error(row[-1])]
+        if not refused or not await link_gpus(ctx.ssh):
+            return
+        kept_for_the_checks = task_seconds_left(ctx) / 2
+        for index, (name, finished_at, error) in enumerate(refused):
+            pod = pods.get(name)
+            pod_id = pod.pod_id if pod else name.removeprefix(FILLER_CONTAINER_PREFIX)
+            # an equal share of what is left: a start that hangs leaves the others their turn
+            share = (task_seconds_left(ctx) - kept_for_the_checks) / (len(refused) - index)
+            try:
+                async with _no_create_in_flight(ctx, pod_id, pod.status if pod else None) as clear:
+                    if not clear:
+                        continue
+                    async with asyncio.timeout(min(_RECOVERY_DEADLINE_SEC, share)):
+                        if pod is None:
+                            result = await ctx.ssh.run(f"/usr/bin/docker start {shlex.quote(name)}")
+                            if result.exit_status != 0:
+                                raise RuntimeError((result.stderr or "").strip())
+                        elif not await self._start_rental(ctx, pod, finished_at, error):
+                            continue
+                started.append(name)
+            except Exception as exc:  # noqa: BLE001 — the next container still gets its start
+                _log_recovery_failed("MISSING_GPU_LINK_START_FAILED", ctx, name, pod_id, exc)
+
+    async def _start_rental(self, ctx: Context, pod: RentedPod, finished_at: str, error: str) -> bool:
+        rental_active = await ctx.services.backend.get_pod_rental_active(pod.pod_id)
+        if rental_active is None or _rental_ended(rental_active):
+            return False
+        # the pod recovery guards the pod's network, mounts an encrypted volume again and brings sshd back
+        if not await _recover_pod_after_stale_vloopback_mount(
+            ctx,
+            pod.docker_container_name,
+            pod.pod_id,
+            {"container_error": error},
+            rental_active.local_volume_path,
+            pod.container_id,
+        ):
+            return False
+        await _report_host_reboot_recovery(ctx, pod.pod_id, finished_at)
+        return True
+
+
 class TenantEnforcementCheck:
     """Handle the specialised flow when the executor is already rented to a tenant.
 
@@ -383,13 +466,17 @@ class TenantEnforcementCheck:
         closed_pod_ids: set[str] = set()
         # pods whose container dockerd reported restarting this cycle
         restarting_pod_ids: set[str] = set()
+        # DAH-7429: running pods whose start command has ended, with its exit code
+        start_run_by_pod_id: dict[str, StartCommandRun] = {}
 
         def with_pod_states(result: CheckResult) -> CheckResult:
             if result.updates.get("rented") is not False:
                 # the run ends here as rented and never reaches the kernel-fault probe, so the no-verdicts before
                 # and after it are not in a row. A stale-pod run goes on as idle (rented=False) and is probed: no reset.
                 forget_unknown_streak(ctx)
-            return _with_pod_states(result, ctx, rented_pods, state_by_pod_id, restarting_pod_ids, deleting_states)
+            return _with_pod_states(
+                result, ctx, rented_pods, state_by_pod_id, restarting_pod_ids, deleting_states, start_run_by_pod_id
+            )
 
         # DAH-4709: inside the window every pod's state is still read for the backend, but a pod that is down
         # is the provider's work, not POD_NOT_RUNNING, and is not recovered.
@@ -487,6 +574,10 @@ class TenantEnforcementCheck:
                     continue
             if pod_running:
                 state_by_pod_id[pod_id] = ContainerState.RUNNING
+                if ssh_pub_keys is not None:
+                    start_run = await _read_start_command_run(ctx, pod_read.container_id)
+                    if start_run is not None:
+                        start_run_by_pod_id[pod_id] = start_run
                 if self.recover_stale_pods:
                     await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
@@ -1082,11 +1173,14 @@ def _with_pod_states(
     state_by_pod_id: dict[str, ContainerState],
     restarting_pod_ids: set[str] = frozenset(),
     deleting_states: list[PodContainerState] = (),
+    start_run_by_pod_id: dict[str, "StartCommandRun"] | None = None,
 ) -> CheckResult:
     # DAH-3338: every verdict of the check carries one state per rented pod into ctx.state, on top
     # of what StaleContainerCleanupCheck reaped earlier in the cycle. A pod without an observation
     # is unknown — the check returned before reaching it, or the SSH transport died.
     observed_at = datetime.now(UTC)
+    no_run = StartCommandRun(None, None, None)
+    runs = start_run_by_pod_id or {}
     pod_states = [
         *ctx.state.pod_states,
         *(
@@ -1094,6 +1188,9 @@ def _with_pod_states(
                 pod_id=pod.pod_id,
                 container_state=state_by_pod_id.get(pod.pod_id, ContainerState.UNKNOWN),
                 observed_at=observed_at,
+                start_command_exit_code=runs.get(pod.pod_id, no_run).exit_code,
+                container_id=runs.get(pod.pod_id, no_run).container_id,
+                container_started_at=runs.get(pod.pod_id, no_run).started_at,
             )
             for pod in rented_pods
         ),
@@ -1648,6 +1745,34 @@ class PodRunningAndAuthorizedKeys(NamedTuple):
     container_id: str = ""
 
 
+class StartCommandRun(NamedTuple):
+    """DAH-7429: one run of a pod's container (its id and Docker's StartedAt) and the code its start command ended
+    with, None while it runs. The backend applies the code only to the pod's current container and run, so a late
+    report from a replaced container or an earlier run cannot bring an old code back."""
+
+    container_id: str | None
+    started_at: datetime | None
+    exit_code: int | None
+
+
+def _start_command_exit_code(stdout: object) -> int | None:
+    # read from inside the renter's container: anything but a small integer is no answer
+    text = stdout.strip() if isinstance(stdout, str) else ""
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 3 else None
+
+
+_DOCKER_STARTED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z")
+
+
+def _docker_started_at(text: str) -> datetime | None:
+    """Docker's `.State.StartedAt` (UTC, up to nanoseconds); None for anything else or a never-started container."""
+    match = _DOCKER_STARTED_AT.fullmatch(text.strip())
+    if match is None or match.group(1).startswith("0001-"):
+        return None
+    micros = (match.group(2) or "").ljust(6, "0")[:6]
+    return datetime.fromisoformat(f"{match.group(1)}.{micros}").replace(tzinfo=UTC)
+
+
 def _is_the_created_container(recorded_id: str | None, running_id: str) -> bool:
     """False when the backend recorded the id of the container this validator created for the pod and the
     container under the pod's name is another one (full ids). No recorded id: the name is all there is."""
@@ -1776,6 +1901,41 @@ async def _check_pod_running_and_read_authorized_keys(
         restarting=restarting,
         container_id=running_ids[0] if running_ids else "",
     )
+
+
+# DAH-7429: the exit-code read is report-only, so it gets its own short bound and never spends the pod reads' budget.
+# Each host command ends itself first: giving up on the SSH side alone leaves the command running on the host.
+START_COMMAND_EXIT_CODE_READ_SECONDS = 3.0
+_START_COMMAND_READ_HOST_BOUND = "timeout -k 1 1 "
+
+
+async def _read_start_command_run(ctx: Context, container_id: str) -> StartCommandRun | None:
+    """The container's run (StartedAt, read on the host) and the code the start-command wrapper
+    (rental_docker_sdk.START_COMMAND_WRAPPER_SCRIPT) wrote in it, the code None while the command runs. None on any
+    failure or timeout, or when the run cannot be read: a report without its run is never applied. Decides no
+    verdict."""
+    seconds = min(START_COMMAND_EXIT_CODE_READ_SECONDS, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)
+    if not container_id or seconds <= 0:
+        return None
+    # a platform restart keeps /tmp: without the wrapper (it alone sets this variable) the file is an earlier run's
+    read_code = DockerCommand.exec_command(
+        container_id, f'[ -n "${next(iter(START_COMMAND_WRAPPER_ENVIRONMENT))}" ] && cat {START_COMMAND_EXIT_CODE_FILE}'
+    )
+    command = (
+        f"{_START_COMMAND_READ_HOST_BOUND}/usr/bin/docker inspect -f '{{{{.State.StartedAt}}}}' {shlex.quote(container_id)}"
+        # no file yet is an answer (the command still runs); a read cut off by the bound is none
+        f" && {{ {_START_COMMAND_READ_HOST_BOUND}{read_code}; case $? in 124|137) false;; esac; }}"
+    )
+    try:
+        result = await asyncio.wait_for(ctx.ssh.run(command), seconds)
+        # parsed inside the guard: the code file is renter-written, so no content of it may raise into the node check
+        started_line, _, code_text = (result.stdout or "").partition("\n") if result.exit_status == 0 else ("", "", "")
+        started_at = _docker_started_at(started_line)
+        if started_at is None:
+            return None
+        return StartCommandRun(container_id, started_at, _start_command_exit_code(code_text))
+    except Exception:  # noqa: BLE001 - a dead transport is judged by the next pod's own read
+        return None
 
 
 # I-78: keys no renter, platform service or team member owns; removed from a rented pod on every read.

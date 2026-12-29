@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -288,6 +289,24 @@ async def test_n_creates_on_one_host_send_the_build_over_the_link_at_most_once(t
         # each pod runs the whole build and carries its stamp, as with the streamed copy
         assert (tmp_path / "pods" / f"pod_{n}" / "SHA256SUMS").read_text() == build.sums
         assert _live_build_is_whole(tmp_path / "pods" / f"pod_{n}")
+
+
+@pytest.mark.asyncio
+async def test_the_copy_in_the_executor_image_saves_the_first_create_its_upload(tmp_path):
+    # a wrong directory or file in the image would show only as the upload it is there to save
+    assets = _assets(tmp_path / "assets")
+    build = static_sshd.load_build.__wrapped__("x86_64", assets)
+    dockerfile = (Path(__file__).parents[2] / "executor" / "Dockerfile").read_text()
+    step = re.search(r"target=/tmp/static_sshd \\\n(.+?)\n\n", dockerfile, re.S)[1]
+    step = step.replace("/tmp/static_sshd", str(assets)).replace(static_sshd.HOST_CACHE_DIR, str(tmp_path / "host"))
+    subprocess.run(["sh", "-ec", step], check=True, capture_output=True, env={"PATH": os.environ["PATH"]})
+    host = _Host(tmp_path / "pods")
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_0"))[0]
+
+    assert host.bytes_sent == 0
+    assert _live_build_is_whole(tmp_path / "pods" / "pod_0")
 
 
 @pytest.mark.asyncio
