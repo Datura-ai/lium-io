@@ -91,7 +91,7 @@ apt_refresh() {
 
 install_base() {
   log "Installing base packages"
-  $APT_INSTALL ca-certificates curl git build-essential apt-transport-https gnupg lsb-release software-properties-common
+  $APT_INSTALL ca-certificates curl git build-essential apt-transport-https gnupg lsb-release
   # Ubuntu 26.04 moved sg out of its default install; the docker group steps below and `lium mine` need it
   command -v sg >/dev/null 2>&1 || $APT_INSTALL util-linux-extra
   ok "Base packages installed"
@@ -101,6 +101,9 @@ USER_ADDED_TO_DOCKER_GROUP=0
 
 install_docker() {
   if command -v docker >/dev/null 2>&1; then
+    # /snap/bin/docker is a link to snap itself
+    [[ "$(readlink -f "$(command -v docker)")" != */snap ]] \
+      || die "Docker is installed as a snap package, and rented GPU pods cannot run on that. Remove it with 'sudo snap remove docker' (its containers and images go with it), then run the same command again: it installs Docker from docker.com."
     ok "Docker already installed: $(docker --version 2>/dev/null | head -n1)"
     return
   fi

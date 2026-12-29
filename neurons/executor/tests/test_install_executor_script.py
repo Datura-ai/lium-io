@@ -37,7 +37,7 @@ STUBS = {
 
 
 def _run(
-    tmp_path: Path, compose: bool = True, tty: bool = False, sg: bool = True, **env: str
+    tmp_path: Path, compose: bool = True, tty: bool = False, sg: bool = True, snap: bool = False, **env: str
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     bin_dir, state = tmp_path / "bin", tmp_path / "state"
     bin_dir.mkdir()
@@ -49,6 +49,9 @@ def _run(
         path = bin_dir / name
         path.write_text(f"#!/usr/bin/env bash\n{body}\n")
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    if snap:
+        (bin_dir / "docker").rename(bin_dir / "snap")
+        (bin_dir / "docker").symlink_to(bin_dir / "snap")
     system_path = "/usr/bin:/bin"
     if not sg:
         (bin_dir / "sg").rename(state / "sg")
@@ -125,6 +128,13 @@ def test_sg_is_installed_where_ubuntu_no_longer_ships_it(tmp_path: Path) -> None
     assert "install --no-install-recommends util-linux-extra" in log
     assert "Docker daemon reachable & compose available" in proc.stdout
     assert "run 'newgrp docker' or log in again, then rerun" in proc.stderr
+
+
+def test_docker_as_a_snap_stops_with_the_command_that_removes_it(tmp_path: Path) -> None:
+    proc, log = _run(tmp_path, snap=True)
+    assert proc.returncode == 1
+    assert "Remove it with 'sudo snap remove docker'" in proc.stderr
+    assert "usermod" not in log
 
 
 def test_a_session_that_already_has_the_docker_group_finishes_cleanly(tmp_path: Path) -> None:
