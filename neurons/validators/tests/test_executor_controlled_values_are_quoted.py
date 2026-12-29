@@ -87,7 +87,7 @@ async def test_orphan_sweep_refuses_a_scratch_path_that_leaves_the_prefix():
 
 def test_container_cleanup_only_returns_full_container_ids():
     good = "a" * 64
-    listing = f"{good} lium_capability_check_1_abcdef\n$(reboot) lium_capability_check_2_abcdef\n"
+    listing = f"{good} lium_capability_check_1_abcdef 2 days ago\n$(reboot) lium_capability_check_2_abcdef 2 days ago\n"
     assert never_started_check_containers(listing) == [good]
 
 

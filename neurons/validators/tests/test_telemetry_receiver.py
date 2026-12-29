@@ -61,7 +61,7 @@ def headers(key, body, origin=ORIGIN):
     }
 
 
-def report(offset=0, **readings):
+def report(offset=0, collection_ms=1000, **readings):
     observation = json.loads(
         (Path(__file__).resolve().parents[3] / "datura/tests/telemetry.json").read_text()
     )
@@ -69,7 +69,7 @@ def report(offset=0, **readings):
         dict(
             version=1,
             measured_at_ms=time.time_ns() // 1_000_000 + offset,
-            collection_ms=1000,
+            collection_ms=collection_ms,
             observation=observation | readings,
         ),
         separators=(",", ":"),
@@ -201,8 +201,9 @@ def test_unverified_request_has_no_executor_identity(receiver, caplog, failure):
         lambda: report(-660_000),
         lambda: report(660_000),
         lambda: report().replace(b'"dirty_bytes":100', b'"dirty_bytes":-1'),
+        lambda: report(collection_ms=12_001),
     ],
-    ids=["malformed", "empty", "expired", "future", "negative-dirty"],
+    ids=["malformed", "empty", "expired", "future", "negative-dirty", "slow-collection"],
 )
 def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body):
     base, key, _ = receiver
@@ -221,6 +222,15 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
         ).status_code
         == 204
     )
+
+
+def test_report_that_took_12_seconds_to_collect_is_accepted(receiver):
+    base, key, _ = receiver
+    body = report(collection_ms=12_000)
+
+    response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=headers(key, body))
+
+    assert response.status_code == 204
 
 
 @pytest.mark.parametrize(

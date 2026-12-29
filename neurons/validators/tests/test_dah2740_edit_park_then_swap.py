@@ -226,6 +226,8 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     assert [cmd for cmd in ssh.commands if cmd not in hung_check] == [
         # with the host reads, before anything else on the session and before any container starts
         host_memory_guard_script(),
+        # the Volume the old container has mounted: this restart names none, so it leaves the node afterwards
+        "/usr/bin/docker inspect --format '{{range .Mounts}}{{println .Driver .Name}}{{end}}' " + name,
         # the pre-run host probe (DAH-3257); no image-label section, the volume is not encrypted; before the park, so
         # a probe that stops the create leaves the current container as it was
         prerun_host_probe_command(
@@ -3179,6 +3181,7 @@ async def test_a_remount_within_the_start_second_still_leaves_a_window(svc, tmp_
     docker = tmp_path / "docker"
     docker.write_text(f'#!/bin/sh\necho "cid 0 {time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now))}.010Z"\n')
     docker.chmod(0o755)
+    await asyncio.sleep(0.02)  # past the .010 of the start, also when `now` has just begun
 
     subprocess.run(["sh", "-c", record.replace("/usr/bin/docker", str(docker))], check=True)
 
