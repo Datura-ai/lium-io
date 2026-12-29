@@ -3383,8 +3383,12 @@ async def test_the_rental_egress_read_runs_beside_the_ssh_connect(svc, monkeypat
             docker_service._RentalEgressRulesMissing("drop-in not loaded"),
             docker_service.RentalEgressGuardRefused("rental egress rules not read"),
         ], True),
+        ([
+            docker_service.RentalEgressGuardRefused("rental egress rules not read"),
+            docker_service._RentalEgressRulesMissing("drop-in not loaded"),
+        ], True),
     ],
-    ids=["unread-then-clean", "missing-then-clean", "missing-twice", "missing-then-unread"],
+    ids=["unread-then-clean", "missing-then-clean", "missing-twice", "missing-then-unread", "unread-then-missing"],
 )
 async def test_a_refused_early_egress_check_is_run_once_more_and_only_a_second_miss_holds(
     svc, monkeypatch, answers, held
@@ -3403,6 +3407,7 @@ async def test_a_refused_early_egress_check_is_run_once_more_and_only_a_second_m
     result = await _run(svc, _payload())
 
     assert check.await_count == 2
+    assert check.await_args.kwargs["edit"] == isinstance(answers[0], docker_service._RentalEgressRulesMissing)
     assert hold.await_count == int(held)
     assert isinstance(result, FailedContainerRequest) == held
     if held:

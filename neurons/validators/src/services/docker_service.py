@@ -13923,7 +13923,9 @@ class DockerService:
                         # and the guard's set-property can leave docker.service to be reloaded, which reads as a miss.
                         # Both are done now, so the rules are written and read once more; a second refusal stands
                         try:
-                            executor_apply = await check_rental_egress()
+                            executor_apply = await check_rental_egress(
+                                edit=bool(local_volume) or isinstance(first, _RentalEgressRulesMissing)
+                            )
                         except RentalEgressGuardRefused:
                             raise first  # an unread retry clears nothing: a confirmed miss stays one
                 except _RentalEgressRulesMissing as missing:
