@@ -2329,6 +2329,24 @@ def test_backup_keeps_its_snapshot_when_the_pod_stops_after_restic_exits(
     assert result.snapshot_id == SNAPSHOT_ID
 
 
+@pytest.mark.parametrize("gone_at", ["status", "summary"])
+def test_backup_keeps_its_snapshot_during_lock_cleanup(monkeypatch: pytest.MonkeyPatch, gone_at: str) -> None:
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    workspace = NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/"))
+    output = io.StringIO()
+    events = JsonEventWriter(str(OPERATION_ID), 0, output=output)
+    runner = ResticStorageRunner(operation, workspace, event_writer=events)
+    lines = "".join(_FakePopen(["backup"]).stdout)
+    unlocking = [sys.executable, "-c", f"import time; print({lines!r}, flush=True); time.sleep(20)"]
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda *args: unlocking)
+    monkeypatch.setattr(Path, "read_text", lambda path: "" if gone_at in output.getvalue() else CONTAINER_ID)
+
+    result = runner._backup()
+
+    assert (result.status, result.snapshot_id) == ("COMPLETED", SNAPSHOT_ID)
+    assert (result.result_quality, result.exit_code) == (OperationResultQuality.PARTIAL, 128 + signal.SIGTERM)
+
+
 @pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])
 def test_a_system_folder_is_refused_and_the_renter_is_told(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     session = _ReporterSession()

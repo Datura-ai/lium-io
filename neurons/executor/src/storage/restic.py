@@ -335,6 +335,7 @@ class ResticStorageRunner:
         )
         self._environment = self._build_environment()
         self._snapshot_empty = False
+        self._deferred_pod_error: ResticOperationError | None = None
         self._last_error_text = ""
         self._restore_errors: list[tuple[str, str]] = []  # (item, message without the item)
 
@@ -510,7 +511,11 @@ class ResticStorageRunner:
             cgroup = ""
         if self._workspace.container_id not in cgroup:  # the PID can belong to another process by now
             if process is None or process.poll() is None:
-                raise ResticOperationError("the pod stopped or was removed before the operation finished")
+                error = ResticOperationError("the pod stopped or was removed before the operation finished")
+                if process is None or self._operation.action is not StorageAction.BACKUP:
+                    raise error
+                self._deferred_pod_error = error
+                self._terminate_process(process)
 
     def _log_transient_repository_failure(
         self,
@@ -595,6 +600,8 @@ class ResticStorageRunner:
                 # restic resumes from the blobs its repository already indexed
                 self._renew_credentials()
                 continue
+            if self._deferred_pod_error and not _snapshot_id(summary):
+                raise self._deferred_pod_error
             if (
                 exit_code not in (0, 3, SIGKILL_EXIT)
                 and not _snapshot_id(summary)
@@ -612,7 +619,7 @@ class ResticStorageRunner:
             return nothing
         if exit_code == 0 and snapshot_id:
             return ResticResult("COMPLETED", OperationResultQuality.FULL, snapshot_id, exit_code)
-        if exit_code == 3 and snapshot_id:
+        if (exit_code == 3 or self._deferred_pod_error) and snapshot_id:
             return ResticResult("COMPLETED", OperationResultQuality.PARTIAL, snapshot_id, exit_code)
         if exit_code == SIGKILL_EXIT:
             raise ResticOperationError(self._killed_helper_message("backup"))
@@ -784,9 +791,11 @@ class ResticStorageRunner:
                     self._restore_errors.append((item if isinstance(item, str) and item else text, text))
                 self._events.restic_event(payload)
                 self._events.heartbeat_if_due()
-                self._cancel_if_requested(process)
+                just_saved = False
                 if payload.get("message_type") == "summary":
                     summary = payload
+                    just_saved = self._operation.action is StorageAction.BACKUP and bool(_snapshot_id(summary))
+                self._cancel_if_requested(process, check_pod=not just_saved)
 
             exit_code = process.wait()
             # a child killed by a signal (inside the helper restic is a direct child): the shell's 128+N form
@@ -803,12 +812,13 @@ class ResticStorageRunner:
 
     def _raise_if_credentials_expired(self, error_text: str) -> None:
         # restic 0.19 retries an expired session for 15 minutes before failing; stop it now
-        if self._operation.repository.session_token and _credentials_expired(error_text):
+        if not self._deferred_pod_error and self._operation.repository.session_token and _credentials_expired(error_text):
             raise CredentialsExpired("storage credentials expired")
 
-    def _cancel_if_requested(self, process: subprocess.Popen[str]) -> None:
+    def _cancel_if_requested(self, process: subprocess.Popen[str], *, check_pod: bool = True) -> None:
         if not self._events.cancellation_requested:
-            self._raise_if_pod_gone(process)  # the caller stops restic
+            if check_pod:
+                self._raise_if_pod_gone(process)
             return
         self._terminate_process(process)
         raise StorageOperationCancelled("storage operation cancellation requested")
