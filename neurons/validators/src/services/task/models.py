@@ -133,6 +133,7 @@ class JobResult(IncentiveFields):
     # When this node check started, set by the run every check goes through (wave, rerun, express lane): the backend
     # dates the check's look by it, not by job_batch_id.
     check_started_at: datetime | None = None
+    check_finished_at: datetime | None = Field(default=None, exclude=True)
     gpu_model: str | None = None
     gpu_count: int = 0
     sysbox_runtime: bool = False
@@ -239,6 +240,8 @@ class JobResult(IncentiveFields):
     # miner's answer the answer itself. Such a row observed before an express pass of the same node under the same
     # cycle id is older news than that pass and is not published.
     observed_at: float = Field(default_factory=time.monotonic, exclude=True)
+    # DAH-8886: NodeCheckLease.run_id of the check behind this result; None for a row built without checking the node
+    run_id: int | None = Field(default=None, exclude=True)
     # DAH-4658: the node's last scored result, standing in for a scrape the renter's GPU reset hid the cards
     # from; scored like the cycle it came from, never published
     carried_for_renter_gpu_reset: bool = Field(default=False, exclude=True)

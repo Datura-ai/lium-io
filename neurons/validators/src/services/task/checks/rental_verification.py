@@ -21,6 +21,7 @@ from protocol.vc_protocol.compute_requests import (
     CPU_QUOTA_EXCEEDS_HOST_REASON,
     GPU_RUNTIME_DEVICE_FAULT_REASON,
     GPU_RUNTIME_NVML_MISMATCH_REASON,
+    HOST_PACKAGE_INDEX_UNREACHABLE_REASON,
     FillerRunActiveResponse,
 )
 from services.redis_service import (
@@ -416,7 +417,9 @@ class RentalVerificationCheck:
             else:
                 # Verification failed - this is fatal
                 event = render_message(
-                    Msg.FAILED,
+                    Msg.CONTAINER_DNS_OR_TLS_FAULT
+                    if (response.details or {}).get("reason_code") == HOST_PACKAGE_INDEX_UNREACHABLE_REASON
+                    else Msg.FAILED,
                     ctx=ctx,
                     check_id=self.check_id,
                     what={
