@@ -88,22 +88,29 @@ UNLOCK_SCRIPT = 'rmdir "$1" 2>/dev/null || true'
 # runs it first, so a folder that the image's own profile.d files add still comes before.
 # A session keeps the folders it already has: the ones ahead of the first folder it shares with the image stay ahead,
 # the others follow the image's, an entry that is no absolute folder (empty = the working directory) always does.
-# The last PATH line of /etc/environment wins, so ours takes in the image's own line, read the way pam_env reads it.
+# The last PATH line of /etc/environment wins, so ours takes in the image's own line, read the way pam_env reads it: a
+# line that ends in a backslash goes on in the next one that is neither empty nor a comment, and # ends it anywhere.
+# A last line without its newline or with an open backslash would swallow ours: it is ended first, and kept.
+# pam_env cannot take a newline, a # or more than 1,023 characters. sshd's own file is on the renter's volume and may
+# hold an earlier image's PATH, so there is a PATH line then too: the image's own, or the system folders.
 # Shell builtins only up to the login file: an image may lack sed, and that file may not be writable.
 # The login file works in a subshell, so a renter's variable of the same name keeps its value; the ":" at the end
 # keeps a newline there, which $(...) would drop.
 MERGE_PATH_SCRIPT = (
     'lium_lead=; lium_tail=; lium_shared=; lium_rest="${PATH:+$PATH:}"; '
     'while [ -n "$lium_rest" ]; do lium_dir="${lium_rest%%:*}"; lium_rest="${lium_rest#*:}"; '
-    'case ":$lium_path$lium_tail:" in (*":$lium_dir:"*) lium_shared=1;; '
-    '(*) if [ -n "$lium_shared" ] || [ "${lium_dir#/}" = "$lium_dir" ]; then lium_tail="$lium_tail:$lium_dir"; '
-    'else lium_lead="$lium_lead$lium_dir:"; fi;; '
+    'case ":$lium_path:" in (*":$lium_dir:"*) case "$lium_dir" in (/*) lium_shared=1;; esac; continue;; esac; '
+    'case "$lium_shared$lium_dir" in (/*) lium_lead="$lium_lead$lium_dir:";; '
+    '(*) case "$lium_tail:" in (*":$lium_dir:"*) ;; (*) lium_tail="$lium_tail:$lium_dir";; esac;; '
     'esac; done; PATH="$lium_lead$lium_path$lium_tail"'
 )
 ENVIRONMENT_SCRIPT = (
-    'image="$PATH"; old=; if [ -r /etc/environment ]; then while read -r line || [ -n "$line" ]; do '
-    'case "$line" in PATH=*|"export PATH="*) old="${line#*PATH=}";; esac; done < /etc/environment; fi; '
-    r"""old="${old%%[[:space:]]#*}"; while :; do case "$old" in *[[:space:]]) old="${old%?}";; *) break;; esac; done; """
+    'image="$PATH"; old=; end=; entry=; if [ -r /etc/environment ]; then '
+    """while read -r line || { [ -n "$line" ] && end='\\n'; }; do case "$line" in ""|"#"*) continue;; esac; """
+    r"""more=; case "$line" in *"#"*) line="${line%%"#"*}";; *\\) line="${line%?}"; more=1;; esac; entry="$entry$line"; """
+    'case "$entry" in PATH=*|"export PATH="*) old="${entry#*PATH=}";; esac; [ -n "$more" ] || entry=; '
+    "done < /etc/environment; fi; "
+    r"""while :; do case "$old" in *[[:space:]]) old="${old%?}";; *) break;; esac; done; """
     r"""case "$old" in [\"\']*) old="${old#?}"; case "$old" in *[\"\']) old="${old%?}";; esac;; esac; """
     f'lium_path="$image"; PATH="$old"; {MERGE_PATH_SCRIPT}; new="$PATH"; PATH="$image"; '
     # the login file holds the image's PATH in single quotes; without the file the environment lines still go out
@@ -112,10 +119,15 @@ ENVIRONMENT_SCRIPT = (
     "f=/etc/profile.d/00-lium-path.sh; { mkdir -p /etc/profile.d; "
     r"""printf '%s\n' 'export PATH="$(' "lium_path=$q$quoted$rest$q" """
     f"""'{MERGE_PATH_SCRIPT}; printf %s: "$PATH")"; PATH="${{PATH%:}}"' > "$f" || rm -f "$f"; }} 2>/dev/null; """
-    # a PATH line cut by a newline would leave a session without /usr/bin: none then
-    """{ case "$new" in *"\n"?*) ;; *) printf 'PATH=%s\\n' "$new";; esac; cat; } | """
+    """case "$new" in *"\n"?*|*"#"*) new=;; esac; [ "${#new}" -le 1000 ] || new=; """
+    'new="${new:-${old:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}"; '
+    r"""case "$new" in *\\|*\\[[:blank:]]) new="$new/";; esac; """  # the same folder, and no open backslash
+    r"""if [ -n "$end$entry" ]; then { printf "$end"; [ -z "$entry" ] || printf 'x\n%s\n' "$entry"; } >> /etc/environment; fi; """
+    r"""{ printf 'PATH=%s\n' "$new"; cat; } | """
     f"if [ -f {IN_CONTAINER_DIR}/SHA256SUMS ]; then "
-    "mkdir -p /root/.ssh && tee -a /etc/environment >> /root/.ssh/environment; "
+    "mkdir -p /root/.ssh; f=/root/.ssh/environment; if [ -r $f ]; then end=; "  # a last line without its newline, here too
+    """while read -r line || { [ -n "$line" ] && end=1; }; do :; done < $f; [ -z "$end" ] || echo >> $f; fi; """
+    "tee -a /etc/environment >> $f; "
     "else cat >> /etc/environment; fi"
 )
 

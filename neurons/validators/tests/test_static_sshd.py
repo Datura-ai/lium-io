@@ -203,6 +203,9 @@ def test_the_image_path_keeps_what_a_session_already_finds(tmp_path):
         assert (login.returncode, login.stdout, login.stderr) == (0, f"r1 r2 r3 r4 r5 r6\n{after}", "")
 
 
+SYSTEM_FOLDERS = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
 @pytest.mark.parametrize("lines, image, merged", [
     # pam_env takes the last line, indented or not, without its quotes and its comment
     ("PATH=/stale/bin:/bin\n \t PATH=/usr/bin:/bin:/opt/tool/bin\n", "/opt/conda/bin:/usr/bin:/bin",
@@ -211,9 +214,15 @@ def test_the_image_path_keeps_what_a_session_already_finds(tmp_path):
     # the working directory never comes ahead of the image's folders
     ("PATH=:/usr/bin:/bin\n", "/opt/conda/bin:/usr/bin:/bin", "/opt/conda/bin:/usr/bin:/bin:"),
     ("PATH=.:/mine/bin:/bin\n", "/opt/conda/bin:/bin", "/mine/bin:/opt/conda/bin:/bin:."),
-    # a newline in a folder: the login shell keeps it, no cut line for a plain command
+    ("PATH=.:/mine/bin:.:/tmp/venv/bin:/bin\n", "/opt/conda/bin:/bin", "/mine/bin:/tmp/venv/bin:/opt/conda/bin:/bin:."),
+    # a backslash goes on in the next line that is neither empty nor a comment; # ends the value anywhere
+    ("PATH=/bin:\\\n\n# more\n/opt/tool/bin\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    ("PATH=/bin:/opt/tool/bin#:/no\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    # a newline in a folder or a line too long for pam_env: the login shell keeps it, a plain command gets a whole line
     ("PATH=/bin\n", "/bin:/opt/nl/bin\n", "/bin:/opt/nl/bin\n"),
-    ("PATH=/bin\n", "/opt/nl\n:/bin", None),
+    ("PATH=/bin:/opt/tool/bin\n", "/opt/nl\n:/bin", "/bin:/opt/tool/bin"),
+    ("", "/opt/nl\n:/bin", SYSTEM_FOLDERS),
+    ("", f"/opt/{'l' * 1000}:/bin", SYSTEM_FOLDERS),
 ])
 def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, merged):
     etc = tmp_path / "etc"
@@ -226,11 +235,49 @@ def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, 
                             env={"PATH": image})
 
     assert (result.returncode, result.stderr) == (0, b"")
-    path_line = "" if merged is None else f"PATH={merged}\n"
-    assert (etc / "environment").read_text() == f"{lines}{path_line}HF_TOKEN=x\n"
+    assert (etc / "environment").read_text() == f"{lines}PATH={merged}\nHF_TOKEN=x\n"
     login = subprocess.run(["sh", "-c", f'PATH=":/bin"; . {etc}/profile.d/00-lium-path.sh; printf "%s" "$PATH"'],
                            capture_output=True, text=True, timeout=30)
     assert (login.stdout, login.stderr) == (f"{image}:", "")
+
+
+@pytest.mark.parametrize("last, ended", [
+    ("FOO=bar", "\n"),
+    ("FOO=bar\\\n", "x\nFOO=bar\n"),  # pam_env joins the x to the open line; the whole one after it wins
+    ("FOO=bar\\", "\nx\nFOO=bar\n"),
+])
+def test_an_open_last_line_does_not_swallow_the_path(tmp_path, last, ended):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "environment").write_text(f"PATH=/bin:/opt/tool/bin\n{last}")
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
+              .replace("/etc/", f"{etc}/"))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": "/opt/conda/bin:/bin"})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert (etc / "environment").read_text() == (
+        f"PATH=/bin:/opt/tool/bin\n{last}{ended}PATH=/opt/conda/bin:/bin:/opt/tool/bin\nHF_TOKEN=x\n"
+    )
+
+
+@pytest.mark.parametrize("image, path", [("/opt/new/bin:/bin", "/opt/new/bin:/bin"), ("/opt/new\n:/bin", SYSTEM_FOLDERS)])
+def test_the_volume_never_keeps_an_earlier_images_path(tmp_path, image, path):
+    stamp_dir, etc, root_ssh = tmp_path / "opt", tmp_path / "etc", tmp_path / "root" / ".ssh"
+    for folder in (stamp_dir, etc, root_ssh):
+        folder.mkdir(parents=True)
+    (stamp_dir / "SHA256SUMS").write_text("sums\n")
+    earlier = "PATH=/opt/old/bin:/bin\nMINE=1"  # the renter's own line, without its newline
+    (root_ssh / "environment").write_text(earlier)
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
+              .replace("/etc/", f"{etc}/").replace("/root/.ssh", str(root_ssh)))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": image})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert (root_ssh / "environment").read_text() == f"{earlier}\nPATH={path}\nHF_TOKEN=x\n"  # sshd takes the last
 
 
 @pytest.mark.parametrize("broken", ["sed fails", "profile.d is a file", "the old login file stays"])
