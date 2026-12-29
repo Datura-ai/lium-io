@@ -224,6 +224,7 @@ async def build_gpu_docker_config_for_executor(
     default_extra: dict | None = None,
     host_probe: PrerunHostProbe | None = None,
     whole_host: bool | None = None,
+    rdma: bool = True,
 ) -> GpuDockerConfig:
     """Resolve structured GPU Docker options for SDK container creation.
 
@@ -256,6 +257,8 @@ async def build_gpu_docker_config_for_executor(
         shared = await _query_shared_nodes(
             ssh_client, is_whole_host_rental=not is_partial_rental, host_probe=host_probe
         )
+        if not rdma:
+            shared = tuple(node for node in shared if not node.startswith("/dev/infiniband/"))
         return build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
     except Exception as exc:
         # 1a: the kernel-truth verdict (a rented UUID absent from procfs) otherwise dies as a bare
@@ -743,7 +746,7 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
     # container, where nvidia-modprobe creates /dev/nvidia-nvswitchctl on every host with the
     # driver loaded; the host dockerd has no such node without a switch and fails the create.
     whole_host_globs = (
-        "$nvswitch_globs /dev/nvidia-nvlink[0-9]* /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
+        "$nvswitch_globs /dev/nvidia-nvlink[0-9]* $rdma_globs"
     )
     if whole_host_only:
         globs = whole_host_globs
@@ -757,8 +760,14 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         '[ -n "$(ls -A /proc/driver/nvidia-nvswitch/devices 2>/dev/null)" ] && '
         'nvswitch_globs="/dev/nvidia-nvswitchctl /dev/nvidia-nvswitch[0-9]*"; '
     )
+    # The verbs devices come from /sys, the host kernel's list: /dev here is a copy from when the executor started, and
+    # a node gone since then fails the create.
+    rdma_prefix = (
+        'rdma_globs=""; for v in /sys/class/infiniband_verbs/uverbs[0-9]*; do '
+        '[ -e "$v" ] && rdma_globs="${rdma_globs:-/dev/infiniband/rdma_cm} /dev/infiniband/${v##*/}"; done; '
+    )
     cmd = (
-        f"{nvswitch_prefix if is_whole_host_rental else ''}for p in {globs}; do "
+        f"{nvswitch_prefix + rdma_prefix if is_whole_host_rental else ''}for p in {globs}; do "
         '[ -e "$p" ] && printf "%s\\n" "$p"; '
         "done"
     )

@@ -151,9 +151,24 @@ def _shared_nodes_on_fake_host(
     for pci_address in switch_pci_addresses:
         (switches / pci_address).mkdir()
     command = shared_device_nodes_command(is_whole_host_rental=is_whole_host_rental)
-    command = command.replace("/dev/", f"{tmp_path}/dev/").replace("/proc/", f"{tmp_path}/proc/")
+    for root in ("dev", "proc", "sys"):
+        command = command.replace(f"/{root}/", f"{tmp_path}/{root}/")
     output = subprocess.run(["sh", "-c", command], capture_output=True, text=True).stdout
     return [line.removeprefix(str(tmp_path)) for line in output.splitlines()]
+
+
+@pytest.mark.parametrize("verbs", [["uverbs0", "uverbs2"], []])
+def test_a_whole_host_gets_only_the_verbs_nodes_its_kernel_lists(tmp_path, verbs):
+    (tmp_path / "dev" / "infiniband").mkdir(parents=True)
+    for node in ("rdma_cm", "uverbs0", "uverbs1", "uverbs2"):  # copied into the executor when it started
+        (tmp_path / "dev" / "infiniband" / node).touch()
+    for node in verbs:
+        (tmp_path / "sys/class/infiniband_verbs" / node).mkdir(parents=True)
+
+    nodes = _shared_nodes_on_fake_host(tmp_path, switch_pci_addresses=[])
+
+    expected = ["rdma_cm", *verbs] if verbs else []
+    assert [node for node in nodes if "infiniband" in node] == [f"/dev/infiniband/{name}" for name in expected]
 
 
 def test_shared_nodes_skip_nvswitch_nodes_on_a_host_without_nvswitch(tmp_path):

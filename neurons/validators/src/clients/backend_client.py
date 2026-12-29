@@ -15,6 +15,7 @@ import bittensor
 from protocol.vc_protocol.compute_requests import (
     DefaultDockerImage,
     DefaultDockerImagesResponse,
+    DefaultJobPauseResponse,
     ExecutorHealthCheckResponse,
     FillerRunActiveResponse,
     NvmlReportAckResponse,
@@ -407,6 +408,15 @@ class BackendClient:
             timeout=15,
         )
         return response.root if response is not None else None
+
+    async def pause_default_job(self, *, miner_hotkey: str, executor_uuid: str) -> DefaultJobPauseResponse | None:
+        """Ask the backend to stop Lium's Default Job on an idle node for a while; the backend decides."""
+        return await self._signed_request(
+            "POST",
+            f"/internal/executors/{executor_uuid}/default-job/pause?miner_hotkey={miner_hotkey}",
+            DefaultJobPauseResponse,
+            timeout=10,
+        )
 
     async def get_pod_rental_active(self, pod_id: str) -> PodRentalActiveResponse | None:
         """Fetch whether the backend still considers a pod rental active."""

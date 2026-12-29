@@ -151,7 +151,7 @@ class JobResult(IncentiveFields):
     rented_gpu_count: int | None = None
     # DAH-5933: the pod ids of the node's own rental in the snapshot this result was scored with, sorted; [] = scored
     # idle, None = not known (kept before this field, or a verdict the snapshot's rental does not match). A kept result
-    # stands in for a later cycle only for this exact rental state (executor_rollout.rental_state_unchanged).
+    # stands in for a later cycle only for this exact rental state (executor_rollout.kept_result_stands_in).
     rental_pod_ids: list[str] | None = None
     # DAH-2467: the free remainder of a partially rented split node. It is always rated at the
     # minimum-split tier and rate, never as a bundle of its own size.
@@ -246,7 +246,8 @@ class JobResult(IncentiveFields):
     # from; scored like the cycle it came from, never published
     carried_for_renter_gpu_reset: bool = Field(default=False, exclude=True)
     # DAH-7118: the node's last pass, credited for a cycle the rental-change rule withholds
-    # (carry_rental_change_passes); never published, never kept as a pass, does not keep the miner active alone
+    # (carry_rental_change_passes) or for a create stop (DAH-7343); never published, never kept as a pass, does not
+    # keep the miner active alone
     carried_for_rental_change: bool = Field(default=False, exclude=True)
     # DAH-5718: the validator's own SSH session died in the port check; no verdict this cycle (withheld at cycle end),
     # only the findings of the checks that finished are published

@@ -1516,6 +1516,35 @@ class HostIpForwardMessages:
     )
 
 
+class SystemDiskMessages:
+    FAILED = MessageTemplate(
+        event="The host's system disk failed",
+        reason="SYSTEM_DISK_FAILED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; score 0, node inactive, no new rentals (a running pod is kept)",
+        remediation=(
+            "Reading the host's own files gave an I/O error, or the kernel turned the system disk read-only. A reboot "
+            "does not repair it. Check `dmesg` for the disk and replace it. The node comes back by itself once this "
+            "check passes."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host system disk not read this cycle",
+        reason="SYSTEM_DISK_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the disk",
+    )
+    OK = MessageTemplate(
+        event="Host system disk answers",
+        reason="SYSTEM_DISK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",
@@ -2027,13 +2056,13 @@ class TenantEnforcementMessages:
         category="policy",
         impact="Proceed",
     )
-    # the run gives no verdict and its kept result is dropped: the cycle saw the rental state change
+    # the run gives no verdict of its own: the idle pass of the cycle before stands in, else the run is withheld
     RENTED_SINCE_CYCLE_START = MessageTemplate(
         event="Executor rented since the cycle started",
         reason="RENTED_SINCE_CYCLE_START",
         severity="info",
         category="policy",
-        impact="Validation halted — no verdict this cycle",
+        impact="Validation halted — the last idle result stands, or no verdict this cycle",
     )
 
 
@@ -4269,7 +4298,8 @@ NO_TASK_TIME_REASONS = (
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create
-# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it
+# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it,
+# but for an idle pass before a create stop (DAH-7343, executor_rollout.kept_result_stands_in)
 RENTED_AFTER_START_REASONS = (
     RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason,
     TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,
