@@ -73,9 +73,11 @@ def test_the_jupyter_launch_is_kept_as_a_root_only_restart_script(tmp_path: Path
     restart = tmp_path / "restart.sh"
     program = source.replace("JUPYTER_RESTART_SCRIPT=/tmp/lium-jupyter-restart.sh", f"JUPYTER_RESTART_SCRIPT={restart}")
     program = program.replace('# Parse command line arguments\n', 'install_python_jupyter() { :; }\nsleep() { :; }\npgrep() { return 0; }\nsh() { echo "LAUNCH $1"; }\n')
+    script = tmp_path / "run_jupyter.sh"  # a file, as in a pod: with `sh -c` the whole text is in this process's cmdline
+    script.write_text(program)
     # Act
     token = "0123abcd"
-    result = subprocess.run(["/bin/sh", "-c", program, "run_jupyter.sh", "--pass" + f"word={token}", "--port=9001"],
+    result = subprocess.run(["/bin/sh", str(script), "--pass" + f"word={token}", "--port=9001"],
                             capture_output=True, text=True, timeout=5)
     # Assert: launched through the kept script, which carries the same token, port and root and is readable by root only.
     assert f"LAUNCH {restart}" in result.stdout, result.stdout + result.stderr
