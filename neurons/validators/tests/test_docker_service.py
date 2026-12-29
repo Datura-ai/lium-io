@@ -9302,6 +9302,7 @@ async def test_create_container_fresh_sizing_uses_effective_values(
     )
     monkeypatch.setattr(docker_service, "_disk_limit_beside_cached_model", AsyncMock(return_value=beside_model_gb))
     monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="vloopback"))
+    monkeypatch.setattr(docker_service, "_attached_s3fs_volume", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
     client = docker_service.rental_docker_client_factory.client
     start = client.run_container

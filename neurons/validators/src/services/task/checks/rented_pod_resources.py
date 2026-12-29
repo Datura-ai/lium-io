@@ -482,8 +482,9 @@ def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
         and reachable_memory < MIN_RENTAL_MEMORY_SHARE * deployed_memory_gb * 2**30
     ):
         findings.append("memory_reduced")
-    # created with no swap (Memory == MemorySwap) yet the kernel lets it swap: the host raised the limit after create
-    if pod.memory_bytes > 0 and pod.memory_swap == pod.memory_bytes and _swap_allowed(pod.swap_max_chain):
+    # created with no swap (MemorySwap is Memory, plus 1 byte on newer rentals) yet the kernel lets it swap: the limit
+    # was raised after create
+    if pod.memory_bytes > 0 and pod.memory_swap - pod.memory_bytes in (0, 1) and _swap_allowed(pod.swap_max_chain):
         findings.append(SWAP_FINDING)
     if pod.proc_fuse_disconnected:
         findings.append(PROC_FUSE_FINDING)

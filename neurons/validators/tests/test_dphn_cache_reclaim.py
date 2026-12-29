@@ -399,17 +399,33 @@ async def test_the_tight_disk_reclaim_keeps_a_providers_job_cache_lookalike(clea
 CHECK_ID = "a1" * 32
 
 
-def test_only_never_started_capability_checks_are_picked():
+@pytest.mark.parametrize(
+    "name",
+    [
+        # machine_scrape
+        "lium_capability_check_12_0a1b2c",
+        "lium_storage_check_12_0a1b2c",
+        "lium_egress_probe_12_0a1b2c",
+        # liumd
+        "lium_capability_check_4242_18f3d5c07e9b1a20",
+        "lium_storage_check_4242_18f3d5c07e9b1a20",
+        "lium_egress_probe_4242_1798035945555157572",
+    ],
+)
+def test_only_old_never_started_checks_are_picked(name):
     listing = "\n".join(
         [
-            f"{CHECK_ID} lium_capability_check_12_0a1b2c",
+            f"{CHECK_ID} {name} 2 hours ago",
+            # a check that is about to start
+            f"{'c4' * 32} {name} 30 seconds ago",
+            f"{'c5' * 32} {name} About a minute ago",
             # a short or non-hex id is not a container id docker prints, so it is never removed
-            "a1 lium_capability_check_12_0a1b2c",
+            f"a1 {name} 2 hours ago",
             # a provider's container: a lookalike name, or an unnamed executor-image diagnostic, survives
-            "b2 lium_capability_check_backup",
-            "b3 lium_capability_check_12_0a1b2c_mine",
-            "b4 eager_kalam",
-            "c3 executor",
+            f"{'b2' * 32} {name.rsplit('_', 2)[0]}_backup 2 hours ago",
+            f"{'b3' * 32} {name}_mine 2 hours ago",
+            f"{'b4' * 32} eager_kalam 2 hours ago",
+            f"{'c3' * 32} executor 2 hours ago",
         ]
     )
 
@@ -422,7 +438,7 @@ async def test_the_stale_cleanup_removes_never_started_check_containers(cleanup)
         async def run(self, command: str, *args, **kwargs):
             if "status=created" in command:
                 self.commands.append(command)
-                body = f"{CHECK_ID} lium_capability_check_12_0a1b2c"
+                body = f"{CHECK_ID} lium_capability_check_12_0a1b2c 3 days ago"
                 return SimpleNamespace(exit_status=0, stdout=body, stderr="")
             return await super().run(command, *args, **kwargs)
 
