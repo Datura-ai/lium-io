@@ -264,19 +264,24 @@ async def test_the_port_message_states_a_measurement_only_when_one_was_taken(con
         assert result.event.remediation.startswith(prefix)
 
 @pytest.mark.asyncio
-async def test_stale_pod_fails_insufficient_ports(context_factory):
+@pytest.mark.parametrize(
+    "port_range, advice", [(DECLARED_RANGE, "Widen RENTING_PORT_RANGE"), (None, "RENTING_PORT_RANGE is not set")]
+)
+async def test_stale_pod_fails_insufficient_ports(context_factory, port_range, advice):
     ctx = run_context(
         context_factory,
         connectivity(HostNetworkBatch(reachable=2), PublishedPorts(), PublishedPorts()),
         rented_data=rented_with_one_pod(),
         ssh=DummySSHClient(pod_running=False),
         backend=DummyBackendClient(active=False),
+        port_range=port_range,
     )
 
     _, ctx = await apply(ctx, PortConnectivityCheck())
     _, ctx = await apply(ctx, PortCountCheck())
     tenant_result, _ = await apply(ctx, TenantEnforcementCheck())
 
+    assert tenant_result.event.remediation.startswith(advice)
     assert TenantEnforcementCheck.fatal is True
     assert tenant_result.passed is False
     assert tenant_result.event.reason_code == PortCountMessages.INSUFFICIENT_PORTS.reason
@@ -623,9 +628,11 @@ async def test_ports_held_by_our_filler_are_not_reported_as_answering(context_fa
 @pytest.mark.parametrize(
     ("declared", "advice"),
     [
-        ({"port_range": None}, "RENTING_PORT_RANGE is not set, so Lium tried the ports from 20000 up."),
+        ({"port_range": None}, "RENTING_PORT_RANGE is not set, so Lium tried ports 20000-65535."),
         ({"port_range": "41000-41100"}, "Widen RENTING_PORT_RANGE"),
         ({"port_range": None, "port_mappings": "[[40001, 50001]]"}, "Widen RENTING_PORT_RANGE"),
+        ({"port_range": None, "port_mappings": "[]"}, "RENTING_PORT_MAPPINGS lists no ports, so Lium tried none."),
+        ({"port_range": "41000-41100", "port_mappings": "[]"}, "RENTING_PORT_MAPPINGS lists no ports, so Lium tried none."),
     ],
 )
 async def test_a_node_without_a_port_range_is_told_to_set_one(context_factory, declared, advice):
@@ -764,6 +771,25 @@ def stale_split_ctx(context_factory, probe, last_port, filler_ports=(), rented_n
     return ctx.model_copy(
         update={"state": replace(ctx.state, gpu_count=8, supports_gpu_splitting=True, gpu_splitting_min_count=1)}
     )
+
+
+@pytest.mark.asyncio
+async def test_a_split_node_without_a_port_range_is_told_to_set_one(context_factory):
+    probe = Firewalled(blocked=set(range(20023, 65536)))
+    ctx = run_context(context_factory, connectivity(probe, probe, probe), port_range=None)
+    ctx = ctx.model_copy(
+        update={"state": replace(ctx.state, gpu_count=8, supports_gpu_splitting=True, gpu_splitting_min_count=1)}
+    )
+
+    _, ctx = await apply(ctx, PortConnectivityCheck())
+    result, _ = await apply(ctx, PortCountCheck())
+
+    assert result.passed is False
+    assert result.event.remediation.startswith(
+        "23 renting ports answered, 24 required. Open at least 24 renting ports for this node's 8 GPU splits "
+        "(3 per split): RENTING_PORT_RANGE is not set, so Lium tried ports 20000-65535."
+    )
+    assert "RENTING_PORT_MAPPINGS" in result.event.remediation
 
 
 @pytest.mark.asyncio
