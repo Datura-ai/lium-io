@@ -91,21 +91,43 @@ def test_the_jupyter_launch_is_kept_as_a_root_only_restart_script(tmp_path: Path
     assert subprocess.run(["/bin/sh", "-n", str(restart)]).returncode == 0
 
 
-def test_the_previous_jupyter_on_the_port_is_stopped_before_the_new_one_starts() -> None:
-    # Arrange: a rebooted pod's old Jupyter on our port, and one on another port that begins with the same digits
-    old, other = (
-        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "/opt/jupyter-env/bin/jupyter-lab", f"--port={port}"])
-        for port in (800, 8000)
-    )
+def test_the_previous_jupyter_on_the_port_is_stopped_before_the_new_one_starts(tmp_path: Path) -> None:
+    # Arrange: Python runs a file whose path is Jupyter's, as in a pod; the path is swapped for one the test may write
     source = (Path(__file__).parents[1] / "run_jupyter.sh").read_text()
     functions = source.split('# Parse command line arguments\nparse_arguments "$@"')[0]
+    functions = functions.replace("/opt/jupyter-env/bin", str(tmp_path)).replace("[j]upyter", "jupyter")
+    program = (
+        "import socket, sys, time\n"
+        "s = socket.socket()\n"
+        "if sys.argv[1] != 'none': s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen()\n"
+        "print(s.getsockname()[1] if sys.argv[1] != 'none' else 0, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    jupyter, renter = tmp_path / "jupyter-lab", tmp_path / "watch.py"
+    for file in (jupyter, renter):
+        file.write_text(program)
+    started: list[subprocess.Popen[str]] = []
+
+    def start(file: Path, listen: str, *arguments: str) -> tuple[subprocess.Popen[str], int]:
+        process = subprocess.Popen([sys.executable, str(file), listen, *arguments], stdout=subprocess.PIPE, text=True)
+        started.append(process)
+        assert process.stdout is not None
+        return process, int(process.stdout.readline())
+
     try:
+        listening, port = start(jupyter, "0")
+        starting, _ = start(jupyter, "none", f"--port={port}")
+        moved, _ = start(jupyter, "0", f"--port={port}")
+        longer_port, _ = start(jupyter, "none", f"--port={port}0")
+        names_the_path, _ = start(renter, "none", str(jupyter), f"--port={port}")
         # Act
-        subprocess.run(["/bin/sh", "-c", functions + "\nJUPYTER_PORT=800\nstop_previous_jupyter\n"], check=True, timeout=20)
-        # Assert
-        assert old.wait(timeout=5) == -signal.SIGTERM
-        assert other.poll() is None
+        subprocess.run(["/bin/sh", "-c", functions + f"\nJUPYTER_PORT={port}\nstop_previous_jupyter\n"], check=True, timeout=40)
+        # Assert: only the one on the port and the one about to take it are ended
+        assert listening.wait(timeout=5) == -signal.SIGTERM
+        assert starting.wait(timeout=5) == -signal.SIGTERM
+        assert [process.poll() for process in (moved, longer_port, names_the_path)] == [None, None, None]
         assert source.index("\n    stop_previous_jupyter\n") < source.index('sh "$JUPYTER_RESTART_SCRIPT"')
     finally:
-        old.kill()
-        other.kill()
+        for process in started:
+            process.kill()
+            process.wait()

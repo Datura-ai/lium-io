@@ -205,13 +205,31 @@ detect_shell() {
     fi
 }
 
+# The ports, in hex, on which the process of this /proc directory listens
+listening_ports() {
+    sockets=$(ls -l "$1/fd" 2>/dev/null)
+    cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | while read -r _ address _ state _ _ _ _ _ inode _; do
+        [ "$state" = 0A ] || continue
+        case "$sockets" in *"socket:[$inode]"*) echo "${address##*:}" ;; esac
+    done
+}
+
 # A rebooted pod keeps its files, so the executor may already have started the old token's Jupyter on this port; the new
 # one would then move to the next port, where the pod's link does not lead
 stop_previous_jupyter() {
+    hex_port=$(printf '%04X' "$JUPYTER_PORT")
     for signal in TERM TERM TERM TERM TERM KILL; do
-        # the whole argument: port 800 must not match --port=8000
         pids=$(for cmdline in $(grep -ls '/opt/jupyter-env/bin/[j]upyter' /proc/[0-9]*/cmdline); do
-            tr '\0' '\n' < "$cmdline" | grep -qxF -e "--port=$JUPYTER_PORT" && echo "$cmdline"
+            # the program Python runs, not a renter's process that only names this path
+            tr '\0' '\n' < "$cmdline" | sed -n 2p | grep -qxE '/opt/jupyter-env/bin/jupyter(-lab)?' || continue
+            ports=$(listening_ports "${cmdline%/cmdline}")
+            if [ -n "$ports" ]; then
+                echo "$ports" | grep -qx "$hex_port" || continue
+            else
+                # still starting: it will take the port it was given
+                tr '\0' '\n' < "$cmdline" | grep -qxF -e "--port=$JUPYTER_PORT" || continue
+            fi
+            echo "$cmdline"
         done 2>/dev/null | cut -d/ -f3) || true
         [ -n "$pids" ] || return 0
         kill -s "$signal" $pids 2>/dev/null || true
