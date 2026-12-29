@@ -1,6 +1,7 @@
 """DAH-9162: the validator asks the backend to pause Default Job, and reads the next run on idle cards."""
 
 import logging
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -10,7 +11,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedExecutorsResponse,
     RentedPod,
 )
-from services.matrix_validation_service import AllCardsProbe, ValidationResult
+from services.matrix_validation_service import UUID_MISMATCH_ERROR_PREFIX, AllCardsProbe, ValidationResult
 from services.redis_service import RENTAL_PROBE_FAILED_PREFIX, RENTAL_PROBE_OK_PREFIX
 from services.task.checks import capability, rental_probe
 from services.task.checks.capability import CapabilityCheck
@@ -215,16 +216,23 @@ async def test_an_unreadable_pause_mark_keeps_the_run_log_only(context_factory, 
 
 
 @pytest.mark.asyncio
-async def test_a_refused_pause_leaves_the_next_run_as_it_was(context_factory, services):
-    services.backend.pause_default_job.return_value = DefaultJobPauseResponse(paused=False)
-    await _pass_of(context_factory, services, rented_data=_held_by_default_job())
-    await _pass_of(context_factory, services, rented_data=_held_by_default_job())
-    services.validation.card_reasons = ("", "no_answer")
+async def test_a_card_that_waits_for_its_own_full_check_is_not_preceded_by_a_pause(
+    context_factory, services, monkeypatch
+):
+    monkeypatch.setattr(capability.settings, "FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES", 96)
+    no_answer = ValidationResult(
+        success=False,
+        error_message=f"{UUID_MISMATCH_ERROR_PREFIX}: expected 'x', got 'None'",
+        returned_uuid="None",
+        stderr="no CUDA-capable device is detected",
+    )
+    services.validation.validate_gpu_model_and_process_job = AsyncMock(return_value=no_answer)
 
-    await _pass_of(context_factory, services)
+    result = await _pass_of(context_factory, services, rented_data=_held_by_default_job())
 
-    services.backend.pause_default_job.assert_awaited_once()
-    assert services.redis.store[PROBE_PASS_KEY] == rental_probe._PASS_REVOKED_VALUE
+    assert result.passed
+    assert f"gpu_model_full_check_due:miner-hotkey:{NODE}" in services.redis.store
+    services.backend.pause_default_job.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -555,6 +555,8 @@ async def _ask_to_pause_default_job_for_all_cards_proof(ctx: Context) -> None:
     gpu_count = (ctx.state.specs.get("gpu") or {}).get("count") or 0
     if gpu_count <= 1 or not _is_default_job_pause_canary(ctx) or await has_standing_failure(ctx):
         return
+    if await _full_check_due_card(ctx) is not None:
+        return  # the next pass stops the filler itself and judges that card
     if await _redis_flag(ctx, _allcards_judged_key(ctx), default=True):
         return
     try:
@@ -573,9 +575,6 @@ async def _ask_to_pause_default_job_for_all_cards_proof(ctx: Context) -> None:
         miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid
     )
     paused = answer.paused if answer is not None else None
-    if paused is False:
-        # still today's ask, but no pause follows it
-        await _redis_set(ctx, DEFAULT_JOB_PAUSE_ASKED_KEY, DEFAULT_JOB_PAUSE_ASKED_AT_MOST_ONCE_PER_SECONDS, value="0")
     logger.info(_m("Default Job pause asked", extra=get_extra_info({**ctx.default_extra, "paused": paused})))
 
 
