@@ -1592,7 +1592,9 @@ signed_driver_packages() {
     for kernel in $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
         | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }'); do
         kernel=${1/nvidia-driver/linux-modules-nvidia}-$kernel
-        [ -z "$(apt_candidate "$kernel")" ] || modules="$modules$kernel "
+        # the fix removes DKMS, so every installed kernel needs signed modules: any of them may boot
+        [ -n "$(apt_candidate "$kernel")" ] || return 0
+        modules="$modules$kernel "
     done
     [ -z "$modules" ] || echo "$modules$1 ${1/driver/dkms}-"
 }
@@ -1760,6 +1762,7 @@ data_root_should_hold_the_images() {
     store=$(image_dir); root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
     [ -d "$store" ] && [ -d "$root" ] && [ "$store" != "$root" ] || return 1
     [ -z "$(docker ps -aq 2>&1)$(docker images -q 2>&1)" ] || return 1
+    ! compgen -G "$root/containers/*/config.v2.json" >/dev/null || return 1   # containers the other store hides
     case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs | btrfs) ;; *) return 1 ;; esac
     [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
     [ "$(df -Pk "$root" | awk 'NR == 2 {print $4}')" -gt "$(df -Pk "$store" | awk 'NR == 2 {print $4}')" ]
@@ -1782,7 +1785,7 @@ check_free_disk_for_node() {
         pf_pass "Free disk ${free_gb} GB on $data_root >= ${needed_gb} GB for the node's images and the validators' ${MIN_FREE_STORAGE_GB} GB storage test."
         return 0
     fi
-    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended, then follow https://docs.lium.io/providers/nodes/docker-storage"
+    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended and 'sudo docker ps -q --filter name=lium-storage-' prints nothing (a backup or restore can outlive its rental), then follow https://docs.lium.io/providers/nodes/docker-storage"
     if [ "$data_root" = "$(host_path /var/lib/containerd)" ]; then
         remedy="$remedy (\"Turn off the containerd image store\": Docker keeps its images in $data_root whatever data-root says)."
     fi

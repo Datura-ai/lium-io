@@ -478,6 +478,15 @@ def test_with_secure_boot_the_fix_is_ubuntus_signed_driver(tmp_path, installed, 
     assert ("Secure Boot is on and refuses a driver built on this machine" in out) == installed
 
 
+def test_secure_boot_fix_keeps_dkms_when_an_installed_kernel_has_no_signed_modules(tmp_path, monkeypatch):
+    monkeypatch.setitem(STUBS, "mokutil", "#!/bin/bash\necho SecureBoot enabled\n")
+    monkeypatch.setitem(STUBS, "apt-cache", '#!/bin/bash\n[[ "$2" != *-nvidia ]] && echo "Candidate: 580.178.04"\n')
+    env = {"STUB_NV_DRIVER": "580.65.06", "STUB_DPKG": "ii  linux-image-generic\\nii  linux-image-nvidia\\n"}
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env)
+    assert rc == 1 and "turn it off in the BIOS/UEFI setup" in out
+    assert "nvidia-dkms-580-server-" not in out
+
+
 def test_blackwell_without_a_driver_gets_the_open_module_from_pci(tmp_path):
     env = {"STUB_LSPCI": "17:00.0 3D controller: NVIDIA Corporation GB100 [B200] (rev a1)"}
     rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env, without=("nvidia-smi",))
@@ -523,7 +532,7 @@ def test_free_disk_needs_room_for_the_images_before_the_first_pull(tmp_path):
     assert "Use a disk of at least 140 GB" in out
 
 
-def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images=""):
+def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images="", classic_container=False):
     """data-root on a 200 GB disk, Docker 29's image store on the system disk with 46 GB free."""
     bin_dir = _bin_dir(tmp_path, with_jq=False)
     for name, body in {
@@ -539,6 +548,10 @@ def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_dev
         (bin_dir / name).unlink(missing_ok=True)  # may be a link to the real tool
         (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
         (bin_dir / name).chmod(0o755)
+    files = {"var/lib/containerd/.keep": "", "var/lib/docker/.keep": ""}
+    if classic_container:
+        files["var/lib/docker/containers/abc123/config.v2.json"] = "{}"
+    return files
 
 
 @pytest.mark.parametrize(
@@ -546,6 +559,7 @@ def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_dev
     [
         ({}, True),
         ({"images": "abc123"}, False),       # switching would hide what Docker already has
+        ({"classic_container": True}, False),
         ({"root_fs": "btrfs"}, True),
         ({"root_fs": "zfs"}, False),         # Ubuntu 22.04's ZFS can't carry overlay2
         ({"root_device": "1"}, False),       # one disk: nothing to win
@@ -553,15 +567,14 @@ def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_dev
 )
 def test_the_images_go_to_the_owners_docker_disk_only_while_docker_is_empty(tmp_path, monkeypatch, host, moves):
     # 29 Dec 2026: a 200 GB disk at /var/lib/docker stayed empty and VerifyX found 48 GB on the system disk
-    _host_with_docker_on_its_own_disk(tmp_path, **host)
+    files = _host_with_docker_on_its_own_disk(tmp_path, **host)
     monkeypatch.setattr(sys.modules[__name__], "_bin_dir", lambda *a, **k: tmp_path / "bin")
-    files = {"var/lib/containerd/.keep": "", "var/lib/docker/.keep": ""}
     rc, _, _ = run_check(tmp_path, "data_root_should_hold_the_images", files=files)
     assert (rc == 0) == moves
     rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", files=files)
     assert rc == 1 and "FIX  Free disk 46.0 GB on " in out and "/var/lib/containerd is below 130 GB" in out
     # the node may be rented: drain first and follow the guide, no inline switch or restart
-    assert "wait until every rental on the node has ended" in out and "docs.lium.io/providers/nodes/docker-storage" in out
+    assert "wait until every rental on the node has ended" in out and "name=lium-storage-' prints nothing" in out and "docs.lium.io/providers/nodes/docker-storage" in out
     assert "containerd-snapshotter" not in out and "systemctl restart docker" not in out
 
 
