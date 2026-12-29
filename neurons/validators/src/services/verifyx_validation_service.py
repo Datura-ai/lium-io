@@ -747,7 +747,8 @@ class VerifyXValidationService:
         # A run that cannot record itself stops too. The leader first: one that has not made its group yet dies
         # before it can start the run, and the group signal then takes any run it started
         return (
-            f"{start}{{ echo $! > pid.new && mv pid.new pid && [ ! -e gone ]; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
+            executor_payload.END_KEPT_PULL
+            + f"{start}{{ echo $! > pid.new && mv pid.new pid && [ ! -e gone ]; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
             f"wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
         )
 

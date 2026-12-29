@@ -264,7 +264,6 @@ from services.rental_docker_observability import (
     run_logged_rental_docker_sdk_operation,
 )
 from services.executor_api_client import ExecutorApiClient, applies_rental_egress
-from services.executor_payload import SAME_MOUNT_NS
 from services.pod_layer_keep import (
     LAYER_START_TIMEOUT_SECONDS,
     KeptLayer,
@@ -3657,13 +3656,12 @@ class _InflightCreateRegistry:
 # Redis if the two ever land in different processes.
 inflight_creates = _InflightCreateRegistry()
 
-# DAH-8833: a renter's pod deleted mid-pull leaves its download running this long on the node
-_KEPT_PULL = "timeout 900 /usr/bin/docker pull"
-# Ends that pull ($p) within about a second of a speed check's start on the node (VerifyX over SSH or liumd, the
-# container download probe), as the executor ends its own pre-pull, or past the limits of `_image_disk_is_low`: the
-# executor container's `/` is on Docker's disk. The pattern does not match the shell that runs it.
+# DAH-8833: ends a kept pull ($p) while a speed check runs on the node (VerifyX over SSH or liumd, the container
+# download probe; before its sample each waits for that end, END_KEPT_PULL) or past the limits of `_image_disk_is_low`:
+# the executor container's `/` is on Docker's disk. The pattern matches neither its own shell nor an image's name.
 _WATCH_KEPT_PULL = (
-    "while kill -0 $p && ! pgrep -f 'verifyx(_executor.py|-worker)|lium_d[l]' && df -P -B1 / | awk 'NR==2 "
+    "while kill -0 $p && ! pgrep -f 'verifyx_executor.py --see[d]|liumd ru[n]| verifyx-worke[r]|lium_dl_net nam[e]' && "
+    "df -P -B1 / | awk 'NR==2 "
     f"{{ok = $4 >= {DPHN_CACHE_LISTING_FLOOR_GB * 1024**3} && $3*100 <= {MAX_DISK_UTILIZATION_PERCENT}*($3+$4)}} "
     "END {exit !ok}'; do sleep 1; done; kill $p"
 )
@@ -13100,11 +13098,11 @@ class DockerService:
                     if not await _image_disk_is_low(ssh_client):
                         _kept_pulls[executor_key(payload)] = payload.docker_image
                         log = "/tmp/lium-kept-pull.log"
-                        pull = f"{_KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
-                        # it has joined once it lists the layers
+                        pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
+                        # it has joined once it lists the layers; it is gone when a speed check runs
                         await ssh_client.run(
                             f"nohup sh -c {shlex.quote(pull)} >{log} 2>&1 </dev/null & "
-                            f"for i in 1 2 3 4 5 6 7 8; do sleep 1; grep -q 'fs layer' {log} && break; done"
+                            f"for i in $(seq 40); do sleep 0.2; kill -0 $! && ! grep -q 'fs layer' {log} || break; done"
                         )
         finally:
             await docker_client.aclose()
@@ -14266,7 +14264,7 @@ class DockerService:
                         if _kept_pulls.pop(executor_key(payload), payload.docker_image) != payload.docker_image:
                             # a download nobody waits for must not slow this one
                             with contextlib.suppress(Exception):
-                                await ssh_client.run(f"pkill -f {SAME_MOUNT_NS} -- '^{_KEPT_PULL}'", timeout=10)
+                                await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=10)
                         await self.stream_log(
                             f"Pulling docker image {payload.docker_image}",
                             "success",

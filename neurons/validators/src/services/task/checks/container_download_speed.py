@@ -14,6 +14,7 @@ import aiohttp
 from core.config import settings
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
+from services.executor_payload import END_KEPT_PULL
 from services.rental_docker_sdk import RENTAL_NETWORK_LABELS, RENTAL_NETWORK_NAME, RENTAL_NETWORK_OPTIONS
 from services.node_host import trusted_session
 
@@ -265,7 +266,7 @@ def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT, *, stdin: 
     """
     runtime = "--runtime=sysbox-runc " if sysbox else ""
     return (
-        f"net=bridge; {ENSURE_RENTAL_NETWORK} && net={RENTAL_NETWORK_NAME}; echo \"{MARKER}_net name=$net\"; "
+        f"{END_KEPT_PULL}net=bridge; {ENSURE_RENTAL_NETWORK} && net={RENTAL_NETWORK_NAME}; echo \"{MARKER}_net name=$net\"; "
         f"/usr/bin/docker run --rm {'-i ' if stdin else ''}--network \"$net\" {runtime}--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} "
         f"-c {shlex.quote(script)}"
     )

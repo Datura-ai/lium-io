@@ -37,6 +37,7 @@ from services.executor_api_client import (
     parse_answer,
     sign_intent,
 )
+from services.executor_payload import END_KEPT_PULL
 
 from core.config import settings
 
@@ -58,7 +59,7 @@ def liumd_paths_sh() -> str:
 
 
 def liumd_command() -> str:
-    return liumd_paths_sh() + 'exec "$b" run'
+    return END_KEPT_PULL + liumd_paths_sh() + 'exec "$b" run'
 
 
 # The refusal codes each exit status may carry (lium.local_verify/1's ErrorCode). Anything else in

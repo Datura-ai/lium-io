@@ -9,12 +9,16 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from payload_models.payloads import ContainerDeleteRequest, FailedContainerRequest, WorkloadKind
 from services.docker_service import _WATCH_KEPT_PULL, DockerService, executor_key, inflight_creates
+from services.executor_payload import END_KEPT_PULL, KEPT_PULL
+from services.liumd_exec_client import liumd_command
 from services.task.checks.container_download_speed import download_speed_command
+from services.verifyx_validation_service import VerifyXValidationService
 from test_deploy_optimizations import _docker_client, _patch_happy, _payload, _run, _ssh_client
 
 
@@ -97,7 +101,9 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
     ("running", "free_gb", "used_gb", "goes_on"),
     [
         (_WATCH_KEPT_PULL, 101, 900, True),  # its own shell is no speed check
+        (f"{KEPT_PULL} renter/lium_dl_net:verifyx-worker", 101, 900, True),  # nor is an image's name
         ("python /root/app/src/verifyx_executor.py --seed 1", 101, 900, False),
+        ("/usr/local/bin/liumd run", 101, 900, False),
         ("/usr/local/bin/liumd verifyx-worker", 101, 900, False),
         (download_speed_command(False), 101, 900, False),
         ("sshd", 99, 100, False),
@@ -118,6 +124,41 @@ def test_a_kept_download_ends_when_a_speed_check_starts_or_the_disk_is_low(tmp_p
     )
 
     assert done.stdout == ("downloaded\n" if goes_on else "")
+
+
+@pytest.mark.asyncio
+async def test_a_pod_deleted_while_a_speed_check_runs_leaves_its_pull_at_once(tmp_path, monkeypatch):
+    """DAH-8833: VerifyX already runs, so the kept download ends before it lists a layer; ours waited 8 s for that."""
+    monkeypatch.setattr("services.docker_service._image_disk_is_low", AsyncMock(return_value=False))
+    payload, ssh_client = _payload(), Mock(run=AsyncMock())
+    await DockerService._leave_pull(ssh_client, Mock(aclose=AsyncMock()), payload)
+    command = ssh_client.run.await_args.args[0].replace(f"/usr/bin/docker pull {payload.docker_image}", "sleep 30")
+    assert "900 sleep 30 & p=$!" in command
+    (tmp_path / "pgrep").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "pgrep").chmod(0o755)
+
+    subprocess.run(
+        ["sh", "-c", command.replace("/tmp/", f"{tmp_path}/")],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}, check=True, timeout=5,
+    )
+
+
+def test_a_speed_check_samples_only_once_the_kept_download_has_ended():
+    """DAH-8833: the download looks for a check once a second; one that starts right after a look sampled beside it."""
+    verifyx = VerifyXValidationService()._verifyx_command(None, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx")
+    for check in (verifyx, liumd_command(), download_speed_command(False)):
+        assert check.startswith(END_KEPT_PULL)
+
+    slow_to_end = "trap 'trap : TERM; sleep 0.5; exit' TERM; echo up; while :; do sleep 0.1; done"
+    pull = subprocess.Popen(
+        ["bash", "-c", f'exec -a "{KEPT_PULL} renter/app:1" bash -c "$0"', slow_to_end], stdout=subprocess.PIPE
+    )
+    try:
+        assert pull.stdout.readline() == b"up\n"
+        subprocess.run(["sh", "-c", END_KEPT_PULL], check=True, timeout=10)
+        assert pull.poll() is not None
+    finally:
+        pull.kill()
 
 
 @pytest.mark.asyncio
