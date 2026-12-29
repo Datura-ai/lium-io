@@ -13108,7 +13108,8 @@ class DockerService:
                     )
                 finally:
                     await docker_client.aclose()
-                # a speed check that starts meanwhile waits for this (END_KEPT_PULL)
+                # a speed check that starts meanwhile waits for this (END_KEPT_PULL); when the close above fails or
+                # outlasts the timeout the log stays, and the check measures nothing
                 await ssh_client.run(f"rm -f {log}")
                 # only now: ours would run on beside a speed check for as long as this read takes
                 low = await _image_disk_is_low(ssh_client)

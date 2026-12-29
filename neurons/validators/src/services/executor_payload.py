@@ -45,11 +45,15 @@ SAME_MOUNT_NS = '--ns "$$" --nslist mnt'
 KEPT_PULL = "timeout -k 3 900 /usr/bin/docker pull"
 # its log; _leave_pull removes it once the deleted pod's own pull has ended, so while it exists that one may still run
 KEPT_PULL_LOG = "/tmp/lium-kept-pull.log"
-# Ends it and waits until both are gone (5 s at most; its -k kills it after 3). Every speed check runs this before it
-# samples: the download's own look for a check comes only once a second.
+# exit status of a speed check that found one of the two still there after the wait: it has measured nothing
+PULL_NOT_ENDED = 75
+# Ends it and waits until both are gone (5 s at most; its -k kills it after 3), else exits. Every speed check runs this
+# before it samples: the download's own look for a check comes only once a second. A log older than 15 minutes is from
+# a handoff that broke off: by then the create has closed that pull's connection, or TCP has given up on it.
 END_KEPT_PULL = (
-    f"for i in $(seq 25); do pkill -f {SAME_MOUNT_NS} -- '^{KEPT_PULL}' || [ -e {KEPT_PULL_LOG} ] || break; "
-    f"sleep 0.2; done; rm -f {KEPT_PULL_LOG}; "
+    f"find {KEPT_PULL_LOG} -mmin +15 -delete 2>/dev/null; i=0; "
+    f"while pkill -f {SAME_MOUNT_NS} -- '^{KEPT_PULL}' || [ -e {KEPT_PULL_LOG} ]; do "
+    f"i=$((i+1)); [ $i -le 25 ] || exit {PULL_NOT_ENDED}; sleep 0.2; done; "
 )
 
 

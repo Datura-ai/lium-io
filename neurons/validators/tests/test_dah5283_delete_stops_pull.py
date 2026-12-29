@@ -16,10 +16,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from payload_models.payloads import ContainerDeleteRequest, FailedContainerRequest, WorkloadKind
 from services.docker_service import _WATCH_KEPT_PULL, DockerService, executor_key, inflight_creates
-from services.executor_payload import END_KEPT_PULL, KEPT_PULL, KEPT_PULL_LOG
+from services.executor_payload import END_KEPT_PULL, KEPT_PULL, KEPT_PULL_LOG, PULL_NOT_ENDED
 from services.liumd_exec_client import liumd_command
 from services.task.checks.container_download_speed import download_speed_command
-from services.verifyx_validation_service import VerifyXValidationService
+from services.verifyx_validation_service import SSHCapture, VerifyXValidationService
 from test_deploy_optimizations import _docker_client, _patch_happy, _payload, _run, _ssh_client
 
 
@@ -172,6 +172,33 @@ def test_a_speed_check_samples_only_once_the_kept_download_has_ended(tmp_path):
     assert check.poll() is None
     log.unlink()
     assert check.wait(timeout=3) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_speed_check_measures_nothing_while_the_deleted_pods_pull_outlasts_its_wait(tmp_path, monkeypatch):
+    """DAH-8833 review: after 5 s the check removed the handoff's log itself and sampled beside the pod's own pull."""
+    log = tmp_path / "lium-kept-pull.log"
+    log.touch()
+    check = END_KEPT_PULL.replace("/tmp/", f"{tmp_path}/").replace("sleep 0.2", "sleep 0.01") + "echo sampled"
+
+    async def run(*_):
+        done = subprocess.run(["sh", "-c", check], capture_output=True, text=True, timeout=20)
+        return SSHCapture(stdout=done.stdout, stderr=done.stderr, exit_status=done.returncode)
+
+    verifyx = VerifyXValidationService()
+    module = "services.verifyx_validation_service"
+    monkeypatch.setattr(f"{module}.executor_arch", AsyncMock(return_value="x86_64"))
+    monkeypatch.setattr(f"{module}.sha256_from_executor", AsyncMock(return_value="same"))
+    monkeypatch.setattr(verifyx, "lib_sha256", lambda source: "same")
+    monkeypatch.setattr(verifyx, "prepare_verifyx_challenge", lambda *a, **k: Mock(log_extra={}, seed=1, cipher_text="c"))
+    monkeypatch.setattr(verifyx, "_run_ssh_command", run)
+
+    # None is no verdict, not a failed check; and the log is still there for the next check
+    assert await verifyx.validate_verifyx_and_process_job(None, None, {}, {}, run_dir=".vx") is None
+    assert await run() == SSHCapture(stdout="", stderr="", exit_status=PULL_NOT_ENDED)
+
+    os.utime(log, (time.time() - 17 * 60,) * 2)  # a handoff that broke off holds no check for good
+    assert (await run()).stdout == "sampled\n"
 
 
 @pytest.mark.asyncio

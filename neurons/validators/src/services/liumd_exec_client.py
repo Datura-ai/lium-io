@@ -37,7 +37,7 @@ from services.executor_api_client import (
     parse_answer,
     sign_intent,
 )
-from services.executor_payload import END_KEPT_PULL
+from services.executor_payload import END_KEPT_PULL, PULL_NOT_ENDED
 
 from core.config import settings
 
@@ -58,8 +58,8 @@ def liumd_paths_sh() -> str:
     )
 
 
-def liumd_command() -> str:
-    return END_KEPT_PULL + liumd_paths_sh() + 'exec "$b" run'
+def liumd_command(samples_speed: bool = True) -> str:
+    return (END_KEPT_PULL if samples_speed else "") + liumd_paths_sh() + 'exec "$b" run'
 
 
 # The refusal codes each exit status may carry (lium.local_verify/1's ErrorCode). Anything else in
@@ -159,7 +159,8 @@ class LiumdExecClient:
             # env={} and send_env=[] override whatever the connection's options would send;
             # () would mean "the connection's defaults".
             process = await ssh.create_process(
-                liumd_command(),
+                # only VerifyX samples the link: a facts read never waits for a pull or ends without an answer
+                liumd_command(samples_speed=bool(signed["steps"]["verifyx"])),
                 env={},
                 send_env=[],
                 request_pty=False,
@@ -212,6 +213,8 @@ class LiumdExecClient:
             raise LiumdUnavailable("transport", "channel closed without an exit status")
         if status in NOT_SUPPORTED_EXITS:
             raise LiumdUnavailable("not_supported", f"exit {status}: no liumd on this host")
+        if status == PULL_NOT_ENDED:
+            raise LiumdUnavailable("pull_not_ended", "a deleted pod's pull still runs; nothing was measured")
         if status == 0:
             try:
                 raw = json.loads(finished.stdout)
