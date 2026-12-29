@@ -112,7 +112,8 @@ def settle_cycle_results(
             str(executor_id).lower(): rented.miner_hotkey
             for executor_id, rented in (rented_executors.executors if rented_executors else {}).items()
         }
-        keep_one_miner_per_executor(all_job_results, default_extra, rental_hotkeys)
+        owner_hotkeys = rented_executors.executor_owner_hotkeys if rented_executors else {}
+        keep_one_miner_per_executor(all_job_results, default_extra, rental_hotkeys, owner_hotkeys)
         keep_one_executor_per_gpu(all_job_results, default_extra)
     except Exception as exc:
         StructuredLogger(logger, default_extra).error(

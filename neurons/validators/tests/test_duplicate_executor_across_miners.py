@@ -185,6 +185,72 @@ def test_a_node_reported_match_on_another_endpoint_is_logged_and_never_zeroed(ca
     assert {log.extra["miner_hotkey"] for log in _across_miner_logs(caplog)} == {BOB, ALICE}
 
 
+FAR = "203.0.113.9"
+NODE = "0ec12c01-5f62-4c1e-9a55-0d1f2b3c4d5e"
+
+
+def _settle(results: dict[str, list[JobResult]], owners: dict[str, str]) -> None:
+    settle_cycle_results(results, {}, RentedExecutorsResponse(executors={}, executor_owner_hotkeys=owners))
+
+
+@pytest.mark.parametrize("spelling", [NODE, NODE.upper(), NODE.replace("-", "")])
+def test_a_uuid_scores_under_its_listed_hotkey_on_any_endpoint(caplog, spelling):
+    other, listed = _result(spelling, address=FAR), _result(NODE)
+
+    with caplog.at_level(logging.WARNING):
+        _settle({BOB: [other], ALICE: [listed]}, {NODE: ALICE})
+
+    _assert_untouched(listed)
+    _assert_zeroed(other, kept_by=ALICE)
+    assert specs_to_publish([other]) == []
+    enforced = [log.extra["miner_hotkey"] for log in _across_miner_logs(caplog) if log.extra["enforced"]]
+    assert enforced == [BOB]
+
+
+def test_the_listed_hotkey_keeps_the_score_on_one_endpoint():
+    # BOB sorts first, so without the list BOB would keep it
+    other, listed = _result(NODE), _result(NODE)
+
+    _settle({BOB: [other], ALICE: [listed]}, {NODE: ALICE})
+
+    _assert_untouched(listed)
+    _assert_zeroed(other, kept_by=ALICE)
+
+
+@pytest.mark.parametrize(
+    "owners, listed_scores",
+    [({}, True), ({"uuid-z": CHARLIE}, True), ({NODE: ALICE}, False), ({NODE: CHARLIE}, True)],
+    ids=["no-list", "not-in-the-list", "listed-copy-failed", "listed-hotkey-not-in-the-cycle"],
+)
+def test_without_a_scored_listed_copy_the_scores_stay(owners, listed_scores):
+    first, second = _result(NODE, address=FAR), _result(NODE, score=1.0 if listed_scores else 0.0)
+
+    _settle({BOB: [first], ALICE: [second]}, owners)
+
+    _assert_untouched(first)
+    assert second.score == (1.0 if listed_scores else 0)
+
+
+def test_one_machine_whose_uuid_is_listed_under_a_third_hotkey_still_scores_once():
+    first, second = _result(NODE), _result(NODE)
+
+    _settle({BOB: [first], ALICE: [second]}, {NODE: CHARLIE})
+
+    _assert_untouched(first)
+    _assert_zeroed(second, kept_by=BOB)
+
+
+def test_a_listed_copy_that_lost_its_endpoint_takes_no_score_from_the_other_copy():
+    # ALICE's listed copy shares a machine with CHARLIE's rented one and loses there; BOB's copy must then stay
+    listed, rented, far = _result(NODE), _result("uuid-b", is_rented=True), _result(NODE, address=FAR)
+
+    _settle({ALICE: [listed], CHARLIE: [rented], BOB: [far]}, {NODE: ALICE})
+
+    _assert_zeroed(listed, kept_by=CHARLIE)
+    _assert_untouched(rented)
+    _assert_untouched(far)
+
+
 def test_a_single_hotkey_is_unaffected():
     own_repeat = [_result("uuid-a"), _result("uuid-b")]
     other = [_result("uuid-x", address="203.0.113.9", gpu_uuids=("GPU-7",))]
@@ -319,14 +385,14 @@ def test_gpu_alias_keeps_the_rented_copy_and_ignores_other_miners():
     idle = _result("uuid-a", gpu_uuids=("GPU-1",))
     rented = _result("uuid-b", gpu_uuids=("GPU-1",), is_rented=True)
     # another miner reporting the same card is not this pass's business
-    foreign = _result("uuid-c", gpu_uuids=("GPU-1",))
+    other = _result("uuid-c", gpu_uuids=("GPU-1",))
 
-    aliases = keep_one_executor_per_gpu({BOB: [idle, rented], ALICE: [foreign]})
+    aliases = keep_one_executor_per_gpu({BOB: [idle, rented], ALICE: [other]})
 
     assert aliases == [(BOB, idle)]
     assert (idle.score, idle.job_score) == (0, 0)
     _assert_untouched(rented)
-    _assert_untouched(foreign)
+    _assert_untouched(other)
 
 
 def test_gpu_alias_ignores_one_executors_repeat_and_unscored_copies():

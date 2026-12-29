@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from uuid import UUID
 
 from core.utils import _m, get_extra_info, get_logger
 from services.redis_service import DUPLICATED_MACHINE_SET, gpu_uuid_key
@@ -107,10 +108,27 @@ def _reported_keys(result: JobResult) -> list[tuple[str, str]]:
     return keys
 
 
-def _keeper(copies: list[tuple[str, JobResult]], rental_hotkeys: dict[str, str]) -> str:
-    """The hotkey the backend's rental names, then a hotkey with a rented copy, then the hotkey
+def _uuid_key(result: JobResult) -> str:
+    """The executor UUID in the backend's spelling."""
+    reported = str(result.executor_info.uuid)
+    try:
+        return str(UUID(reported))
+    except ValueError:
+        return reported.lower()
+
+
+def _listed_elsewhere(hotkey: str, result: JobResult, owner_hotkeys: dict[str, str]) -> bool:
+    return owner_hotkeys.get(_uuid_key(result), hotkey) != hotkey
+
+
+def _keeper(
+    copies: list[tuple[str, JobResult]], rental_hotkeys: dict[str, str], owner_hotkeys: dict[str, str]
+) -> str:
+    """A copy whose UUID the backend lists under another hotkey keeps the score only when every copy is one.
+    Among the rest: the hotkey the backend's rental names, then a hotkey with a rented copy, then the hotkey
     whose SS58 address sorts first. Copies under one executor UUID all read as rented, so the
     rental's own hotkey decides between them."""
+    copies = [copy for copy in copies if not _listed_elsewhere(*copy, owner_hotkeys)] or copies
     hotkeys = {hotkey for hotkey, _ in copies}
     holders = {
         rental_hotkeys.get(str(result.executor_info.uuid).lower()) for _, result in copies if result.is_rented
@@ -156,6 +174,7 @@ def keep_one_miner_per_executor(
     job_results: dict[str, list[JobResult]],
     default_extra: dict | None = None,
     rental_hotkeys: dict[str, str] | None = None,
+    owner_hotkeys: dict[str, str] | None = None,
 ) -> list[AcrossMinersDuplicate]:
     """One machine earns under one miner hotkey per cycle.
 
@@ -165,7 +184,11 @@ def keep_one_miner_per_executor(
     (`_keeper`; `rental_hotkeys` maps a rented executor UUID to the hotkey its rental names); the copies of the others are logged with every hotkey involved and score 0 with
     EXECUTOR_DUPLICATE_ACROSS_MINERS.
 
-    Matches on what the node itself reports (executor UUID, listed ip:port, GPU UUIDs) are
+    `owner_hotkeys` maps an executor UUID to the hotkey the backend lists it under. While that
+    hotkey's copy keeps its score, copies of the UUID under other hotkeys score 0 on any endpoint.
+    A UUID that is not listed, or whose listed copy did not score, changes nothing.
+
+    Other matches on what the node itself reports (executor UUID, listed ip:port, GPU UUIDs) are
     logged only, never zeroed: any miner can report another node's values. So is one verified
     SSH host key on two endpoints, which also covers two copies under one hotkey. One hotkey's own
     repeats are left to MinerService, unscored copies have nothing to pay twice, and a result
@@ -189,7 +212,7 @@ def keep_one_miner_per_executor(
         hotkeys = {hotkey for hotkey, _ in copies}
         if len(hotkeys) < 2:
             continue
-        kept_by = _keeper(copies, rental_hotkeys or {})
+        kept_by = _keeper(copies, rental_hotkeys or {}, owner_hotkeys or {})
         kept_uuids = {str(r.executor_info.uuid).lower() for h, r in copies if h == kept_by}
         for hotkey, result in copies:
             if hotkey == kept_by:
@@ -212,11 +235,41 @@ def keep_one_miner_per_executor(
             }
             zeroed.append((result, kept_by, str(result.executor_info.uuid).lower() in kept_uuids, what))
 
+    # After the endpoint pass, on what it left: the listed copy must still hold its score, so the two
+    # rules never zero every copy of one UUID.
+    lost = {id(result) for result, *_ in zeroed}
+    standing = [(hotkey, result) for hotkey, result in scored if id(result) not in lost]
+    listed_scored = {
+        _uuid_key(result): hotkey for hotkey, result in standing if (owner_hotkeys or {}).get(_uuid_key(result)) == hotkey
+    }
+    reported_once: set[tuple[str, int]] = set()
+    for hotkey, result in standing:
+        if not _listed_elsewhere(hotkey, result, listed_scored):
+            continue
+        kept_by = listed_scored[_uuid_key(result)]
+        duplicate = AcrossMinersDuplicate(
+            executor_uuid=str(result.executor_info.uuid),
+            hotkey=hotkey,
+            other_hotkeys=(kept_by,),
+            matched_on=MATCH_EXECUTOR_UUID,
+            kept_by=kept_by,
+            enforced=True,
+        )
+        duplicates.append(duplicate)
+        _log(duplicate, result, default_extra)
+        reported_once.add((hotkey, id(result)))
+        what = {
+            "executor_uuid": duplicate.executor_uuid,
+            "ssh_endpoint": _ssh_endpoint(result),
+            "miner_hotkey": hotkey,
+            "kept_by_hotkey": kept_by,
+        }
+        zeroed.append((result, kept_by, True, what))
+
     by_reported: dict[tuple[str, str], list[tuple[str, JobResult]]] = defaultdict(list)
     for hotkey, result in scored:
         for key in _reported_keys(result):
             by_reported[key].append((hotkey, result))
-    reported_once: set[tuple[str, int]] = set()
     for (kind, _), copies in sorted(by_reported.items()):
         hotkeys = {hotkey for hotkey, _ in copies}
         if len(hotkeys) < 2 or len({_ssh_endpoint(result) for _, result in copies}) == 1:
