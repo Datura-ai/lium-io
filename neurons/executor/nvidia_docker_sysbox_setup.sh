@@ -147,16 +147,19 @@ kernel_supports_idmapped() {
 apt_install() {
     # apt's output is kept and shown on failure: with `set -e` a silenced apt-get ended the
     # script after "Installing packages" with nothing on screen (DAH-2768)
-    local log tries=60
+    local log waited=false mark=$SECONDS
     log=$(mktemp)
     until LC_ALL=C apt-get "$@" > "$log" 2>&1; do
-        # Ubuntu's automatic updates can hold apt's locks: wait up to five minutes. apt's own DPkg::Lock::Timeout
-        # does not cover the lists lock of `apt-get update`
-        if grep -q "Could not get lock" "$log" && [ "$tries" -gt 0 ]; then
-            [ "$tries" -lt 60 ] || echo "  Another package update is running. Waiting up to 5 minutes for it..."
-            tries=$((tries - 1))
-            sleep 5
-            continue
+        # Ubuntu's automatic updates can hold apt's locks: wait while the caller's APT_LOCK_WAIT seconds last, apt's own
+        # run time included. apt's own DPkg::Lock::Timeout does not cover the lists lock of `apt-get update`
+        if grep -q "Could not get lock" "$log"; then
+            APT_LOCK_WAIT=$((APT_LOCK_WAIT - (SECONDS - mark))) mark=$SECONDS
+            if [ "$APT_LOCK_WAIT" -gt 0 ]; then
+                [ "$waited" = true ] || echo "  Another package update is running. Waiting up to 5 minutes for it..."
+                waited=true
+                sleep $((APT_LOCK_WAIT < 5 ? APT_LOCK_WAIT : 5))
+                continue
+            fi
         fi
         fail "apt-get $* failed:"
         tail -n 20 "$log" | sed 's/^/      /'
@@ -1104,8 +1107,10 @@ docker_reload_runtime() {
     systemctl is-active -q docker || return 0
     # Docker 29.0 to 29.2 loses its configured DNS servers on a reload, so containers started later resolve nothing
     # (moby#52060). There the new path waits for Docker's next start. A Docker that names no version is not reloaded.
-    [ -n "$(docker_server_version)" ] || return 1
-    docker_version_ge 29 0 && ! docker_version_ge 29 3 && return 0
+    # Read once: a second read can come back empty and would pass for a version that may be reloaded
+    local version
+    version=$(docker_server_version) && [ -n "$version" ] || return 1
+    version_ge "$version" 29 0 && ! version_ge "$version" 29 3 && return 0
     systemctl reload docker || return 1
     # the reload only signals dockerd, which applies it a moment later: until then `docker info` shows the old path
     local i
@@ -2497,8 +2502,10 @@ ok "Docker is clear for sysbox installation."
 step 3 7 "Installing packages"
 
 ensure_nvidia_container_toolkit_repo || exit 1
+APT_LOCK_WAIT=300
 apt_install update -qq || exit 1
 # fuse3 before the .deb: its postinst starts sysbox-fs, which needs fusermount3 (see check_fuse3)
+APT_LOCK_WAIT=300  # shared with the --no-upgrade try: the executor is down meanwhile
 if ! apt_install install -y -qq nvidia-container-toolkit jq fuse3; then
     # the docs tell providers to hold nvidia-*, and apt refuses to upgrade a held package
     apt_install install -y -qq --no-upgrade nvidia-container-toolkit jq fuse3 || exit 1
@@ -2525,6 +2532,7 @@ if [ "$SKIP_INSTALL" = false ]; then
     seed_sysbox_network_config "$(sed -n 's/^bip_subnet="\(.*\)"$/\1/p' "$SYSBOX_CTL/postinst")" \
         "$(sed -n 's/^pool_subnet="\(.*\)"$/\1/p' "$SYSBOX_CTL/postinst")" || { rm -rf "$SYSBOX_CTL"; exit 1; }
     rm -rf "$SYSBOX_CTL"
+    APT_LOCK_WAIT=300
     apt_install install -y -qq "$SYSBOX_DEB" || exit 1
     ok "Sysbox v${SYSBOX_VERSION} installed."
 else
