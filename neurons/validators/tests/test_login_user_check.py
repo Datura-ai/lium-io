@@ -7,6 +7,7 @@ import pytest
 from services.task.availability import AvailabilityErrorCode, run_availability_errors
 from services.task.checks.login_user import LoginUserCheck
 from services.task.checks.node_account import NodeAccountCheck
+from services.task.checks.rented_machine import MissingGpuLinkCheck
 from services.task.checks.start_gpu_monitor import StartGPUMonitorCheck
 from services.task.pipeline import _stops_run
 from services.task.pipeline_factory import PipelineFactory
@@ -46,7 +47,7 @@ async def test_only_a_confirmed_root_uid_reaches_the_next_step(stdout, ok, error
         runner.error_type = error
     result = await LoginUserCheck().run(make_context(runner=runner))
     assert result.event.reason_code == reason and result.passed is goes_on
-    assert _stops_run(LoginUserCheck(), result) is not goes_on   # the monitor install is the next step
+    assert _stops_run(LoginUserCheck(), result) is not goes_on
     assert not (result.updates or {}).get("clear_verified_job_info")   # never a reset
     sent = run_availability_errors(result.passed, [result.event])
     if sends == "hides the node":
@@ -61,7 +62,8 @@ async def test_only_a_confirmed_root_uid_reaches_the_next_step(stdout, ok, error
 @pytest.mark.parametrize("fast_path", [False, True])
 async def test_runs_after_the_account_check_and_before_anything_is_installed(fast_path):
     kinds = [type(c) for c in PipelineFactory.build_checks(fast_path=fast_path)]
-    assert kinds.index(NodeAccountCheck) + 1 == kinds.index(LoginUserCheck) == kinds.index(StartGPUMonitorCheck) - 1
+    at = kinds.index(NodeAccountCheck)
+    assert kinds[at : at + 4] == [NodeAccountCheck, LoginUserCheck, MissingGpuLinkCheck, StartGPUMonitorCheck]
 
 
 class _NodeShell:

@@ -74,6 +74,7 @@ from .checks import (
     LiumdVerifyCheck,
     LoginUserCheck,
     MachineSpecScrapeCheck,
+    MissingGpuLinkCheck,
     NeedrestartGuardCheck,
     NodeAccountCheck,
     NvlinkFaultCheck,
@@ -376,6 +377,8 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
                 MachineSpecScrapeCheck(),
@@ -622,6 +625,8 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
                 MachineSpecScrapeCheck(),

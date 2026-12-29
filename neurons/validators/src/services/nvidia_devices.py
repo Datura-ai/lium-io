@@ -200,7 +200,8 @@ async def build_gpu_flags(
       the nvidia-container-runtime hook which bind-mounts userspace libs and the
       `nvidia-smi` binary into the container.
     - `--device /dev/nvidia*`: persists the device cgroup across systemd
-      `daemon-reload` and `systemctl restart containerd`.
+      `daemon-reload` and `systemctl restart containerd`. A partial rental
+      names its cards by UUID (GPU_LINK_DIR), not by number.
 
     Falls back to a legacy `--gpus`-only string on any probe failure (logged
     at WARNING). The pod will still be created in the legacy path; it just
@@ -246,6 +247,8 @@ async def build_gpu_docker_config_for_executor(
         # The live count alone can be fooled by GPUs that are off the bus at this create. The backend's
         # whole_host=False (protocol 1.18.0) also makes the rental partial, so neither side can grant the devices alone.
         is_partial_rental = is_partial_rental or whole_host is False
+        if is_partial_rental and gpu_uuids and await link_gpus(ssh_client):
+            per_gpu = tuple(dict.fromkeys(f"{GPU_LINK_DIR}/{uuid}" for uuid in gpu_uuids))
 
         # On partial rentals (some-but-not-all GPUs on the host), withhold every host-wide node:
         # /dev/nvidia-caps/* are never forwarded (shared_device_nodes_command); the IMEX channel nodes and the RDMA
@@ -288,6 +291,22 @@ def _device_flags(nodes: Sequence[str]) -> str:
 
 
 GPU_DEVICE_NODES_CMD = "ls -1d /dev/nvidia[0-9]* 2>/dev/null || true"
+
+
+async def link_gpus(ssh: asyncssh.SSHClientConnection) -> bool:
+    """Point every card's link at its current device node; False (logged) when the host did not take them."""
+    try:
+        res = await ssh.run(LINK_GPUS_CMD, timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS)
+        error = None if res.exit_status == 0 else f"exit {res.exit_status}: {(res.stderr or '').strip()[:200]}"
+    except (asyncssh.Error, OSError) as exc:
+        error = repr(exc)
+    if error is not None:
+        logger.warning(_m("GPU_LINKS_NOT_MADE", {"executor_peer": _ssh_peer(ssh), "error": error}))
+    return error is None
+
+
+def is_missing_gpu_link_error(error_text: str) -> bool:
+    return f"{GPU_LINK_DIR}/" in error_text and "no such file or directory" in error_text
 
 
 async def _query_all_gpu_nodes(
@@ -412,6 +431,16 @@ HOST_PID1_MOUNTINFO = "/proc/1/mountinfo"
 # the container's own view, as before. The container path runs only when that path lists nothing.
 HOST_PROC_GPU_INFO_CMD = (
     f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
+)
+# The driver can number the cards differently at each boot, and Docker looks a device's path up again at every container
+# start. A link named by the card's UUID keeps a container on the cards it was created with. The links are in the
+# host's /dev, so a boot removes them: Docker refuses the start until link_gpus has made them for the new numbers.
+GPU_LINK_DIR = "/dev/lium-gpu"
+# fails where PID 1 is not the host's: a link in this container's own /dev is nothing to dockerd
+LINK_GPUS_CMD = (
+    f"[ ! /proc/1/ns/mnt -ef /proc/self/ns/mnt ] && d={HOST_PID1_ROOT}{GPU_LINK_DIR} && mkdir -p $d && "
+    f"m=$({HOST_PROC_GPU_INFO_CMD}) && [ -n \"$m\" ] && echo \"$m\" | tr -d , | "
+    '(while read -r uuid minor; do ln -sfn "/dev/nvidia$minor" "$d/$uuid" || exit 1; done)'
 )
 # the number of the executor's GPU entries, then the host's row for each. Host view only: the container's own binds
 # can be stale after a GPU reset (DAH-7076)
