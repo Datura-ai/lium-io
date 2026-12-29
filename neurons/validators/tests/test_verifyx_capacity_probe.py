@@ -238,38 +238,36 @@ async def test_capacity_under_the_gate_fails_the_host_even_when_one_stream_reads
 
 
 @pytest.mark.asyncio
-async def test_the_partial_download_reading_is_logged_and_changes_nothing(context_factory, caplog):
+async def test_a_full_reading_is_gated_alone_beside_a_partial_one(context_factory):
     payload = _probe_payload(capacity_mbps=80.0, single_stream_mbps=900.0)
-    without = await _run_check(context_factory, _judge(payload), prev_ema=None)
-    assert "VerifyX partial download" not in caplog.text
+    payload["speedtest"]["partial_download_mbps"] = 170.0
 
-    payload["speedtest"]["partial_download_mbps"] = 70.0
-    with caplog.at_level("INFO", logger=verifyx_check.__name__):
-        judged = await _run_check(context_factory, _judge(payload), prev_ema=None)
+    judged = await _run_check(context_factory, _judge(payload), prev_ema=None)
 
-    assert (judged.passed, judged.event.reason_code) == (without.passed, without.event.reason_code)
-    assert judged.event.what_we_saw == without.event.what_we_saw
-    assert judged.updates["state"].specs == without.updates["state"].specs
-    [logged] = [r.msg.extra for r in caplog.records if r.getMessage() == "VerifyX partial download"]
-    assert (logged["result"], logged["result_with_partial"]) == ("too_slow", "pass")
+    assert judged.event.what_we_saw["ema_verifyx_download_speed"] == 80.0
 
 
-@pytest.mark.asyncio
-async def test_the_partial_log_leaves_out_a_package_reading_that_is_no_longer_accepted(
-    context_factory, caplog
-):
-    payload = _cloudflare_unreachable_payload(900.0)
-    payload["speedtest"]["partial_download_mbps"] = 70.0
-    with caplog.at_level("INFO", logger=verifyx_check.__name__):
-        for _ in range(MAX_PACKAGE_FALLBACK_PROBES + 1):
-            await _run_check(
-                context_factory, _judge(payload), prev_ema=None, miner_hotkey="partial-log-hotkey"
-            )
+@pytest.mark.parametrize(
+    "partial, package, gated, fallback",
+    [(300.0, 180.0, 300.0, False), (120.0, 180.0, 180.0, True)],
+    ids=["partial-is-larger", "package-is-larger"],
+)
+def test_without_a_full_reading_the_larger_of_partial_and_package_is_gated(partial, package, gated, fallback):
+    payload = _cloudflare_unreachable_payload(package, error=DOWNLOAD_TIMEOUT_ERROR)
+    payload["speedtest"]["partial_download_mbps"] = partial
 
-    logged = [r.msg.extra for r in caplog.records if r.getMessage() == "VerifyX partial download"]
-    assert [(line["package_accepted"], line["result_with_partial"]) for line in logged] == [
-        (True, "pass")
-    ] * MAX_PACKAGE_FALLBACK_PROBES + [(False, "too_slow")]
+    judged = _judge(payload)
+
+    assert judged["success"] is True and judged["errors"] == []
+    assert judged["network"]["download_speed"] == gated
+    assert judged["network"]["cloudflare_fallback"] is fallback
+
+
+def test_a_partial_reading_stands_when_the_package_download_failed_too():
+    payload = _cloudflare_unreachable_payload(0.0, error=DOWNLOAD_TIMEOUT_ERROR)
+    payload["speedtest"]["partial_download_mbps"] = 300.0
+
+    assert _judge(payload)["network"]["download_speed"] == 300.0
 
 
 def test_package_floor_reads_the_single_stream_figure_only():
@@ -658,8 +656,8 @@ _XET_OK = {
 @pytest.mark.parametrize(
     "record_tally, xet_execution, message, logged",
     [
-        (True, None, "VerifyX Cloudflare probe failed", True),
-        (False, None, "VerifyX Cloudflare probe failed", False),
+        (True, None, "VerifyX has no full Cloudflare reading", True),
+        (False, None, "VerifyX has no full Cloudflare reading", False),
         (True, _XET_OK, "VerifyX Xet execution passed", True),
         (False, _XET_OK, "VerifyX Xet execution passed", False),
         (True, {"status": "failed", "error": "boom"}, "VerifyX Xet execution failed", True),
