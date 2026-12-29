@@ -227,8 +227,8 @@ class Validator:
             cycle_inputs=self.express_lane_cycle_inputs,
             registry_digest=self.rollout.fetch_executor_digest_or_none,
         )
-        # DAH-5215: re-probes rented pods' SSH between cycles; observe only.
-        self.rented_pod_watch = RentedPodWatch(backend_client=self.backend_client)
+        # DAH-5215: re-probes rented pods' SSH between cycles and queues a node's check when its pod comes back.
+        self.rented_pod_watch = RentedPodWatch(backend_client=self.backend_client, redis_service=self.redis_service)
 
         self.settlement = SettlementService(
             self.backend_client, self.redis_service, self.subtensor_client, self.default_extra

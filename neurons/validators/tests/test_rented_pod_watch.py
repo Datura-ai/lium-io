@@ -6,6 +6,7 @@ A fake probe and a fake backend client drive the per-pod state machine tick by t
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -19,6 +20,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedPodTargets,
 )
 from protocol.vc_protocol.validator_requests import PodSshObservation, PodSshResult
+from services.check_requests import background_writes
 from services.rented_pod_watch import RentedPodWatch
 
 from core.config import settings
@@ -90,8 +92,26 @@ class FakeProbe:
         }
 
 
+class FakeRedis:
+    def __init__(self):
+        self.down = False
+        self.rechecks: list[str] = []
+        self.records: list[dict] = []
+
+    async def request_executor_recheck(self, executor_id):
+        if self.down:
+            raise ConnectionError("redis is down")
+        self.rechecks.append(executor_id)
+
+    async def hsetnx(self, _key, _field, value):
+        self.records.append(json.loads(value))
+
+    async def expire(self, _key, _seconds):
+        pass
+
+
 def _watch(backend, probe) -> RentedPodWatch:
-    return RentedPodWatch(backend_client=backend, probe=probe)
+    return RentedPodWatch(backend_client=backend, redis_service=FakeRedis(), probe=probe)
 
 
 async def _answered(backend, probe, *pods) -> RentedPodWatch:
@@ -598,3 +618,59 @@ async def test_reports_that_landed_before_the_tick_was_cancelled_still_count():
     await watch.tick()
 
     assert [p["pod_id"] for p in backend.posts][:1] == ["p2"]
+
+
+# DAH-9195: Docker starts the pod of a restarted server without its volume; only the node's check mounts it
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_answer", [PodSshResult.BANNER, PodSshResult.NO_BANNER])
+async def test_pods_back_after_an_outage_queue_one_check_of_their_node(first_answer):
+    backend, probe = FakeBackend(_rented(p1="RUNNING", p2="RUNNING")), FakeProbe()
+    watch = await _answered(backend, probe, "p1", "p2")
+    probe.results = {"p1": PodSshResult.TIMEOUT, "p2": PodSshResult.TIMEOUT}
+    await watch.tick()
+    await watch.tick()
+    assert watch.redis_service.rechecks == []
+
+    probe.results = {"p1": first_answer, "p2": first_answer}
+    probe.retry = {"p1": PodSshResult.BANNER, "p2": PodSshResult.BANNER}
+    await watch.tick()
+    await watch.tick()
+    await asyncio.gather(*background_writes)
+
+    assert watch.redis_service.rechecks == [UUID]
+    assert [(r["executor_uuid"], r["reason"]) for r in watch.redis_service.records] == [(UUID, "pod_back_online")]
+
+
+@pytest.mark.asyncio
+async def test_a_single_miss_and_a_reboot_from_lium_queue_no_check():
+    backend, probe = FakeBackend(_rented(p1="RUNNING", p2="RUNNING")), FakeProbe()
+    watch = await _answered(backend, probe, "p1", "p2")
+    probe.results = {"p1": PodSshResult.BANNER, "p2": PodSshResult.REFUSED}
+    await watch.tick()
+    probe.results = {"p1": PodSshResult.REFUSED, "p2": PodSshResult.REFUSED}
+    await watch.tick()  # p1's single miss, p2's second
+
+    backend.rented = _rented(p1="RUNNING", p2="REBOOT_PENDING")  # its new container comes up with the volume
+    probe.results = {"p1": PodSshResult.BANNER, "p2": PodSshResult.REFUSED}
+    await watch.tick()
+    backend.rented = _rented(p1="RUNNING", p2="RUNNING")
+    probe.results = {"p1": PodSshResult.BANNER, "p2": PodSshResult.BANNER}
+    await watch.tick()
+
+    assert _states(backend) == ["unreachable", "reachable"]
+    assert watch.redis_service.rechecks == []
+
+
+@pytest.mark.asyncio
+async def test_the_reachable_goes_out_when_the_check_cannot_be_queued():
+    backend, probe = FakeBackend(_rented(p1="RUNNING")), FakeProbe()
+    watch = await _answered(backend, probe, "p1")
+    watch.redis_service.down = True
+    probe.results = {"p1": PodSshResult.TIMEOUT}
+    await watch.tick()
+    await watch.tick()
+
+    probe.results = {"p1": PodSshResult.BANNER}
+    await watch.tick()
+
+    assert _states(backend) == ["unreachable", "reachable"]
