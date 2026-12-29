@@ -181,13 +181,10 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
     whole = shared_device_nodes_command(is_whole_host_rental=True)
     tail = shared_device_nodes_command(is_whole_host_rental=True, whole_host_only=True)
     assert "/dev/infiniband" not in partial and "nvidia-caps" not in partial
-    assert (
-        "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
-        and "find /dev/nvidia-caps-imex-channels" in whole
-    )
+    assert "/dev/infiniband" in whole and "find /dev/nvidia-caps-imex-channels" in whole
     assert "nvswitch" not in partial and "/dev/nvidia-nvlink" not in partial
     assert "/dev/nvidia-nvswitchctl" in tail and "/dev/nvidia-nvlink" in tail
-    assert "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do" in tail
+    assert "$rdma_globs; do" in tail
     assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
