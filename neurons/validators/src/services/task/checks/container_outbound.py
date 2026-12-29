@@ -172,18 +172,11 @@ class ContainerOutboundCheck:
         rental = rental_of_this_node(ctx)
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
-        now = time.time()
-        for stale in [k for k, s in _UNSAVED.items() if now - s["at"] >= _REDIS_TTL_SECONDS]:
-            del _UNSAVED[stale]
-        if pending := _UNSAVED.get(key):
-            if state is None or pending["at"] >= float(state.get("at", 0)):
-                state = pending
-            else:
-                del _UNSAVED[key]
         if state is None:
             # a stored confirmed outage may exist: no probe (its pass could not clear it, its fail could not count) and
             # no write; the run then keeps the backend's stored hold (REASONS_STATE_UNREAD)
             return self._result(ctx, Msg.STATE_UNREAD, {"no_verdict": "the stored readings could not be read"})
+        now = time.time()
         # each network's streak ages by its own last reading, never by another network's
         seen = {name: float(t) for name, t in (state.get("seen") or {}).items()}
         at = float(state.get("at", now))
@@ -199,9 +192,13 @@ class ContainerOutboundCheck:
         # confirmed outages on networks this cycle does not read: only their own pass or their rental's end clears them
         counted_before = len(before)
         stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
-        if counted_before:  # saved now: a cycle that judges nothing saves no reading below, and a carried hold would expire
-            await self._save(ctx, key, {**state, "networks": before})
-            spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow save leaves no time for the probe
+        spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow lookup leaves no time for the probe
+
+        async def unjudged(result: CheckResult, on: list[str]) -> CheckResult:
+            if counted_before:  # saved again, or a carried hold would expire
+                await self._save(ctx, key, {**state, "networks": before})
+            return self._keep_hold(ctx, result, on, before)
+
         if networks == [RENTAL_NETWORK_NAME] and pods:
             # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
             # the pod's network, so a reading here would judge a renter's node on a network the renter does not use.
@@ -209,12 +206,12 @@ class ContainerOutboundCheck:
             statuses = {p.pod_id: p.status for p in pods}
             no_verdict = f"the rental's pods run on no network yet: {statuses}"
             unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
-            return self._keep_hold(ctx, unmeasured, [*own, *stopped], before)
+            return await unjudged(unmeasured, [*own, *stopped])
         hold_on = list(dict.fromkeys([*networks, *own, *stopped]))
 
         if spare < 0:
             skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
-            return self._keep_hold(ctx, skipped, hold_on, before)
+            return await unjudged(skipped, hold_on)
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
@@ -246,7 +243,7 @@ class ContainerOutboundCheck:
             # is no verdict and no streak
             if pod := await renter_pod_created_since_cycle_start(ctx):
                 what["no_verdict"] = f"a renter's create started during the probe: {pod}"
-                return self._keep_hold(ctx, self._result(ctx, Msg.UNMEASURED, what), hold_on, before)
+                return await unjudged(self._result(ctx, Msg.UNMEASURED, what), hold_on)
         # per network: another pod's failure never extends this one's streak; a network with no reading keeps its count.
         # Each network's own reading counts even when another network gave none; a cycle where nobody is judged
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
@@ -254,8 +251,7 @@ class ContainerOutboundCheck:
         failures = dict(before)
         # one reading per asked network (the probed networks are distinct and a fallback reading is dropped above)
         verdicts = {name: reading["verdict"] for name, reading in readings}
-        any_pass = "ok" in verdicts.values()
-        if any_pass:  # a rental's network works, so the idle bridge's failures are over
+        if "ok" in verdicts.values():  # a rental's network works, so the idle bridge's failures are over
             failures.pop(RENTAL_NETWORK_NAME, None)
         idle_age = now - seen.get(RENTAL_NETWORK_NAME, at)
         idle_count = failures.get(RENTAL_NETWORK_NAME, 0) if idle_age <= STREAK_GAP_SECONDS else 0
@@ -274,8 +270,7 @@ class ContainerOutboundCheck:
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
-        # With no state and no reading, a Redis outage must not leave an empty reset pending.
-        if failures != before or any_pass or (state and judged) or key in _UNSAVED:
+        if judged or not state or counted_before or failures != before:
             seen = {name: seen.get(name, at) for name in failures}
             await self._save(ctx, key, {"at": now, "networks": failures, "seen": seen})
 
@@ -368,6 +363,8 @@ class ContainerOutboundCheck:
 
     async def _load(self, ctx: Context, key: str) -> dict[str, Any] | None:
         """The stored readings; {} when there are none, None when they could not be read (unknown, never empty)."""
+        if key in _UNSAVED:
+            return _UNSAVED[key]
         try:
             # the read runs before the budget guard, so it gets only the time above the reserve
             budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS)
@@ -381,19 +378,14 @@ class ContainerOutboundCheck:
         return data if isinstance(data, dict) else {}
 
     async def _save(self, ctx: Context, key: str, state: dict[str, Any]) -> None:
-        _UNSAVED[key] = state
         try:
             # the save may use half of the reserve, the checks after this one keep the rest
             budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS / 2)
-            saved = await asyncio.wait_for(
-                ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS), timeout=budget
-            )
+            await asyncio.wait_for(ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS), timeout=budget)
+            _UNSAVED.pop(key, None)
         except Exception:  # noqa: BLE001 — includes the timeout
-            saved = False
-        if not saved:
+            _UNSAVED[key] = state
             logger.warning(_m("Container outbound: could not record the reading", extra=get_extra_info(ctx.default_extra)))
-        elif _UNSAVED.get(key) is state:
-            del _UNSAVED[key]
 
     def _result(self, ctx: Context, template, what: dict[str, Any]) -> CheckResult:
         return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))

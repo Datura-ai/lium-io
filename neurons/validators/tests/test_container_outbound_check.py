@@ -839,6 +839,28 @@ async def test_a_pass_whose_save_failed_still_ends_the_failure_streak():
         assert not (await cycle(DOWN)).passed
 
 
+async def test_a_slow_redis_takes_no_time_from_the_probe_of_a_count_held_in_memory():
+    left = [module.command_timeout_seconds(1) + module._RESERVE_SECONDS + 3.0]
+
+    class SlowRedis(FleetRedis):
+        async def get(self, key):
+            left[0] -= 5
+            raise TimeoutError
+
+        async def set(self, key, value, ex=None):
+            left[0] -= 5
+            raise TimeoutError
+
+    runner = FakeRunner(UP)
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: left[0]):
+        ctx = make_ctx(runner, SlowRedis())
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        module._UNSAVED[key] = {"at": clock.now, "networks": {"lium-rentals": 2}, "seen": {"lium-rentals": clock.now}}
+        result = await ContainerOutboundCheck().run(ctx)
+        assert module._UNSAVED[key]["networks"] == {}
+    assert result.event.reason_code == _OK and not result.extra_events and len(runner.commands) == 1
+
+
 async def test_a_stalled_save_of_a_dropped_count_never_runs_past_the_task_budget():
     import asyncio
 
