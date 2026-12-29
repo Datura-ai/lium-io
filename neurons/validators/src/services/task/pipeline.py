@@ -413,6 +413,9 @@ class Context(BaseModel):
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | dict[str, str | None]] = Field(default_factory=dict)
+    # (rented pod, container id) pairs the rented halt saw running: their SSH is recovered after the node's result.
+    # Filled in place, like gpu_cards_judged
+    ssh_reopens: list = Field(default_factory=list)
     # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
     # list the check accepted in its place ({"previous": [...], "current": [...]})
     gpu_set_moved: dict[str, list[str]] | None = None
