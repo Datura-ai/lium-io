@@ -15133,7 +15133,9 @@ class DockerService:
                     # a bootstrap that failed without a kill goes on (inherited soft failure); the final
                     # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
-                    if rental_gpu_share < 1 and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL:
+                    # the share stays 1.0 when a host read failed; GPU discovery still knows a partial rental
+                    partial_rental = rental_gpu_share < 1 or gpu_config.is_partial_rental
+                    if partial_rental and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL:
                         nvenc_library = asyncio.create_task(
                             self.install_nvenc_library_with_rental_docker(
                                 docker_client, container_name=container_name, log_extra=default_extra

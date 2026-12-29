@@ -442,6 +442,7 @@ class GpuDeviceRequest:
 class GpuDockerConfig:
     device_requests: tuple[GpuDeviceRequest, ...] = ()
     device_mounts: tuple[DeviceMount, ...] = ()
+    is_partial_rental: bool = False
 
 
 @dataclass(slots=True)

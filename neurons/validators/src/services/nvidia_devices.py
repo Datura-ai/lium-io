@@ -253,7 +253,9 @@ async def build_gpu_docker_config_for_executor(
         shared = await _query_shared_nodes(
             ssh_client, is_whole_host_rental=not is_partial_rental, host_probe=host_probe
         )
-        return build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
+        config = build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
+        config.is_partial_rental = is_partial_rental
+        return config
     except Exception as exc:
         # 1a: the kernel-truth verdict (a rented UUID absent from procfs) otherwise dies as a bare
         # WARNING. Surface it as a stable structured event so ops can alert on it.

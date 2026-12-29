@@ -6700,14 +6700,23 @@ async def test_the_vulkan_icd_is_registered_before_the_create_replies(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ships_sshd", [True, False], ids=["cached_template", "bootstrap"])
-@pytest.mark.parametrize(("host_gpu_count", "installs"), [(2, 1), (1, 0)], ids=["part of the server", "whole server"])
+@pytest.mark.parametrize(("host_gpu_count", "installs"), [(4, 1), (2, 0)], ids=["part of the server", "whole server"])
+@pytest.mark.parametrize(("ram_rc", "gpu_count_rc"), [(0, 0), (1, 0), (0, 1)])
 async def test_a_pod_with_a_part_of_the_gpus_gets_the_nvenc_library_before_the_create_replies(
-    docker_service, monkeypatch, pod_ssh_answers_on_create_path, host_gpu_count, installs, ships_sshd
+    docker_service, monkeypatch, pod_ssh_answers_on_create_path, host_gpu_count, installs, ships_sshd, ram_rc, gpu_count_rc
 ):
-    _patch_create_container_happy_path(docker_service, monkeypatch)
+    from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD, build_gpu_docker_config_for_executor
+
+    ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
+    cards = "".join(f"GPU-{i}, {i}\n" for i in range(host_gpu_count))
+    reads = {
+        "cat /proc/meminfo": _make_ssh_command_result(ram_rc, "MemTotal: 67108864 kB\n"),
+        "ls -1d /dev/nvidia[0-9]* 2>/dev/null | wc -l": _make_ssh_command_result(gpu_count_rc, str(host_gpu_count)),
+        HOST_PROC_GPU_INFO_CMD: _make_ssh_command_result(stdout=cards),
+    }
+    ssh_client.run.side_effect = lambda command, **kwargs: reads.get(command, _make_ssh_command_result())
+    monkeypatch.setattr(docker_service_module, "build_gpu_docker_config_for_executor", build_gpu_docker_config_for_executor)
     monkeypatch.setattr(docker_service, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001)], None)))
-    monkeypatch.setattr(docker_service, "_read_host_ram_kib", AsyncMock(return_value=64 * 1024 * 1024))
-    monkeypatch.setattr(docker_service, "_read_host_gpu_count", AsyncMock(return_value=host_gpu_count))
     installed = []
 
     async def slow_install(*args, **kwargs):
@@ -6716,6 +6725,7 @@ async def test_a_pod_with_a_part_of_the_gpus_gets_the_nvenc_library_before_the_c
 
     monkeypatch.setattr(docker_service, "install_nvenc_library_with_rental_docker", slow_install)
     payload = _private_registry_create_payload().model_copy(update={"ships_sshd": ships_sshd})
+    payload.gpu_uuids = ["GPU-0", "GPU-1"]
     executor_info = ExecutorSSHInfo(
         uuid=payload.executor_id,
         address="127.0.0.1",
@@ -6735,6 +6745,7 @@ async def test_a_pod_with_a_part_of_the_gpus_gets_the_nvenc_library_before_the_c
     )
 
     assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
+    assert docker_service.rental_docker_client_factory.client.run_specs[0].memory_gb == 1
     assert len(installed) == installs
 
 
