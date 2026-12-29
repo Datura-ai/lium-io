@@ -24,7 +24,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SCRIPT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "nvidia_docker_sysbox_setup.sh"))
 
 # the real tools the check functions call, so PATH can be built without the host's jq
-REAL_TOOLS = ["bash", "grep", "sed", "awk", "head", "tail", "cut", "ls", "dirname", "cat", "seq", "rm", "mkdir", "mv"]
+REAL_TOOLS = ["bash", "grep", "sed", "awk", "head", "tail", "cut", "ls", "dirname", "cat", "seq", "rm", "mkdir", "mv", "sort"]
 
 STUBS = {
     "id": '#!/bin/bash\necho "${STUB_UID:-0}"\n',
@@ -463,7 +463,7 @@ _KERNELS = "ii  linux-image-6.8.0-90-generic\\nii  linux-image-generic-hwe-24.04
 @pytest.mark.parametrize(
     ("kernels", "fix"),
     [
-        (_KERNELS, "sudo apt-get install -y linux-modules-nvidia-580-server-generic-hwe-24.04 nvidia-driver-580-server nvidia-dkms-580-server- && sudo reboot"),
+        (_KERNELS, "sudo apt-get install -y linux-modules-nvidia-580-server-generic-hwe-24.04 linux-modules-nvidia-580-server-6.8.0-90-generic nvidia-driver-580-server nvidia-dkms-580-server- && sudo reboot"),
         ("", "turn it off in the BIOS/UEFI setup"),   # a kernel Ubuntu signs no driver for
     ],
 )
@@ -478,10 +478,11 @@ def test_with_secure_boot_the_fix_is_ubuntus_signed_driver(tmp_path, installed, 
     assert ("Secure Boot is on and refuses a driver built on this machine" in out) == installed
 
 
-def test_secure_boot_fix_keeps_dkms_when_an_installed_kernel_has_no_signed_modules(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", ["nvidia", "6.8.0-90-generic"])
+def test_secure_boot_fix_keeps_dkms_when_an_installed_kernel_has_no_signed_modules(tmp_path, monkeypatch, missing):
     monkeypatch.setitem(STUBS, "mokutil", "#!/bin/bash\necho SecureBoot enabled\n")
-    monkeypatch.setitem(STUBS, "apt-cache", '#!/bin/bash\n[[ "$2" != *-nvidia ]] && echo "Candidate: 580.178.04"\n')
-    env = {"STUB_NV_DRIVER": "580.65.06", "STUB_DPKG": "ii  linux-image-generic\\nii  linux-image-nvidia\\n"}
+    monkeypatch.setitem(STUBS, "apt-cache", f'#!/bin/bash\n[[ "$2" != *-{missing} ]] && echo "Candidate: 580.178.04"\n')
+    env = {"STUB_NV_DRIVER": "580.65.06", "STUB_DPKG": f"ii  linux-image-generic\\nii  linux-image-{missing}\\n"}
     rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env)
     assert rc == 1 and "turn it off in the BIOS/UEFI setup" in out
     assert "nvidia-dkms-580-server-" not in out
@@ -574,7 +575,7 @@ def test_the_images_go_to_the_owners_docker_disk_only_while_docker_is_empty(tmp_
     rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", files=files)
     assert rc == 1 and "FIX  Free disk 46.0 GB on " in out and "/var/lib/containerd is below 130 GB" in out
     # the node may be rented: drain first and follow the guide, no inline switch or restart
-    assert "wait until every rental on the node has ended" in out and "name=lium-storage-' prints nothing" in out and "docs.lium.io/providers/nodes/docker-storage" in out
+    assert "wait until every rental on the node has ended" in out and 'name=lium-storage-\' and \'sudo pgrep -f "(backup|restore)_storage[.]py"\' print nothing' in out and "docs.lium.io/providers/nodes/docker-storage" in out
     assert "containerd-snapshotter" not in out and "systemctl restart docker" not in out
 
 

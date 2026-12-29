@@ -1588,11 +1588,15 @@ secure_boot_on() { mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled"
 signed_driver_packages() {
     # $1 a driver package. Ubuntu ships the same driver as signed modules, one package per kernel flavour: the names to
     # install instead of the module DKMS builds here. Empty when the installed kernels have none.
-    local kernel modules=""
+    local kernel newest modules=""
+    # the newest installed kernel is the one that boots, and may have no metapackage
+    newest=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
+        | awk '$1 ~ /^.i$/ && $2 ~ /^linux-image-(unsigned-)?[0-9]/ { sub(/^linux-image-(unsigned-)?/, "", $2); print $2 }' \
+        | sort -V | tail -1)
     for kernel in $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
-        | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }'); do
+        | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }') $newest; do
         kernel=${1/nvidia-driver/linux-modules-nvidia}-$kernel
-        # the fix removes DKMS, so every installed kernel needs signed modules: any of them may boot
+        # the fix removes DKMS, so each of these needs signed modules
         [ -n "$(apt_candidate "$kernel")" ] || return 0
         modules="$modules$kernel "
     done
@@ -1785,7 +1789,7 @@ check_free_disk_for_node() {
         pf_pass "Free disk ${free_gb} GB on $data_root >= ${needed_gb} GB for the node's images and the validators' ${MIN_FREE_STORAGE_GB} GB storage test."
         return 0
     fi
-    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended and 'sudo docker ps -q --filter name=lium-storage-' prints nothing (a backup or restore can outlive its rental), then follow https://docs.lium.io/providers/nodes/docker-storage"
+    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended and 'sudo docker ps -q --filter name=lium-storage-' and 'sudo pgrep -f \"(backup|restore)_storage[.]py\"' print nothing (a backup or restore can outlive its rental), then follow https://docs.lium.io/providers/nodes/docker-storage"
     if [ "$data_root" = "$(host_path /var/lib/containerd)" ]; then
         remedy="$remedy (\"Turn off the containerd image store\": Docker keeps its images in $data_root whatever data-root says)."
     fi
