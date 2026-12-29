@@ -92,7 +92,8 @@ UNLOCK_SCRIPT = 'rmdir "$1" 2>/dev/null || true'
 # line that ends in a backslash goes on in the next one that is neither empty nor a comment, and # ends it anywhere.
 # A last line without its newline or with an open backslash would swallow ours: it is ended first, and kept.
 # pam_env cannot take a newline, a # or more than 1,023 characters. sshd's own file is on the renter's volume and may
-# hold an earlier image's PATH, so there is a PATH line then too: the image's own, or the system folders.
+# hold an earlier image's PATH, so there is a PATH line then too: the image's, its own line there, or the system folders.
+# sshd ends every session when that file has more than 1,000 lines: a file that full gets no PATH line from us.
 # Shell builtins only up to the login file: an image may lack sed, and that file may not be writable.
 # The login file works in a subshell, so a renter's variable of the same name keeps its value; the ":" at the end
 # keeps a newline there, which $(...) would drop.
@@ -119,15 +120,18 @@ ENVIRONMENT_SCRIPT = (
     "f=/etc/profile.d/00-lium-path.sh; { mkdir -p /etc/profile.d; "
     r"""printf '%s\n' 'export PATH="$(' "lium_path=$q$quoted$rest$q" """
     f"""'{MERGE_PATH_SCRIPT}; printf %s: "$PATH")"; PATH="${{PATH%:}}"' > "$f" || rm -f "$f"; }} 2>/dev/null; """
-    """case "$new" in *"\n"?*|*"#"*) new=;; esac; [ "${#new}" -le 1000 ] || new=; """
-    'new="${new:-${old:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}"; '
+    'for new in "$new" "$image" "$old" /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; do '
+    """case "$new" in ""|*"\n"?*|*"#"*) continue;; esac; [ "${#new}" -gt 1000 ] || break; done; """
     r"""case "$new" in *\\|*\\[[:blank:]]) new="$new/";; esac; """  # the same folder, and no open backslash
     r"""if [ -n "$end$entry" ]; then { printf "$end"; [ -z "$entry" ] || printf 'x\n%s\n' "$entry"; } >> /etc/environment; fi; """
-    r"""{ printf 'PATH=%s\n' "$new"; cat; } | """
+    r"""printf 'PATH=%s\n' "$new" >> /etc/environment; """
     f"if [ -f {IN_CONTAINER_DIR}/SHA256SUMS ]; then "
+    'vars="$(cat; echo x)"; vars="${vars%x}"; count=1; rest="$vars"; '
+    """while [ -n "$rest" ]; do count=$((count + 1)); case "$rest" in *"\n"*) rest="${rest#*"\n"}";; *) rest=;; esac; done; """
     "mkdir -p /root/.ssh; f=/root/.ssh/environment; if [ -r $f ]; then end=; "  # a last line without its newline, here too
-    """while read -r line || { [ -n "$line" ] && end=1; }; do :; done < $f; [ -z "$end" ] || echo >> $f; fi; """
-    "tee -a /etc/environment >> $f; "
+    """while read -r line || { [ -n "$line" ] && end=1; }; do count=$((count + 1)); done < $f; [ -z "$end" ] || echo >> $f; fi; """
+    r"""[ "$count" -gt 1000 ] || printf 'PATH=%s\n' "$new" >> $f; """
+    r"""printf %s "$vars" | tee -a /etc/environment >> $f; """
     "else cat >> /etc/environment; fi"
 )
 

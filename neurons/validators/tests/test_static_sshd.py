@@ -223,6 +223,10 @@ SYSTEM_FOLDERS = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ("PATH=/bin:/opt/tool/bin\n", "/opt/nl\n:/bin", "/bin:/opt/tool/bin"),
     ("", "/opt/nl\n:/bin", SYSTEM_FOLDERS),
     ("", f"/opt/{'l' * 1000}:/bin", SYSTEM_FOLDERS),
+    # the image's own line, or the two together, too long: the image's PATH, which fits
+    (f"PATH=/opt/{'l' * 1000}:/bin\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin"),
+    (f"PATH=/opt/{'l' * 600}:/bin\n", f"/opt/{'m' * 600}:/bin", f"/opt/{'m' * 600}:/bin"),
+    (f"PATH=/opt/{'l' * 1000}:/bin\n", f"/opt/{'m' * 1000}:/bin", SYSTEM_FOLDERS),
 ])
 def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, merged):
     etc = tmp_path / "etc"
@@ -278,6 +282,26 @@ def test_the_volume_never_keeps_an_earlier_images_path(tmp_path, image, path):
 
     assert (result.returncode, result.stderr) == (0, b"")
     assert (root_ssh / "environment").read_text() == f"{earlier}\nPATH={path}\nHF_TOKEN=x\n"  # sshd takes the last
+
+
+@pytest.mark.parametrize("lines, last, path_line", [(998, "V=x\n", "PATH=/bin\n"), (998, "V=x", "PATH=/bin\n"),
+                                                    (999, "V=x\n", ""), (999, "V=x", "")])
+def test_the_path_line_never_takes_the_volumes_file_over_sshds_1000_lines(tmp_path, lines, last, path_line):
+    stamp_dir, etc, root_ssh = tmp_path / "opt", tmp_path / "etc", tmp_path / "root" / ".ssh"
+    for folder in (stamp_dir, etc, root_ssh):
+        folder.mkdir(parents=True)
+    (stamp_dir / "SHA256SUMS").write_text("sums\n")
+    earlier = "V=x\n" * (lines - 1)
+    (root_ssh / "environment").write_text(f"{earlier}{last}")
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
+              .replace("/etc/", f"{etc}/").replace("/root/.ssh", str(root_ssh)))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": "/bin"})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert (root_ssh / "environment").read_text() == f"{earlier}V=x\n{path_line}HF_TOKEN=x\n"
+    assert (etc / "environment").read_text() == "PATH=/bin\nHF_TOKEN=x\n"
 
 
 @pytest.mark.parametrize("broken", ["sed fails", "profile.d is a file", "the old login file stays"])
