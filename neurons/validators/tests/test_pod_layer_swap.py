@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from miner_jobs import pod_layer_swap as swap
 from services import docker_service
+from services.rental_docker_sdk import DriverVolumeMount, _mounts
 
 
 @pytest.fixture
@@ -112,7 +113,7 @@ def test_the_replacement_gets_the_files_and_only_then_the_name(host):
     new = host.containers["bbbb"]
     assert new["Name"] == "/layer_swap_new_pod-id" and new["Image"] == "sha256:image"
     assert new["HostConfig"] == {
-        "Runtime": "sysbox-runc", "RestartPolicy": {"Name": "no"}, "StorageOpt": {"size": "1g"}, "Binds": []}
+        "Runtime": "sysbox-runc", "RestartPolicy": {"Name": "no"}, "StorageOpt": {"size": "1g"}, "Mounts": [], "Binds": []}
     job.exchange()
     job.exchange()  # a repeated request must not swap them back
     job.start()
@@ -130,7 +131,7 @@ def test_the_replacement_gets_the_volumes_docker_made_for_the_image_and_no_other
         {"Type": "volume", "Name": "detached", "Destination": "/mnt"},  # the renter detaches it with this recreate
         {"Type": "bind", "Source": "/dev/fuse", "Destination": "/dev/fuse"},
     ]
-    host.config["HostConfig"] |= {"Binds": ["volume_pod:/root:rw"], "Mounts": [{"Type": "volume", "Target": "/data"}]}
+    host.config["HostConfig"] |= {"Binds": ["volume_pod:/root:rw"], "Mounts": [{"Type": "volume", "Source": "other", "Target": "/data"}]}
     inside = ["/v/docker/_data/overlay2"]  # Sysbox still gives its files their owners back after the stop
     host.sysbox = [[], inside, [], [], [], inside]
     go(host, "park")
@@ -138,6 +139,19 @@ def test_the_replacement_gets_the_volumes_docker_made_for_the_image_and_no_other
     swap.LayerSwap("pod-id").create("1.44", host.config)
     assert host.containers["bbbb"]["HostConfig"]["Binds"] == [
         "volume_pod:/root:rw", f"{docker_data}:/var/lib/docker:nocopy"]
+
+
+def test_a_storage_limited_sysbox_pod_keeps_its_capped_docker_volume(host):
+    data = "d" * 64
+    host.containers["aaaa"]["Mounts"] = [
+        {"Type": "volume", "Name": data, "Destination": "/var/lib/docker", "Source": "/v/docker", "Driver": "vloopback:v2"}]
+    fresh = _mounts((DriverVolumeMount("/var/lib/docker", "vloopback:v3", {"size": "20g", "sparse": "true"}),
+                     DriverVolumeMount("/new", "vloopback:v3", {"size": "1g"})), ())
+    host.config["HostConfig"]["Mounts"] = fresh
+    go(host, "create")
+    new = host.containers["bbbb"]["HostConfig"]
+    assert new["Binds"] == [f"{data}:/var/lib/docker:nocopy"]
+    assert new["Mounts"] == fresh[1:]  # A has no volume there, so the new one stays
 
 
 @pytest.mark.parametrize("until", STEPS)

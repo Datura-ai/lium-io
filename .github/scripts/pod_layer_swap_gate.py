@@ -43,6 +43,8 @@ BOOT = "/proc/sys/kernel/random/boot_id"
 SIZE_MB = 512
 STEPS = ("prepare", "park", "create", "exchange", "start")
 GPUS = (os.environ.get("GATE_GPUS") or ":").split(":")
+# what the validator asks for a storage-limited Sysbox pod, with Docker's own driver in place of the loopback plugin
+INNER_DOCKER = [{"Type": "volume", "Target": "/var/lib/docker", "VolumeOptions": {"DriverConfig": {"Name": "local"}}}]
 
 DOCKERFILE = """FROM debian:bookworm-slim
 RUN apt-get -qq update && apt-get -qq install -y gocryptfs fuse3 libcap2-bin acl attr >/dev/null
@@ -286,9 +288,9 @@ def case_image_volumes():
     undo, recreates and a restart, a detached Volume does not come back, and nothing is left once the pod is gone."""
     sh("docker", "build", "-q", "-t", VOLUMES, "-", input=f"FROM {IMAGE}\nVOLUME /var/lib/docker\n")
     before = set(docker("volume", "ls", "-q").split())
-    for runtime in ("sysbox-runc", "runc"):
+    for runtime, mounts in (("sysbox-runc", []), ("sysbox-runc", INNER_DOCKER), ("runc", [])):
         detached = f"gate_{uuid.uuid4().hex[:8]}"
-        pod = Pod(runtime=runtime, image=VOLUMES, Binds=[f"{detached}:/mnt"]).up()
+        pod = Pod(runtime=runtime, image=VOLUMES, Binds=[f"{detached}:/mnt"], Mounts=mounts).up()
         [data] = [m["Name"] for m in pod.info()["Mounts"] if m["Destination"] == "/var/lib/docker"]
         s = pod.session()
         pod.go(s)
@@ -353,19 +355,23 @@ def disk_limit(pod):
 
 
 def case_large():
-    """100 GB (allocated, not written) and a million files: the exchange itself takes no longer. Sysbox changes the owner
-    of every file at a stop, which can outlast docker stop."""
-    pod = Pod(quota=False).up()
+    """100 GB (allocated, not written), a million files and 500,000 more in the inner Docker's volume: the exchange
+    itself takes no longer. Sysbox changes the owner of every file at a stop, which can outlast docker stop."""
+    pod = Pod(quota=False, Mounts=INNER_DOCKER).up()
+    [data] = [m["Name"] for m in pod.info()["Mounts"]]
     pod.sh("fallocate -l 100G /large; mkdir /files; cd /files; seq 1000000 | xargs touch")
+    pod.sh("mkdir /var/lib/docker/files; cd /var/lib/docker/files; seq 500000 | xargs touch")
     s = pod.session()
     pod.go(s, "park")
     pod.undo(s)
     pod.check()
     pod.recreate()
     assert pod.sh("stat -c %s /large; ls -U /files | wc -l").split() == [str(100 << 30), "1000000"]
+    assert pod.sh("ls -U /var/lib/docker/files | wc -l") == "500000"
     assert pod.took["exchange"] < 6, pod.took  # of it 2 s are the three reads that show the layers free
     pod.check()
     pod.delete()
+    docker("volume", "rm", data)
     return "ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
 
 
