@@ -15056,7 +15056,11 @@ class DockerService:
                 # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
                 if use_encrypted_volume and sh_holds_env_names(run_spec.environment):
                     start = " ".join((run_spec.entrypoint or "", *run_spec.command))
-                    if wait := _start_after_mount(local_volume_path, start):
+                    wait = _start_after_mount(local_volume_path, start)
+                    if wait and run_spec.init:
+                        # inside the keep-alive wrapper, which clears the last run's exit code before the wait
+                        run_spec.command = (*wait, *run_spec.command)
+                    elif wait:
                         current_step = "encrypted_volume_image_inspect"
                         entrypoint = tuple(shlex.split(run_spec.entrypoint)) if run_spec.entrypoint else (
                             await docker_client.image_default_command(image=payload.docker_image)
