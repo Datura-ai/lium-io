@@ -10,14 +10,21 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
 from tests.helpers import FakeRedis, build_services
+from services.task import check_runner
+from services.task.check_runner import CheckRunner
+from services.task.check_schedule import SnapshotStore
 from services.task.checks import registry_pull as module
+from services.task.failure_streak import FailureStreak
+from services.task.messages import CheckScheduleMessages
 from services.task.runner import SSHCommandResult
 
 # Docker 29.1.3 (containerd image store) with that mirror configured and its DNS answers dropped: the 2.4 KB
@@ -27,12 +34,11 @@ from services.task.runner import SSHCommandResult
 
 
 def test_defaults_bounded():
-    """Regression: the check is on with no enforcement switch, pulls every 6 h and retries a failure after 30 min."""
+    """Regression: the check is on with no enforcement switch and a clean pull stands for 6 h."""
     fields = type(module.settings).model_fields
     assert fields["REGISTRY_PULL_CHECK_ENABLED"].default is True
     assert "REGISTRY_PULL_ENFORCEMENT_ENABLED" not in fields
-    assert fields["REGISTRY_PULL_PROBE_INTERVAL_HOURS"].default == 6.0
-    assert fields["REGISTRY_PULL_PROBE_RETRY_MINUTES"].default == 30.0
+    assert module.RegistryPullCheck.schedule.interval == timedelta(hours=6)
     assert not [name for name in fields if name.startswith("REGISTRY_PULL_FLEET")]
 
 
@@ -66,23 +72,12 @@ async def test_a_node_copying_the_uuid_keeps_its_own_pull_state(context_factory)
     copycat = context_factory(services=build_services(redis=redis), miner_hotkey="copycat-hotkey")
     check = module.RegistryPullCheck()
 
-    await check._save(copycat, module._ProbeState(at=1.0, outcome=module._SCHEDULED))
+    streaks = check.failure_streaks[module.REGISTRY_PULL_IMAGE]
+
+    await streaks.write(copycat, FailureStreak(first_failed_at=1.0))
 
     assert owner.executor.uuid == copycat.executor.uuid
-    assert await check._load(owner) is None
-
-
-@pytest.mark.asyncio
-async def test_a_deploy_keeps_the_open_streak_saved_under_the_uuid_alone(context_factory):
-    redis = FakeRedis()
-    ctx = context_factory(services=build_services(redis=redis))
-    legacy = module._ProbeState(at=1.0, outcome="pull_failed", failures_in_a_row=1)
-    redis.store[f"{module._REDIS_PREFIX}:{ctx.executor.uuid}"] = legacy.as_json()
-
-    loaded = await module.RegistryPullCheck()._load(ctx)
-
-    assert loaded is not None and loaded.failures_in_a_row == 1
-    assert redis.store[module._state_key(ctx)] == legacy.as_json()
+    assert await streaks.read(owner) == FailureStreak()
 
 
 # the classic store's wording of a Docker Hub connection the node's path resets mid-request (documentation addresses)
@@ -185,7 +180,6 @@ async def test_the_node_must_pull_from_ghcr_too(context_factory, ghcr_output, re
         patch.object(module, "time", clock),
         patch.object(module, "probe_docker_hub", registry),
         patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
-        patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
         patch.object(module, "_is_rented", lambda ctx: False),
     ):
         first = await check.run(ctx)
@@ -207,7 +201,7 @@ def test_a_reset_on_the_daemon_socket_says_nothing_about_the_registry():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hub_up", [True, False])
-async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_validator_reaches_docker_hub(
+async def test_resets_fail_the_node_only_once_confirmed_and_only_while_the_validator_reaches_docker_hub(
     context_factory, hub_up
 ):
     clock = SimpleNamespace(now=1_790_000_000.0)
@@ -222,21 +216,19 @@ async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_valid
         patch.object(module, "time", clock),
         patch.object(module, "probe_docker_hub", hub),
         patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
-        patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
         patch.object(module, "_is_rented", lambda ctx: False),
     ):
         first = await check.run(ctx)
-        clock.now += 7 * 3600  # past the retry and the interval: both runs pull
+        clock.now += 30 * 60
         second = await check.run(ctx)
 
     assert first.passed
     assert first.event.what_we_saw["pull"]["outcome"] == "unreachable"
     if hub_up:
-        assert first.event.what_we_saw["failures_in_a_row"] == 1
-        assert second.passed is False and second.event.what_we_saw["failures_in_a_row"] == 2
+        assert second.passed is False and second.event.what_we_saw["confirmed"] is True
     else:
         assert second.passed and second.event.what_we_saw["no_verdict"] == "registry_down"
-        assert second.event.what_we_saw["failures_in_a_row"] == 0
+        assert second.event.what_we_saw["first_failed_at"] is None
 
 
 @pytest.mark.asyncio
@@ -295,7 +287,6 @@ async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_l
         patch.object(module, "trusted_session") as factory,
         patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
         patch.object(module, "_HUB_CONTROL_TIMEOUT_SECONDS", 10 if body is not None else 0.05),
-        patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
         patch.object(module, "_is_rented", lambda ctx: False),
     ):
         factory.return_value.__aenter__.return_value = session
@@ -306,7 +297,7 @@ async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_l
     assert first.passed
     available = status == 200 and correct_digest and layer in (200, 206) and bool(body)
     assert second.passed is (not available)
-    assert second.event.what_we_saw["failures_in_a_row"] == (2 if available else 0)
+    assert second.event.what_we_saw["confirmed"] is available
     assert session.head.call_args.args[0] == control_url
     if available:
         assert session.get.call_args.kwargs["headers"]["Range"] == "bytes=0-0"
@@ -329,7 +320,6 @@ async def test_failures_are_consecutive_only_within_one_image(context_factory):
         patch.object(module, "time", clock),
         patch.object(module, "probe_docker_hub", registry),
         patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
-        patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
         patch.object(module, "_is_rented", lambda ctx: False),
     ):
         for a, b, passed in [(failed, ok, True), (ok, failed, True), (failed, failed, False), ("", ok, True)]:
@@ -337,3 +327,125 @@ async def test_failures_are_consecutive_only_within_one_image(context_factory):
             result = await check.run(ctx)
             assert result.passed is passed
             clock.now += 7 * 3600
+
+
+HUB, GHCR = module.REGISTRY_PULL_IMAGE, module.GHCR_PULL_IMAGE
+OK, FAILED, RATE_LIMITED = _pull_output(), _pull_output(TLS_TEXT), _pull_output("toomanyrequests: rate limit")
+
+
+@pytest.fixture
+def scheduled_pulls(context_factory, monkeypatch):
+    """One pull of both images per call, through a CheckRunner, on the test's clock."""
+    clock = SimpleNamespace(now=1_790_000_000.0)
+    clock.time = lambda: clock.now
+
+    async def registry(url):
+        return module.DockerHubAnswer(True, "manifest HTTP 200")
+
+    monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(check_runner, "time", clock)
+    monkeypatch.setattr("services.task.check_schedule.time", clock)
+    monkeypatch.setattr(module, "probe_docker_hub", registry)
+    monkeypatch.setattr(module, "_HUB_CONTROL_LOCK", asyncio.Lock())
+    monkeypatch.setattr(check_runner.settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    runner, store = _PerImageRunner({}), SnapshotStore()
+    ctx = context_factory(runner=runner, services=build_services(node_states=store.node_states))
+
+    async def run_at(minutes: float, hub: str, ghcr: str):
+        clock.now = 1_790_000_000.0 + minutes * 60
+        runner.outputs = {HUB: hub, GHCR: ghcr}
+        node_key = f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        store.node_states.remember(node_key, gpu_uuids="GPU-a", port_setup="ports", boot_id="boot-1")
+        return await CheckRunner(store).run(module.RegistryPullCheck(), ctx)
+
+    return SimpleNamespace(run_at=run_at, runner=runner, store=store, ctx=ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_clean_pull_of_both_images_is_reused_within_the_interval(scheduled_pulls):
+    first = await scheduled_pulls.run_at(0, OK, OK)
+    reused = await scheduled_pulls.run_at(359, OK, OK)
+    assert first.event.reason_code == module.Msg.REGISTRY_PULL_OK.reason
+    assert reused.event.reason_code == CheckScheduleMessages.MEASUREMENT_REUSED.reason
+    assert scheduled_pulls.runner.pulled == [HUB, GHCR]
+
+    await scheduled_pulls.run_at(360, OK, OK)
+    assert len(scheduled_pulls.runner.pulled) == 4
+
+
+@pytest.mark.asyncio
+async def test_failed_pulls_repeat_live_every_wave_and_fail_the_node_on_the_third(scheduled_pulls):
+    results = [await scheduled_pulls.run_at(minutes, FAILED, OK) for minutes in (0, 15, 30)]
+
+    assert [result.passed for result in results] == [True, True, False]
+    assert results[0].event.reason_code == module.Msg.REGISTRY_PULL_FAILED_ONCE.reason
+    assert len(scheduled_pulls.runner.pulled) == 6
+    assert not scheduled_pulls.store.snapshots
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ghcr_now", [FAILED, RATE_LIMITED], ids=["still-failing", "no-verdict"])
+async def test_a_clean_pull_of_one_image_never_hides_the_confirmed_failure_of_the_other(scheduled_pulls, ghcr_now):
+    await scheduled_pulls.run_at(0, OK, FAILED)
+    await scheduled_pulls.run_at(30, OK, FAILED)
+
+    result = await scheduled_pulls.run_at(45, OK, ghcr_now)
+
+    assert not result.passed and result.event.what_we_saw["pull"]["image"] == GHCR
+    assert not scheduled_pulls.store.snapshots
+    assert (await scheduled_pulls.run_at(60, OK, OK)).passed
+
+
+@pytest.mark.asyncio
+async def test_one_image_without_a_verdict_saves_no_pass_and_opens_no_failure(scheduled_pulls):
+    result = await scheduled_pulls.run_at(0, OK, RATE_LIMITED)
+
+    assert result.passed and result.event.reason_code == module.Msg.REGISTRY_PULL_UNMEASURED.reason
+    assert result.event.what_we_saw["first_failed_at"] is None
+    assert not scheduled_pulls.store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_the_pull_runs_beside_a_filler_and_skips_only_a_rented_node(scheduled_pulls):
+    ctx = scheduled_pulls.ctx
+    scheduled_pulls.runner.outputs = {HUB: OK, GHCR: OK}
+    filler = RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={ctx.executor.uuid: ["filler_1"]})
+    pod = RentedExecutor(
+        miner_hotkey=ctx.miner_hotkey,
+        executor_ip_address=ctx.executor.address,
+        executor_ip_port=str(ctx.executor.port),
+        pods=[RentedPod(pod_id="p1", container_name="pod_p1")],
+    )
+    rental = RentedExecutorsResponse(executors={ctx.executor.uuid: pod})
+
+    beside_filler, rented = [
+        await module.RegistryPullCheck().run(
+            ctx.model_copy(update={"state": replace(ctx.state, rented_data=rented_data)})
+        )
+        for rented_data in (filler, rental)
+    ]
+
+    assert beside_filler.event.reason_code == module.Msg.REGISTRY_PULL_OK.reason
+    assert rented.passed and rented.event.reason_code == module.Msg.SKIPPED.reason
+    assert scheduled_pulls.runner.pulled == [HUB, GHCR]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_redis_skips_the_pull(context_factory):
+    runner = _PerImageRunner({HUB: OK, GHCR: OK})
+    ctx = context_factory(runner=runner, services=build_services(redis=FakeRedis(failing=True)))
+
+    result = await module.RegistryPullCheck().run(ctx)
+
+    assert result.passed and result.event.reason_code == module.Msg.SKIPPED.reason and not runner.pulled
+
+
+@pytest.mark.asyncio
+async def test_the_check_pulls_every_cycle_while_skipping_is_off(scheduled_pulls, monkeypatch):
+    monkeypatch.setattr(check_runner.settings, "CHECK_SCHEDULE_SKIP_ENABLED", False)
+
+    await scheduled_pulls.run_at(0, OK, OK)
+    second = await scheduled_pulls.run_at(15, FAILED, OK)
+
+    assert second.event.reason_code == module.Msg.REGISTRY_PULL_FAILED_ONCE.reason
+    assert len(scheduled_pulls.runner.pulled) == 4

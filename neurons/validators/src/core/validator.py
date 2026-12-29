@@ -235,6 +235,7 @@ class Validator:
         )
         await self.restore_miner_scores()
         await self.snapshot_backup.restore_store_from_redis()
+        await self.snapshot_backup.seed_passes_from_old_redis_state()
         try:
             await self.redis_service.delete(PENDING_PODS_PREFIX)
         except Exception as e:
