@@ -387,7 +387,7 @@ class Context(BaseModel):
     # that ran in full this cycle and passed. A check says so with updates["idle_check_passed"]=True on its real pass
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
-    # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
+    # Set by GpuFingerprintCheck on a full set of other GPUs (full_set_changed) or on added ones (cards_added): ResultHandler
     # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
     # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
