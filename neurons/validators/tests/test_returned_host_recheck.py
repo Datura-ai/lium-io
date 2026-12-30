@@ -127,12 +127,6 @@ def not_ready(rule: _Rule) -> None:
     rule.telemetry_registry.get_latest_report.return_value = None
 
 
-def rented(rule: _Rule) -> None:
-    rule.backend_client.get_rented_executors_now.return_value = RentedExecutorsResponse(
-        executors={NODE: _rented_executor()}
-    )
-
-
 def rentals_unknown(rule: _Rule) -> None:
     rule.backend_client.get_rented_executors_now.return_value = None
 
@@ -148,12 +142,47 @@ def rentals_unknown(rule: _Rule) -> None:
         not_listed,
         checked_by_wave,
         not_ready,
-        rented,
         rentals_unknown,
     ],
 )
 async def test_a_host_that_needs_no_check_is_skipped_with_its_reason(logged_decisions, arrange) -> None:
     rule = _Rule()
+    silent_seconds = arrange(rule) or 180
+
+    await rule.handle([resumed_after(silent_seconds)])
+
+    assert rule.requested() == []
+    assert logged_decisions() == [(NODE, RecheckDecision(arrange.__name__))]
+
+
+def nothing_else(rule: _Rule) -> None:
+    pass
+
+
+def rent(rule: _Rule) -> None:
+    rule.backend_client.get_rented_executors_now.return_value = RentedExecutorsResponse(
+        executors={NODE: _rented_executor()}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrange", [nothing_else, passing, no_finished_cycle, checked_by_wave])
+async def test_a_rented_host_gets_a_check_whatever_its_last_one_said(logged_decisions, arrange) -> None:
+    rule = _Rule()
+    rent(rule)
+    arrange(rule)
+
+    await rule.handle([resumed_after(180)])
+
+    assert rule.requested() == [NODE]
+    assert logged_decisions() == [(NODE, RecheckDecision.REQUESTED)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrange", [short_silence, requested_recently, not_listed, not_ready])
+async def test_a_rented_host_is_still_skipped_when_a_check_cannot_help(logged_decisions, arrange) -> None:
+    rule = _Rule()
+    rent(rule)
     silent_seconds = arrange(rule) or 180
 
     await rule.handle([resumed_after(silent_seconds)])

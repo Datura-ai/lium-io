@@ -647,12 +647,14 @@ class ExpressLane:
         executor_id = pending.executor.id
         node = NodeOfMiner.of(pending.miner_hotkey, executor_id)
         wave_results = self.miner_service.wave_results
+        if self._returned_hosts.get(executor_id) != wave_results.job_batch_id:
+            return True
+        if rental_of_node(executor_id, rented_data) is not None:
+            return False
         return (
-            rental_of_node(executor_id, rented_data) is not None
-            or node.executor_id in (self.miner_service.spec_publisher.passing_executor_ids or ())
+            node.executor_id in (self.miner_service.spec_publisher.passing_executor_ids or ())
             # the failed first run of this check is recorded for the wave too, and must not end the second one
             or (wave_results.has_check(node) and wave_results.express_result(node) is None)
-            or self._returned_hosts.get(executor_id) != wave_results.job_batch_id
         )
 
     async def _launch(self, chosen: list[_Pending]) -> int:

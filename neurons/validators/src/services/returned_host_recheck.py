@@ -25,14 +25,13 @@ REQUEST_INTERVAL_SECONDS = 30 * 60
 class RecheckDecision(StrEnum):
     REQUESTED = "requested"
     SHORT_SILENCE = "short_silence"
-    NO_FINISHED_CYCLE = "no_finished_cycle"
-    PASSING = "passing"
     REQUESTED_RECENTLY = "requested_recently"
     NOT_LISTED = "not_listed"
-    CHECKED_BY_WAVE = "checked_by_wave"
     NOT_READY = "not_ready"
-    RENTED = "rented"
     RENTALS_UNKNOWN = "rentals_unknown"
+    NO_FINISHED_CYCLE = "no_finished_cycle"
+    PASSING = "passing"
+    CHECKED_BY_WAVE = "checked_by_wave"
 
 
 class ReturnedHostRecheck:
@@ -73,21 +72,14 @@ class ReturnedHostRecheck:
             )
 
     async def _reason_to_skip(self, event: HostReportsResumed) -> RecheckDecision | None:
-        # the first condition the host does not meet; None when only its rental is left to ask
+        # the first condition the host does not meet, rented or idle; None when it meets them all
         if event.silent_seconds < MIN_SILENCE_SECONDS:
             return RecheckDecision.SHORT_SILENCE
-        passing = self.spec_publisher.passing_executor_ids
-        if passing is None:
-            return RecheckDecision.NO_FINISHED_CYCLE
-        if event.executor_id in passing:
-            return RecheckDecision.PASSING
         if self._was_requested_recently(event.executor_id):
             return RecheckDecision.REQUESTED_RECENTLY
         node = self.express_lane.find_listed_node(event.executor_id)
         if node is None:
             return RecheckDecision.NOT_LISTED
-        if self.wave_results.has_check(node):
-            return RecheckDecision.CHECKED_BY_WAVE
         if not await self._is_ready_by_report(node):
             return RecheckDecision.NOT_READY
         return None
@@ -97,10 +89,21 @@ class ReturnedHostRecheck:
         return requested_at is not None and time.monotonic() - requested_at < REQUEST_INTERVAL_SECONDS
 
     def _decide_by_rental(self, executor_id: str, rentals: RentedExecutorsResponse | None) -> RecheckDecision:
+        # a rented host is checked whatever its last check said: the check also restores the customer's pod
         if rentals is None:
             return RecheckDecision.RENTALS_UNKNOWN
         if rental_of_node(executor_id, rentals) is not None:
-            return RecheckDecision.RENTED
+            return RecheckDecision.REQUESTED
+        passing = self.spec_publisher.passing_executor_ids
+        if passing is None:
+            return RecheckDecision.NO_FINISHED_CYCLE
+        if executor_id in passing:
+            return RecheckDecision.PASSING
+        node = self.express_lane.find_listed_node(executor_id)
+        if node is None:
+            return RecheckDecision.NOT_LISTED
+        if self.wave_results.has_check(node):
+            return RecheckDecision.CHECKED_BY_WAVE
         return RecheckDecision.REQUESTED
 
     async def _is_ready_by_report(self, node: NodeOfMiner) -> bool:

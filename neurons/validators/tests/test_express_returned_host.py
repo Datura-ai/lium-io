@@ -277,7 +277,7 @@ async def test_a_self_hosted_miners_node_is_found_by_the_miners_own_list(lane_of
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["rented", "passing", "checked-by-wave", "next-wave"])
+@pytest.mark.parametrize("change", ["passing", "checked-by-wave", "next-wave"])
 async def test_a_check_that_became_needless_while_it_waited_does_not_start(lane_of, change: str) -> None:
     node = str(uuid4())
     harness = lane_of(node)
@@ -286,8 +286,6 @@ async def test_a_check_that_became_needless_while_it_waited_does_not_start(lane_
     await harness.let_hosts_return(node)
 
     async def change_while_the_rentals_are_read() -> RentedExecutorsResponse:
-        if change == "rented":
-            return RentedExecutorsResponse(executors={node: _rented_executor()})
         if change == "passing":
             harness.miner_service.spec_publisher.passing_executor_ids = {node}
         elif change == "checked-by-wave":
@@ -302,6 +300,46 @@ async def test_a_check_that_became_needless_while_it_waited_does_not_start(lane_
     assert await harness.tick_and_settle() == 0
 
     assert harness.checked_nodes() == []
+    assert not harness.is_request_open(node)
+
+
+@pytest.mark.asyncio
+async def test_a_rented_returned_host_is_checked_though_it_passed_and_the_wave_has_seen_it(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    rented = RentedExecutorsResponse(executors={node: _rented_executor()})
+    harness.lane.backend_client.get_all_rented_executors.return_value = rented
+    wave_results = harness.miner_service.wave_results
+    wave_results.open(WAVE_BATCH, rented)
+    wave_results.record_wave_check(
+        NodeOfMiner.of("miner-a", node), "miner-coldkey", _job_result(node, score=1.0, job_batch_id=WAVE_BATCH)
+    )
+    harness.miner_service.spec_publisher.passing_executor_ids = {node}
+    passed_as_rented = _job_result(node, score=1.0, job_batch_id=WAVE_BATCH).model_copy(update={"is_rented": True})
+    harness.job_for = lambda payload, executor_id: {"results": [passed_as_rented]}
+    await harness.let_hosts_return(node)
+
+    assert await harness.tick_and_settle() == 1
+    assert not harness.is_request_open(node)
+
+
+@pytest.mark.asyncio
+async def test_a_rented_returned_host_that_waited_into_the_next_wave_is_left_to_it(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    rented = RentedExecutorsResponse(executors={node: _rented_executor()})
+    harness.miner_service.wave_results.open(WAVE_BATCH, rented)
+    await harness.let_hosts_return(node)
+
+    async def next_wave_begins_while_the_rentals_are_read() -> RentedExecutorsResponse:
+        harness.miner_service.wave_results.open("2026-12-24 15:15:00", rented)
+        return rented
+
+    harness.lane.backend_client.get_all_rented_executors = AsyncMock(
+        side_effect=next_wave_begins_while_the_rentals_are_read
+    )
+
+    assert await harness.tick_and_settle() == 0
     assert not harness.is_request_open(node)
 
 
