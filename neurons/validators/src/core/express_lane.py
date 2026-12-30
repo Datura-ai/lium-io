@@ -954,6 +954,9 @@ class ExpressLane:
             if wave_results.is_open:
                 counts_for_open_wave = True
                 result = self._count_for_open_wave(node, miner.coldkey, result)
+                if not passed and pending.answers_host_return and executor_id in self._returned_hosts:
+                    # this wave took the failure and will not check the host itself, so the repeat runs in this wave
+                    self._returned_hosts[executor_id] = wave_results.job_batch_id
                 waits_for_cycle_end = not passed and not await self._may_publish_failure_early(node, result)
                 result = result.model_copy(update={"job_batch_id": _cycle_batch_id_or_clock(result.job_batch_id)})
         should_run_first_pass_again = (

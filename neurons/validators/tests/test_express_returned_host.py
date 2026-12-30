@@ -474,6 +474,38 @@ async def test_the_repeat_of_a_returned_hosts_check_replaces_the_failure_the_wav
     assert {row.executor_info.uuid: row.score for row in wave.results_by_hotkey["miner-a"]} == {node: 1.0, slow_node: 1.0}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_rented", [False, True])
+async def test_a_returned_hosts_check_that_fails_across_the_wave_start_still_gets_its_repeat(
+    rest_miner_service: MinerService, monkeypatch, wallet, is_rented: bool
+) -> None:
+    node, slow_node = str(uuid4()), str(uuid4())
+    rentals = RentedExecutorsResponse(executors={node: _rented_executor()} if is_rented else {})
+    stand = _Stand(rest_miner_service, monkeypatch, node, slow_node)
+    lane = stand.harness.lane
+    lane.backend_client.get_all_rented_executors.return_value = rentals
+    rest_miner_service.spec_publisher.passing_executor_ids = set()
+    await stand.harness.redis_service.mark_executors_validated([node, slow_node])
+    lane.request_returned_host_check(node)
+    assert await lane.tick() == 1
+    await stand.until_checks_started(1)
+
+    stand.start_wave(rentals)
+    await stand.until_checks_started(2)  # the slow node keeps the wave open
+    stand.checks[0].finish(passed=False)
+    await stand.settle_express()
+    lane._recheck_pending[node].not_before = time.monotonic()
+    assert await lane.tick() == 1
+    await stand.until_checks_started(3)
+    stand.checks[2].finish(passed=True, is_rented=is_rented)
+    await stand.settle_express()
+    stand.checks[1].finish(passed=True)
+    wave = await stand.end_wave()
+
+    assert {row.executor_info.uuid: row.score for row in wave.results_by_hotkey["miner-a"]} == {node: 1.0, slow_node: 1.0}
+    assert lane._returned_hosts == {}
+
+
 # --- which nodes passed their last check ------------------------------------------------------
 
 
