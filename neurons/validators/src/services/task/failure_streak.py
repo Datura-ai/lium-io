@@ -15,8 +15,9 @@ from .pipeline import Context
 
 logger = logging.getLogger(__name__)
 
-# counted from the first failure, so a Recheck right after it cannot confirm it
-CONFIRM_AFTER_SECONDS = 30 * 60
+# counted from the first failure, so a Recheck right after it cannot confirm it; less than two cycles, so the third
+# wave confirms it even when it comes a little early
+CONFIRM_AFTER_SECONDS = 25 * 60
 # an upload the endpoint answers with an HTTP error (a Cloudflare 429) is the endpoint's: it holds a standing failure
 # for at most this many readings in a row, then the downloads decide (DAH-6887)
 UPLOAD_HTTP_ERROR_READINGS_HELD = 3
