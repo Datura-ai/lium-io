@@ -3,7 +3,9 @@ from dataclasses import replace
 import pytest
 from services.task.invalidation import (
     CAPABILITY_RULE,
+    CONTAINER_DOWNLOAD_SPEED_RULE,
     PORT_CONNECTIVITY_RULE,
+    REGISTRY_PULL_RULE,
     VERIFYX_RULE,
     CycleFacts,
     InvalidationReason,
@@ -32,6 +34,9 @@ def test_measurement_stands_while_nothing_changed_after_it(rule):
         ("rebooted_at", VERIFYX_RULE, None),
         ("gpus_changed_at", CAPABILITY_RULE, InvalidationReason.GPUS_CHANGED),
         ("rebooted_at", CAPABILITY_RULE, InvalidationReason.NODE_REBOOTED),
+        ("rented_network_failed_at", CONTAINER_DOWNLOAD_SPEED_RULE, InvalidationReason.RENTED_NETWORK_FAILED),
+        ("gpus_changed_at", CONTAINER_DOWNLOAD_SPEED_RULE, None),
+        ("rented_network_failed_at", REGISTRY_PULL_RULE, None),
     ],
 )
 def test_change_after_the_measurement_voids_only_the_checks_that_name_it(changed_field, rule, expected):
@@ -66,3 +71,13 @@ def test_node_seen_for_the_first_time_counts_as_changed_now():
     node = updated_node_state(None, gpu_uuids="GPU-a", port_setup="1.1.1.1", boot_id="boot-1", now=300.0)
 
     assert (node.gpus_changed_at, node.ports_changed_at, node.rebooted_at) == (300.0, 300.0, 300.0)
+
+
+def test_updated_node_state_keeps_the_rented_network_failure():
+    failed_while_rented = replace(UNCHANGED_NODE, rented_network_failed_at=250.0)
+
+    node = updated_node_state(
+        failed_while_rented, gpu_uuids="GPU-b", port_setup="1.1.1.1", boot_id="boot-2", now=300.0
+    )
+
+    assert node.rented_network_failed_at == 250.0

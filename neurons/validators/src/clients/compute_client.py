@@ -105,6 +105,8 @@ from services.redis_service import (
     DUPLICATED_MACHINE_SET,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
+    GPUS_TAKEN_OUT_PREFIX,
+    GPUS_TAKEN_OUT_TTL_SECONDS,
     InflightBackendCreate,
     INSPECTOR_EVENT_CHANNEL,
     RENTAL_SUCCEED_MACHINE_SET,
@@ -1177,6 +1179,8 @@ class ComputeClient:
             logger.warning(_m("Recheck request with an invalid executor id", extra=get_extra_info(extra)))
             return
         redis_service = self.container_service.redis_service
+        if req.keep_current_gpus:
+            await redis_service.set(f"{GPUS_TAKEN_OUT_PREFIX}:{executor_id}", "1", ex=GPUS_TAKEN_OUT_TTL_SECONDS)
         CheckRequestRecorder(redis_service).open(executor_id, CheckRequestReason(req.reason), datetime.now(UTC))
         await redis_service.request_executor_recheck(executor_id)
         logger.info(_m("Executor recheck queued", extra=get_extra_info(extra)))

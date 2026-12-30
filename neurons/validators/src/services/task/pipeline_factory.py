@@ -74,6 +74,7 @@ from .checks import (
     LiumdVerifyCheck,
     LoginUserCheck,
     MachineSpecScrapeCheck,
+    MissingGpuLinkCheck,
     NeedrestartGuardCheck,
     NodeAccountCheck,
     NvlinkFaultCheck,
@@ -114,6 +115,7 @@ from .checks import (
     SysboxRequiredCheck,
     SysboxRuntimeWrapperCheck,
     SysboxUpgradeCheck,
+    SystemDiskCheck,
     TdxHostCheck,
     TenantEnforcementCheck,
     UploadFilesCheck,
@@ -376,8 +378,11 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -622,8 +627,11 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -765,6 +773,7 @@ class PipelineFactory:
                 LoginUserCheck(),
                 # StartGPUMonitorCheck(),  # SKIP: Starts processes on executor
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: same place as in build_checks(); under DRY_RUN it reports and writes nothing
                 NeedrestartGuardCheck(write=False),

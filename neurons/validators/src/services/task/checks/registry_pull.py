@@ -1,23 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
-import math
 import re
 import shlex
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import timedelta
 from typing import Any, Literal, NamedTuple
 
 import aiohttp
 
 from core.config import settings
 from core.utils import _m, get_extra_info
-from services.redis_service import get_or_adopt_legacy
 from services.node_host import trusted_session
 
+from ..check_schedule import CheckSchedule, Measurement
+from ..failure_streak import FailureStreak, FailureStreaks
+from ..invalidation import REGISTRY_PULL_RULE
 from ..messages import RegistryPullMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
@@ -43,10 +44,6 @@ GHCR_PULL_TIMEOUT_SECONDS = 45
 REGISTRY_PULL_MARKER = "lium_pull"
 # the script's own bounds (10 + 10 + 20 + 10 + 45 + 20 s, each plus timeout's 5 s kill grace) and SSH
 REGISTRY_PULL_COMMAND_TIMEOUT_SECONDS = 165
-# a node fails once this many measured pulls in a row failed; a no-verdict pull neither counts nor resets
-REGISTRY_PULL_FAILURES_BEFORE_VERDICT = 2
-_REDIS_PREFIX = "registry_pull_probe"
-_REDIS_TTL_SECONDS = 7 * 24 * 3600
 _TAIL_CHARS = 600
 
 
@@ -82,9 +79,6 @@ _HUB_CONTROL_KEY = "registry_pull_hub_control"
 HUB_CONTROL_TTL_SECONDS = 5 * 60
 # the control's Redis read, fetch and write run under this lock, so one fetch comes out per window
 _HUB_CONTROL_LOCK = asyncio.Lock()
-
-# why a failed pull did not count: the validator cannot reach that registry either
-NoVerdict = Literal["registry_down"]
 
 
 # POSIX sh, run by the executor container's docker CLI against the host's dockerd, so the pull takes the
@@ -129,7 +123,7 @@ Outcome = Literal[
     "other",
     "not_run",
 ]
-# what fails a node (twice in a row): the registry path is broken, the way it broke the ticket-0361 node's rents.
+# what fails a node (once a later pull confirms it): the registry path is broken, as on the ticket-0361 node.
 # `unreachable` is a firewall or proxy that rejects or resets the connection rather than dropping it; a
 # renter's uncached pull fails on it just the same
 # `tls_error` is a certificate the daemon cannot verify for the registry's name: DNS or a proxy on the host's path
@@ -313,28 +307,6 @@ def registry_pull_command(image: str = REGISTRY_PULL_IMAGE) -> str:
     return f"/bin/sh -c {shlex.quote(registry_pull_script(image))}"
 
 
-# the state of a node first seen, before its first pull: the pull waits for the node's phase
-_SCHEDULED = "scheduled"
-
-
-def scheduled_pull_offset_seconds(uuid: str) -> float:
-    """Where in each REGISTRY_PULL_PROBE_INTERVAL_HOURS the node's scheduled pull falls, stable per executor.
-
-    Without it every idle node pulls in the first cycle after deploy and every interval after, so the pulls
-    bunch into one cycle in each interval, and a provider's nodes behind one IP spend its Docker Hub quota at once.
-    """
-    interval = settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * 3600
-    fraction = int(hashlib.sha256(uuid.encode()).hexdigest()[:12], 16) / 16**12
-    return fraction * interval
-
-
-def next_scheduled_pull(uuid: str, not_before: float) -> float:
-    """The first of the node's phase slots at or after `not_before`."""
-    interval = settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * 3600
-    offset = scheduled_pull_offset_seconds(uuid)
-    return offset + math.ceil((not_before - offset) / interval) * interval
-
-
 class DockerHubAnswer(NamedTuple):
     reachable: bool
     seen: str
@@ -354,67 +326,9 @@ class DockerHubControl:
         return cls(at=float(data["at"]), reachable=bool(data["reachable"]), seen=str(data["seen"]))
 
 
-@dataclass
-class _ProbeState:
-    """This validator's last pull reading for the node, kept in Redis between cycles."""
-
-    at: float
-    outcome: str
-    failures_in_a_row: int = 0
-    failures_by_image: dict[str, int] = field(default_factory=dict)
-    reading: dict[str, Any] = field(default_factory=dict)
-    no_verdict: str | None = None
-    hub_control: DockerHubControl | None = None
-
-    @property
-    def standing_failure(self) -> bool:
-        return self.failures_in_a_row >= REGISTRY_PULL_FAILURES_BEFORE_VERDICT
-
-    def next_due_at(self, uuid: str) -> float:
-        # an open streak is re-pulled on the retry even after a no-verdict pull, so a failure never stands
-        # on a reading hours old
-        if self.failures_in_a_row > 0:
-            return self.at + settings.REGISTRY_PULL_PROBE_RETRY_MINUTES * 60
-        if self.outcome == _SCHEDULED:
-            return next_scheduled_pull(uuid, self.at)
-        # the node's next phase slot at least half an interval on, so the gap is one interval once the node
-        # is on its phase, and 3-9 h when it joins it (after a first sight or a streak that ended)
-        return next_scheduled_pull(
-            uuid, self.at + settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * 3600 / 2
-        )
-
-    def as_json(self) -> str:
-        return json.dumps(
-            {
-                "at": self.at,
-                "outcome": self.outcome,
-                "failures_in_a_row": self.failures_in_a_row,
-                "failures_by_image": self.failures_by_image,
-                "reading": self.reading,
-                "no_verdict": self.no_verdict,
-                "hub_control": asdict(self.hub_control) if self.hub_control else None,
-            }
-        )
-
-    @classmethod
-    def from_raw(cls, raw: Any) -> _ProbeState | None:
-        try:
-            data = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
-            hub_control = data.get("hub_control")
-            return cls(
-                at=float(data["at"]),
-                outcome=str(data["outcome"]),
-                failures_in_a_row=int(data.get("failures_in_a_row", 0)),
-                failures_by_image={k: int(v) for k, v in (data.get("failures_by_image") or {}).items()},
-                reading=dict(data.get("reading") or {}),
-                no_verdict=data.get("no_verdict"),
-                hub_control=DockerHubControl(**hub_control) if hub_control else None,
-            )
-        except (TypeError, ValueError, KeyError, AttributeError):
-            return None
-
-
-class _RedisUnreadable(Exception):
+@dataclass(frozen=True)
+class RegistryPullMeasurement(Measurement):
+    # holds nothing: a clean pull publishes no value
     pass
 
 
@@ -468,12 +382,11 @@ class RegistryPullCheck:
     GHCR_PULL_IMAGE from ghcr.io the same way: a host whose DNS or proxy answered ghcr.io with another site's
     certificate pulled from Docker Hub fine while every renter's ghcr.io login and pull failed (`tls_error`).
 
-    Bounded: only on idle nodes, at most once per REGISTRY_PULL_PROBE_INTERVAL_HOURS while no failure is
-    open, and once per REGISTRY_PULL_PROBE_RETRY_MINUTES while one is (so the second reading, or a fixed
-    node's recovery, comes soon). A Docker Hub 429 (anonymous pulls are counted
-    per IP, and a provider's nodes can share one) is no verdict, never a failure. Between pulls the last
-    reading stands. A node fails once REGISTRY_PULL_FAILURES_BEFORE_VERDICT measured pulls of the same image in a row
-    failed (timeout, DNS error, unreachable, manifest unknown): REGISTRY_PULL_FAILED, score 0.
+    Only on nodes without a rental. CheckRunner reuses a clean pass of both images within the schedule's interval; a
+    failure is never saved, so the next run pulls again. A Docker Hub 429 (anonymous pulls are counted
+    per IP, and a provider's nodes can share one) is no verdict, never a failure. Each image has its own FailureStreak:
+    the node fails (REGISTRY_PULL_FAILED, score 0) once a later failed pull (timeout, DNS error, unreachable, manifest
+    unknown) of the same image confirms the first, until that image pulls.
 
     A failed pull counts only if the validator independently confirms the pinned manifest digest and downloads a byte of
     its layer (cached for HUB_CONTROL_TTL_SECONDS; a cached answer counts only if read after the pull began); else it is REGISTRY_PULL_NO_VERDICT_HUB_DOWN, neither counting nor
@@ -484,64 +397,58 @@ class RegistryPullCheck:
     check_id = "executor.validate.registry_pull"
     fatal = True
 
+    schedule = CheckSchedule(interval=timedelta(hours=6), invalidate_rule=REGISTRY_PULL_RULE)
+
+    def __init__(self) -> None:
+        self.failure_streaks = {
+            image: FailureStreaks(f"{self.check_id}:{image}") for image in REGISTRY_PULL_CONTROLS
+        }
+
+    def updates_from_measurement(self, ctx: Context, measurement: RegistryPullMeasurement) -> dict[str, Any]:
+        return {}
+
     async def run(self, ctx: Context) -> CheckResult:
         if not settings.REGISTRY_PULL_CHECK_ENABLED:
             return self._skipped(ctx, "REGISTRY_PULL_CHECK_ENABLED is off")
         if _is_rented(ctx):
             return self._skipped(ctx, "rented")
-        try:
-            last_state = await self._load(ctx)
-        except _RedisUnreadable:
-            # without the last reading the interval cannot be honoured; pulling every cycle would spend
-            # the node's Docker Hub quota, so this cycle has no verdict
-            return self._skipped(ctx, "last pull reading unreadable in Redis")
+        streaks: dict[str, FailureStreak] = {}
+        for image, failure_streaks in self.failure_streaks.items():
+            streak = await failure_streaks.read(ctx)
+            if streak is None:
+                return self._skipped(ctx, "failure streak unreadable in Redis")
+            streaks[image] = streak
 
-        now = time.time()
-        if last_state is None:
-            # first sight: the first pull waits for the node's phase, so a deploy does not pull the fleet at once
-            last_state = _ProbeState(at=now, outcome=_SCHEDULED)
-            await self._save(ctx, last_state)
-        if now < last_state.next_due_at(ctx.executor.uuid):
-            return self._verdict(ctx, last_state, probed=False)
-
+        pull_started = time.time()
         readings = [await self._pull(ctx, image) for image in REGISTRY_PULL_CONTROLS]
-        streaks = {image: last_state.failures_by_image.get(image, 0) for image in REGISTRY_PULL_CONTROLS}
-        # Before per-image counters, the deployed probe measured Docker Hub alone.
-        if not last_state.failures_by_image and last_state.failures_in_a_row:
-            legacy_image = last_state.reading.get("image", REGISTRY_PULL_IMAGE)
-            if legacy_image in streaks:
-                streaks[legacy_image] = last_state.failures_in_a_row
         controls: dict[str, DockerHubControl] = {}
         for pull in readings:
-            if pull.outcome == "ok":
-                streaks[pull.image] = 0
-            elif pull.failed:
+            streak = streaks[pull.image]
+            if pull.failed:
                 async with _HUB_CONTROL_LOCK:
-                    control = await self._read_docker_hub_control(
-                        ctx, time.time(), pull_started=now, url=REGISTRY_PULL_CONTROLS[pull.image]
+                    controls[pull.image] = await self._read_docker_hub_control(
+                        ctx, time.time(), pull_started=pull_started, url=REGISTRY_PULL_CONTROLS[pull.image]
                     )
-                controls[pull.image] = control
-                if control.reachable:
-                    streaks[pull.image] += 1
+            if pull.outcome == "ok":
+                streak = FailureStreak()
+            elif pull.failed and controls[pull.image].reachable:
+                streak = streak.after_failure(time.time())
+            else:
+                streak = streak.after_no_verdict(upload_refused=False)
+            streaks[pull.image] = streak
+            await self.failure_streaks[pull.image].write(ctx, streak)
 
         # Show the image responsible for the verdict, preferring a measured failure on ties.
         reading = max(
             readings,
-            key=lambda r: (streaks[r.image], r.failed, r.outcome != "ok"),
+            key=lambda r: (
+                streaks[r.image].confirmed,
+                streaks[r.image].first_failed_at is not None,
+                r.failed,
+                r.outcome != "ok",
+            ),
         )
-        hub_control = controls.get(reading.image)
-        no_verdict: NoVerdict | None = "registry_down" if hub_control and not hub_control.reachable else None
-        state = _ProbeState(
-            at=now,
-            outcome=reading.outcome,
-            failures_in_a_row=streaks[reading.image],
-            failures_by_image=streaks,
-            reading=reading.as_record(),
-            no_verdict=no_verdict,
-            hub_control=hub_control,
-        )
-        await self._save(ctx, state)
-        return self._verdict(ctx, state, probed=True)
+        return self._result(ctx, reading, streaks[reading.image], controls.get(reading.image))
 
     async def _read_docker_hub_control(
         self, ctx: Context, now: float, *, pull_started: float, url: str = DOCKER_HUB_CONTROL_URL
@@ -583,34 +490,35 @@ class RegistryPullCheck:
             )
         return control
 
-    def _verdict(self, ctx: Context, state: _ProbeState, *, probed: bool) -> CheckResult:
+    def _result(
+        self, ctx: Context, reading: PullReading, streak: FailureStreak, registry_control: DockerHubControl | None
+    ) -> CheckResult:
         what: dict[str, Any] = {
-            "pull": state.reading,
-            "probed_this_cycle": probed,
-            "failures_in_a_row": state.failures_in_a_row,
+            "pull": reading.as_record(),
+            "first_failed_at": streak.first_failed_at,
+            "confirmed": streak.confirmed,
         }
-        if not probed:
-            what["read_at"] = state.at
-            what["next_pull_at"] = state.next_due_at(ctx.executor.uuid)
-        if state.no_verdict is not None:
-            what["no_verdict"] = state.no_verdict
-        if state.hub_control is not None:
-            what["registry_control"] = asdict(state.hub_control)
-        if state.standing_failure:
-            event = render_message(Msg.REGISTRY_PULL_FAILED, ctx=ctx, check_id=self.check_id, what=what)
-            return CheckResult(passed=False, event=event)
-        if not probed:
-            return self._skipped(ctx, "not due", last=what)
-        if state.no_verdict == "registry_down":
+        if registry_control is not None:
+            what["registry_control"] = asdict(registry_control)
+        registry_down = registry_control is not None and not registry_control.reachable
+        if registry_down:
+            what["no_verdict"] = "registry_down"
+        if streak.confirmed:
+            template = Msg.REGISTRY_PULL_FAILED
+        elif registry_down:
             template = Msg.REGISTRY_PULL_NO_VERDICT_HUB_DOWN
-        elif state.outcome in FAILING_OUTCOMES:
+        elif reading.failed:
             template = Msg.REGISTRY_PULL_FAILED_ONCE
-        elif state.outcome == "ok":
+        elif reading.outcome == "ok":
             template = Msg.REGISTRY_PULL_OK
         else:
             template = Msg.REGISTRY_PULL_UNMEASURED
-        event = render_message(template, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=True, event=event)
+        return CheckResult(
+            passed=not streak.confirmed,
+            event=render_message(template, ctx=ctx, check_id=self.check_id, what=what),
+            # an ok reading is shown only when the other image pulled too
+            measurement=RegistryPullMeasurement() if template is Msg.REGISTRY_PULL_OK else None,
+        )
 
     async def _pull(self, ctx: Context, image: str) -> PullReading:
         result = await ctx.runner.run(
@@ -632,51 +540,9 @@ class RegistryPullCheck:
             )
         return reading
 
-    async def _load(self, ctx: Context) -> _ProbeState | None:
-        try:
-            raw = await get_or_adopt_legacy(
-                ctx.services.redis,
-                _state_key(ctx),
-                f"{_REDIS_PREFIX}:{ctx.executor.uuid}",
-            )
-        except Exception as exc:
-            logger.warning(
-                _m(
-                    "Registry pull probe could not read its last reading from Redis; no pull this cycle",
-                    extra=get_extra_info(ctx.default_extra),
-                ),
-                exc_info=True,
-            )
-            raise _RedisUnreadable from exc
-        return _ProbeState.from_raw(raw) if raw is not None else None
-
-    async def _save(self, ctx: Context, state: _ProbeState) -> None:
-        try:
-            await ctx.services.redis.set(
-                _state_key(ctx), state.as_json(), ex=_REDIS_TTL_SECONDS
-            )
-        except Exception:
-            logger.warning(
-                _m(
-                    "Registry pull probe could not record its reading in Redis",
-                    extra=get_extra_info(ctx.default_extra),
-                ),
-                exc_info=True,
-            )
-
-    def _skipped(
-        self, ctx: Context, reason: str, *, last: dict[str, Any] | None = None
-    ) -> CheckResult:
-        what: dict[str, Any] = {"reason": reason}
-        if last is not None:
-            what["last"] = last
-        event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what=what)
+    def _skipped(self, ctx: Context, reason: str) -> CheckResult:
+        event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={"reason": reason})
         return CheckResult(passed=True, event=event)
-
-
-def _state_key(ctx: Context) -> str:
-    # with the hotkey: a node copying another miner's UUID cannot overwrite the owner's last pull
-    return f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
 
 
 def _is_rented(ctx: Context) -> bool:

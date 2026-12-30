@@ -426,6 +426,8 @@ class RecheckExecutorRequest(BackendMessage):
 
     message_type: BackendMessageType = BackendMessageType.RecheckExecutorRequest
     executor_id: str
+    # the provider says the GPUs missing from an idle node were taken out: verify it with the ones it has now
+    keep_current_gpus: bool = False
     # why the check is asked for; the validator only records it, and an unknown value never refuses the request
     reason: str | None = None
 

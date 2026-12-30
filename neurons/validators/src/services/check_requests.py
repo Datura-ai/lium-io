@@ -32,6 +32,7 @@ class CheckRequestReason(StrEnum):
     ADDRESS_CHANGED = "address_changed"
     MAINTENANCE_ENDED = "maintenance_ended"
     POD_GPUS_REPLACED = "pod_gpus_replaced"
+    HOST_RETURNED = "host_returned"
     UNSPECIFIED = "unspecified"
 
     @classmethod
