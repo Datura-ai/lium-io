@@ -792,9 +792,11 @@ class GpuFingerprintMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Ensure every GPU of the node stays attached and visible. A node that comes back with the same "
-        "number of GPUs, all of them other cards, is verified again on its own. So is a node with no rental that has "
-        "all its GPUs and more of the same model.",
+        remediation="Put in as many cards of the same model as before and make sure every GPU is visible. You can "
+        "replace any or all of them: the node is verified again automatically and keeps its ID. When no rental is "
+        "open, the same applies if you kept all the original GPUs and added more of the same model. If you "
+        "replace GPUs and change the count at the same time, wait until no rental is open on the node, then remove "
+        "it and add it again.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
     # scores again on the first cycle that shows the full set.
@@ -3311,6 +3313,7 @@ class RentalVerificationMessages:
         ),
         remediation=(
             "Do not stop or remove Lium default-job (filler_*) containers. "
+            "After a stop, leave the machine on: the node comes back by itself, usually within an hour. "
             "Incentive resumes once a default job runs undisturbed. "
             "Contact Lium support if this container was not stopped by you."
         ),
