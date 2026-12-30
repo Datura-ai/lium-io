@@ -30,7 +30,7 @@ BACKUP_JOB = ("backup_storage.py", "workspace_mount.py")
 RESTORE_JOB = ("restore_storage.py", "workspace_mount.py")
 
 # entry script first; the rest are modules it imports from its own directory
-GPU_MONITOR = ("gpus_utility.py", "services/disk_space.py", "services/pull_lock.py")
+GPU_MONITOR = ("gpus_utility.py", "services/disk_space.py", "services/pull_lock.py", "services/dial.py")
 INSPECTOR = ("inspector_executor.py",)
 VERIFYX = ("verifyx_executor.py",)
 MATRIX = ("decrypt_challenge.py",)

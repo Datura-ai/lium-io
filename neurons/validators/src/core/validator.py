@@ -235,6 +235,7 @@ class Validator:
         )
         await self.restore_miner_scores()
         await self.snapshot_backup.restore_store_from_redis()
+        await self.snapshot_backup.seed_passes_from_old_redis_state()
         try:
             await self.redis_service.delete(PENDING_PODS_PREFIX)
         except Exception as e:
@@ -943,12 +944,16 @@ class Validator:
         if not settings.RENTED_POD_SSH_PROBE_ENABLED:
             return {}
         try:
-            return await probe_rented_pods(
+            observations = await probe_rented_pods(
                 rented_executors,
                 timeout=settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS,
                 concurrency=settings.RENTED_POD_SSH_PROBE_CONCURRENCY,
                 job_batch_id=job_batch_id,
             )
+            self.miner_service.is_rented_fleet_reachable = all(
+                seen.fleet_ok for node_observations in observations.values() for seen in node_observations
+            )
+            return observations
         except Exception as exc:
             self.log.error(
                 "[sync] rented pod SSH probe failed; this cycle reports no observations",

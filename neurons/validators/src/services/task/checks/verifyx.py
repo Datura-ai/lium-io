@@ -48,9 +48,10 @@ _EMA_KEYS = ("ema_verifyx_download_speed", "ema_verifyx_upload_speed")
 MAX_KEPT_UPLOAD_PROBES = 8
 _kept_upload_probes: dict[tuple[str, str], int] = {}
 # The same host can make the Cloudflare download fail too (block speed.cloudflare.com), and then
-# the gated number is the package download, a fixed file a LAN cache can serve. Probes in a row
-# gated on the package reading are counted the same way; past this many each one is logged, and
-# the missing capacity reading is fed as the 0 it is.
+# the gated number is the package download, a fixed file a LAN cache can serve. Probes gated on
+# the package reading are counted until a full Cloudflare reading. From this many on the download
+# runs to its full wait (full_speedtest_config); past it each probe is logged and is fed the
+# partial Cloudflare reading, or the 0 a missing one is.
 MAX_PACKAGE_FALLBACK_PROBES = 8
 _package_fallback_probes: dict[tuple[str, str], int] = {}
 MIN_RUN_SECONDS = 240
@@ -386,10 +387,10 @@ class VerifyXCheck:
                 updated_specs["network"] = {}
             download_speed = verifyx_network.get("download_speed")
             cloudflare_fallback = bool(verifyx_network.get("cloudflare_fallback"))
-            package_gated = _is_package_reading_gated(ctx, cloudflare_fallback)
+            package_gated = _is_package_reading_gated(ctx, verifyx_network)
             if cloudflare_fallback and not package_gated:
-                capacity = verifyx_network.get("capacity_download_speed")
-                download_speed = capacity if _is_positive_number(capacity) else 0.0
+                partial = verifyx_network.get("partial_download_speed")
+                download_speed = partial if _is_positive_number(partial) else 0.0
             upload_blocked = _upload_kept_within_cap(
                 ctx, bool(verifyx_network.get("cloudflare_upload_fallback"))
             )
@@ -463,13 +464,6 @@ class VerifyXCheck:
             updated_state = replace(ctx.state, specs=updated_specs)
 
             gate = download_gate(ema_download, prev_ema, first_pass=ctx.config.first_pass)
-            _log_partial_download(
-                ctx,
-                verifyx_network,
-                prev_ema,
-                gate,
-                package_accepted=package_gated or not cloudflare_fallback,
-            )
             if gate == "unseeded":
                 # A malformed download reading on a never-measured host: there is no EMA to keep
                 # and none to gate on. The event says why; the next sample seeds it.
@@ -587,6 +581,18 @@ def _first_pass_challenge_config() -> dict[str, float]:
     }
 
 
+def full_speedtest_config(ctx: Context) -> dict[str, float]:
+    """The challenge config that lets this node's Cloudflare download run to a full reading, once its package reading
+    was the gated one MAX_PACKAGE_FALLBACK_PROBES times; empty before, and again after a full reading."""
+    if _package_fallback_probes.get((ctx.miner_hotkey, ctx.executor.uuid), 0) < MAX_PACKAGE_FALLBACK_PROBES:
+        return {}
+    return {
+        "network_floor_mbps": min(
+            settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
+        )
+    }
+
+
 def _feed_ema(
     ctx: Context,
     network: dict,
@@ -659,43 +665,6 @@ def download_gate(
     return "too_slow"
 
 
-def _log_partial_download(
-    ctx: Context,
-    network: dict,
-    prev_ema: NetworkEMA | None,
-    gate: str,
-    *,
-    package_accepted: bool,
-) -> None:
-    """DAH-8879: the partial reading beside the ones in use. A log line only: nothing reads it back."""
-    partial = network.get("partial_download_speed")
-    if not _is_speed_reading(partial):
-        return
-    package = network.get("package_download_speed")
-    counts = package_accepted and _is_positive_number(package)
-    reading = max(partial, package) if counts else partial
-    prev = prev_ema.ema_verifyx_download_speed if prev_ema else None
-    logger.info(
-        _m(
-            "VerifyX partial download",
-            extra=get_extra_info(
-                {
-                    **ctx.default_extra,
-                    "partial_mbps": partial,
-                    "full_mbps": network.get("capacity_download_speed"),
-                    "package_mbps": package,
-                    "package_accepted": package_accepted,
-                    "previous_ema_mbps": prev,
-                    "result": gate,
-                    "result_with_partial": download_gate(
-                        compute_ema(prev, reading), prev_ema, first_pass=ctx.config.first_pass
-                    ),
-                }
-            ),
-        )
-    )
-
-
 def upload_too_slow(
     ema_upload: float | None,
     upload_reading: object,
@@ -763,12 +732,13 @@ def _upload_kept_within_cap(ctx: Context, upload_blocked: bool) -> bool:
     return False
 
 
-def _is_package_reading_gated(ctx: Context, cloudflare_fallback: bool) -> bool:
+def _is_package_reading_gated(ctx: Context, network: dict) -> bool:
     """Whether this probe's package reading is the gated one: `cloudflare_fallback`, except past
-    MAX_PACKAGE_FALLBACK_PROBES in a row. A probe Cloudflare answered starts the count again."""
+    MAX_PACKAGE_FALLBACK_PROBES of them. Only a full Cloudflare reading starts the count again."""
     key = (ctx.miner_hotkey, ctx.executor.uuid)
-    if not cloudflare_fallback:
+    if _is_positive_number(network.get("capacity_download_speed")):
         _package_fallback_probes.pop(key, None)
+    if not network.get("cloudflare_fallback"):
         return False
     probes = _package_fallback_probes.get(key, 0) + 1
     _package_fallback_probes[key] = probes
@@ -893,6 +863,7 @@ async def _verifyx_within(ctx: Context, specs: dict, sizing: dict, budget: float
     is killed on the host, or kept for the next run to reap."""
     verifyx_service = ctx.services.verifyx
     run_dir = f".verifyx-{secrets.token_hex(8)}"
+    overrides = {**sizing.get("challenge_config_overrides", {}), **full_speedtest_config(ctx)}
     result = None
     try:
         result = await asyncio.wait_for(
@@ -904,7 +875,7 @@ async def _verifyx_within(ctx: Context, specs: dict, sizing: dict, budget: float
                 run_dir=run_dir,
                 # the remote deadline is this one, so a run whose cleanup cannot connect stops with it (review F-24)
                 deadline_monotonic=time.monotonic() + budget,
-                **sizing,
+                **({"challenge_config_overrides": overrides} if overrides else {}),
             ),
             timeout=budget,
         )

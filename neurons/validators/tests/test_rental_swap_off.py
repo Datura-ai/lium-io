@@ -8,13 +8,14 @@ from services.rental_docker_sdk import ContainerRunSpec, _build_host_config_kwar
 from tests.test_deploy_optimizations import svc  # noqa: F401  (pytest fixture)
 
 
-def test_host_config_sets_memory_swap_equal_to_memory_and_the_oom_score():
+def test_host_config_turns_swap_off_with_one_byte_and_sets_the_oom_score():
     kwargs = _build_host_config_kwargs(
         ContainerRunSpec(image="img", name="pod_x", memory_gb=30, memory_swap_gb=30, oom_score_adj=500)
     )
 
     assert kwargs["mem_limit"] == "30g"
-    assert kwargs["memswap_limit"] == "30g"
+    # 1 byte, not 0: runc keeps only a non-zero swap limit on the systemd unit, where a daemon-reload cannot lift it
+    assert kwargs["memswap_limit"] == 30 * 1024**3 + 1
     assert kwargs["oom_score_adj"] == 500
 
 

@@ -89,9 +89,15 @@ def fleet_is_ok(results: Iterable[PodSshResult]) -> bool:
 
 
 async def probe_rented_pods(
-    rented: RentedExecutorsResponse | None, *, timeout: float, concurrency: int, job_batch_id: str
+    rented: RentedExecutorsResponse | None,
+    *,
+    timeout: float,
+    concurrency: int,
+    job_batch_id: str,
+    fleet_ok: bool | None = None,
 ) -> dict[str, list[PodSshObservation]]:
-    """This cycle's observations, keyed by the lower-cased executor uuid. Empty without a rented list."""
+    """This cycle's observations, keyed by the lower-cased executor uuid. Empty without a rented list.
+    `fleet_ok` is given for a probe of one node, which cannot show an outage of the fleet."""
     if not rented:
         return {}
     targets = _targets(rented)
@@ -108,11 +114,12 @@ async def probe_rented_pods(
     outcomes = await asyncio.gather(
         *(probe(executor_uuid, pod_id, host, port) for executor_uuid, pod_id, host, port, _ in targets)
     )
-    fleet_ok = fleet_is_ok(
-        outcome.result
-        for (*_, status), (outcome, _) in zip(targets, outcomes, strict=True)
-        if status in (POD_STATUS_RUNNING, None)
-    )
+    if fleet_ok is None:
+        fleet_ok = fleet_is_ok(
+            outcome.result
+            for (*_, status), (outcome, _) in zip(targets, outcomes, strict=True)
+            if status in (POD_STATUS_RUNNING, None)
+        )
     observations: dict[str, list[PodSshObservation]] = {}
     for (executor_uuid, pod_id, _, _, _), (outcome, observed_at) in zip(targets, outcomes, strict=True):
         observations.setdefault(executor_uuid, []).append(
@@ -142,18 +149,24 @@ async def probe_rented_pods(
     return observations
 
 
+def _newest_of_each_pod(observations: Iterable[PodSshObservation]) -> list[PodSshObservation]:
+    oldest_first = sorted(observations, key=lambda seen: seen.observed_at or datetime.min.replace(tzinfo=UTC))
+    return list({seen.pod_id: seen for seen in oldest_first}.values())
+
+
 def attach_pod_ssh(
     job_results: Mapping[str, Iterable[JobResult]],
     observations: Mapping[str, list[PodSshObservation]],
 ) -> set[str]:
-    """Put each node's observations on its results; returns the lower-cased uuids that have a result."""
+    """Put each node's observations on its results, next to newer ones an express check read (DAH-8886); returns the
+    lower-cased uuids that have a result."""
     reported: set[str] = set()
     for results in job_results.values():
         for result in results:
             executor_uuid = str(result.executor_info.uuid).lower()
             reported.add(executor_uuid)
             if executor_uuid in observations:
-                result.pod_ssh = observations[executor_uuid]
+                result.pod_ssh = _newest_of_each_pod([*(result.pod_ssh or []), *observations[executor_uuid]])
     return reported
 
 

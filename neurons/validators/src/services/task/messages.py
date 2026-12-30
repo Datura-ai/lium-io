@@ -1516,6 +1516,35 @@ class HostIpForwardMessages:
     )
 
 
+class SystemDiskMessages:
+    FAILED = MessageTemplate(
+        event="The host's system disk failed",
+        reason="SYSTEM_DISK_FAILED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; score 0, node inactive, no new rentals (a running pod is kept)",
+        remediation=(
+            "Reading the host's own files gave an I/O error, or the kernel turned the system disk read-only. A reboot "
+            "does not repair it. Check `dmesg` for the disk and replace it. The node comes back by itself once this "
+            "check passes."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host system disk not read this cycle",
+        reason="SYSTEM_DISK_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the disk",
+    )
+    OK = MessageTemplate(
+        event="Host system disk answers",
+        reason="SYSTEM_DISK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",
@@ -1929,6 +1958,13 @@ class TenantEnforcementMessages:
         category="runtime",
         impact="Proceed",
     )
+    MISSING_GPU_LINKS_CHECKED = MessageTemplate(
+        event="Containers refused for a missing GPU link started",
+        reason="MISSING_GPU_LINKS_CHECKED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
     NOT_RENTED = MessageTemplate(
         event="Executor not rented",
         reason="EXECUTOR_NOT_RENTED",
@@ -2020,13 +2056,13 @@ class TenantEnforcementMessages:
         category="policy",
         impact="Proceed",
     )
-    # the run gives no verdict and its kept result is dropped: the cycle saw the rental state change
+    # the run gives no verdict of its own: the idle pass of the cycle before stands in, else the run is withheld
     RENTED_SINCE_CYCLE_START = MessageTemplate(
         event="Executor rented since the cycle started",
         reason="RENTED_SINCE_CYCLE_START",
         severity="info",
         category="policy",
-        impact="Validation halted — no verdict this cycle",
+        impact="Validation halted — the last idle result stands, or no verdict this cycle",
     )
 
 
@@ -2332,9 +2368,9 @@ class RegistryPullMessages:
         impact="Score set to 0",
         remediation=REGISTRY_PULL_REMEDIATION,
     )
-    # one failed pull: a finding only once the next pull fails too
+    # a failed pull: a finding only once a later pull confirms it
     REGISTRY_PULL_FAILED_ONCE = MessageTemplate(
-        event="Public registry image pull failed once; the next pull decides",
+        event="Public registry image pull failed once; not confirmed yet",
         reason="REGISTRY_PULL_FAILED_ONCE",
         severity="info",
         category="runtime",
@@ -2418,7 +2454,7 @@ class ContainerDownloadSpeedMessages:
         impact="Score set to 0",
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
-    # the same finding when a failing reading in the streak was not on the rentals network: logged, score unchanged
+    # a failing reading not taken on the rentals network: logged, score unchanged
     SLOW_OBSERVED = MessageTemplate(
         event="Downloads from inside a container on this node are too slow (not enforced)",
         reason="CONTAINER_DOWNLOAD_SLOW_OBSERVED",
@@ -2428,7 +2464,7 @@ class ContainerDownloadSpeedMessages:
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
     SLOW_ONCE = MessageTemplate(
-        event="A container download was slow once; the next reading decides",
+        event="A container download was slow once; not confirmed yet",
         reason="CONTAINER_DOWNLOAD_SLOW_ONCE",
         severity="info",
         category="runtime",
@@ -2564,6 +2600,25 @@ class ContainerOutboundMessages:
     SKIPPED = MessageTemplate(
         event="Container outbound internet check skipped",
         reason="CONTAINER_OUTBOUND_SKIPPED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    # the stored readings could not be read: no hold is known, so the run keeps the backend's stored one
+    STATE_UNREAD = MessageTemplate(
+        event="Container outbound internet check skipped: its stored readings could not be read",
+        reason="CONTAINER_OUTBOUND_STATE_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
+class GpuProofMessages:
+    # log only; the figures are the GPU_PROOF_SHADOW log line
+    LOGGED = MessageTemplate(
+        event="GPU work proof logged (not enforced)",
+        reason="GPU_PROOF_LOGGED",
         severity="info",
         category="runtime",
         impact="Proceed",
@@ -3841,8 +3896,8 @@ class RentedPodResourcesMessages:
         impact="Score set to 0",
         remediation=(
             "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
-            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
-            "Set memory.swap.max back to 0 and remove whatever raised it."
+            "pod's cgroup and all its parents is above 0 or max, so it was raised after create. On a rental made with "
+            "runc before 1.6 a `systemctl daemon-reload` does this. Set memory.swap.max back to 0."
         ),
     )
     SWAP_ALLOWED_RECORDED = MessageTemplate(
@@ -4243,7 +4298,8 @@ NO_TASK_TIME_REASONS = (
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create
-# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it
+# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it,
+# but for an idle pass before a create stop (DAH-7343, executor_rollout.kept_result_stands_in)
 RENTED_AFTER_START_REASONS = (
     RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason,
     TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,
