@@ -1320,8 +1320,8 @@ _RECOVERY_POD_STATUSES = (None, "RUNNING", REBOOT_FAILED_POD_STATUS)
 # create can never take the lock while a recovery is still mutating the pod's containers
 _RECOVERY_DEADLINE_SEC = EXECUTOR_CREATE_LOCK_TIMEOUT - 120
 _RECOVERY_MARK_CLEAR_TIMEOUT_SEC = 5
-# the running-pod mount probe: the backend's path lookup (10 s) and the docker probe (30 s)
-_MOUNT_PROBE_SECONDS = 40
+# the running-pod mount probe: two path lookups (2 s Redis read + 10 s backend each) and the docker probe (30 s)
+_MOUNT_PROBE_SECONDS = 55
 # three stops, a kill and their inspects of a pod left possibly running unmounted (F-31)
 _HALF_STARTED_STOP_CHECK_SEC = 45
 # a restore cut by the deadline still marks, records, parks and stops the pod: the 5 s mark, the 5 s DB record, three
@@ -1581,6 +1581,8 @@ async def _restore_missing_volume_mount(
             # by the id the pod was read as, when it has one: a container that takes the name meanwhile is not probed
             if not await recovery.encrypted_volume_mount_missing(ctx.ssh, container_id or container_name, local_volume_path):
                 return True
+            if not local_volume_path:  # one lost answer of the backend must not cost the pod a stop until the next cycle
+                local_volume_path = await _plaintext_volume_path(ctx, pod_id)
             async with _no_create_in_flight(ctx, pod_id, pod_status) as clear:
                 if not clear:
                     return True
