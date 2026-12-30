@@ -1808,10 +1808,17 @@ async def test_a_pod_whose_main_process_exited_is_never_reported_running(
     assert _pod_states(result)["pod-1"] == state
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param("OCI runtime exec failed: exec failed: cannot exec a container that has stopped", id="sysbox"),
+        pytest.param("exec failed: unable to start container process: error executing setns process", id="exit_code_only"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_sysbox_words_for_an_exited_main_process_are_read_as_exited_and_as_no_keys():
+async def test_a_refused_exec_of_an_exited_main_process_is_read_as_exited_and_as_no_keys(refusal):
     ssh = NotEnteredPodSSHClient(pod_running=True)
-    ssh.refusal = "OCI runtime exec failed: exec failed: cannot exec a container that has stopped"
+    ssh.refusal = refusal
 
     read = await rented_machine_module._check_pod_running_and_read_authorized_keys(ssh, "pod_1")
 

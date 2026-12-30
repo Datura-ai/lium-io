@@ -1763,8 +1763,9 @@ def _rental_ended(rental_active) -> bool:
 
 
 _DOCKER_DAEMON_ERROR = "Error response from daemon"
-# the container runtime could not run the command in the container; Docker prints it on stdout. The rest of the text
-# differs per runtime (runc: `executing setns process`, sysbox-runc: `cannot exec a container that has stopped`)
+# the container runtime could not run the command in the container: Docker's own exit codes for it (`cat` has none of
+# them), or its words with another code. The rest of the text differs per runtime
+_EXEC_NOT_ENTERED_EXITS = (126, 127, 128)
 _EXEC_NOT_ENTERED = "OCI runtime exec failed"
 
 
@@ -1904,7 +1905,9 @@ async def _check_pod_running_and_read_authorized_keys(
                 + DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
             )
             refused = keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr)
-            not_entered = keys_result.exit_status != 0 and _EXEC_NOT_ENTERED in f"{keys_result.stdout}{keys_result.stderr}"
+            not_entered = keys_result.exit_status in _EXEC_NOT_ENTERED_EXITS or (
+                keys_result.exit_status != 0 and _EXEC_NOT_ENTERED in f"{keys_result.stdout}{keys_result.stderr}"
+            )
             # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own refusal, or
             # the host bound ending a read the pod's load held up (124, or 137 once it had to kill), reads as unknown.
             if refused or not_entered or keys_result.exit_status in _HOST_TIMEOUT_EXITS:
