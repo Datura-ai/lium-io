@@ -1610,12 +1610,12 @@ async def test_the_folders_a_stopped_container_mounts_are_made_again(docker_serv
         commands.append(command)
         if ".HostConfig.Mounts" in command:
             return SimpleNamespace(exit_status=0, stdout=json.dumps(mounts), stderr="")
-        return SimpleNamespace(exit_status=exit_status if " mkdir " in command else 0, stdout="", stderr="")
+        return SimpleNamespace(exit_status=exit_status if "mkdir -p" in command else 0, stdout="", stderr="")
 
     ssh_client = SimpleNamespace(run=run)
 
     assert await docker_service._repair_stale_mountpoint_of_container_volume(ssh_client, "cid", {}) == repaired
-    (made,) = [command for command in commands if " mkdir " in command]
+    (made,) = [command for command in commands if "mkdir -p" in command]
     assert "-v volume_x:/v " in made and f"mkdir -p {folder} || exit 1" in made
 
 
