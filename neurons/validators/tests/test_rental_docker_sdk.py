@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -2094,11 +2095,41 @@ def test_reopen_keeps_an_open_session_when_the_new_login_is_refused(
         with pytest.raises(paramiko.AuthenticationException):
             adapter.reopen_transport()
     else:
-        adapter.reopen_transport()
+        assert adapter.reopen_transport() is not kept
         assert adapter.ssh_client.get_transport().is_active()
 
     assert (adapter.ssh_client.get_transport() is old) is kept
     assert old.is_active() is kept
+
+
+def test_a_retry_on_a_session_that_never_acknowledges_the_command_ends(monkeypatch, tmp_path):
+    """A kept session can open a channel and never answer its exec: the Docker worker thread must come back."""
+    import paramiko
+    from urllib3._collections import RecentlyUsedContainer
+
+    closed = threading.Event()
+
+    class SilentChannel:
+        def settimeout(self, timeout):
+            pass
+
+        def exec_command(self, command):
+            assert closed.wait(5), "no deadline on the exec acknowledgement"
+            raise paramiko.SSHException("Channel closed.")
+
+        def close(self):
+            closed.set()
+
+    transport = SimpleNamespace(is_active=lambda: True, open_session=lambda timeout: SilentChannel())
+    monkeypatch.setattr(rental_docker_sdk, "_DOCKER_SSH_REOPEN_TIMEOUT_SECONDS", 0.05)
+    adapter_class = _build_rental_ssh_http_adapter_class(key_path=tmp_path / "key", known_hosts_path=tmp_path / "hosts")
+    adapter = adapter_class.__new__(adapter_class)
+    adapter.ssh_client = SimpleNamespace(get_transport=lambda: transport)
+    adapter.ssh_host, adapter.timeout, adapter.max_pool_size = "192.0.2.10", 60, 1
+    adapter.pools = RecentlyUsedContainer(1)
+
+    with pytest.raises(rental_docker_sdk.RentalDockerTransportDropped):
+        adapter.get_connection("http+docker://ssh/version")._new_conn().connect()
 
 
 @pytest.mark.skipif(shutil.which("flock") is None, reason="flock not installed")
