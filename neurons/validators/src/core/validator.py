@@ -86,6 +86,9 @@ logger = get_logger(__name__)
 SYNC_CYCLE = 12
 # a round starts every BLOCKS_FOR_JOB blocks (~15 min); this long after the last one the chain stands still
 STALLED_CHAIN_ROUND_SECONDS = 20 * 60
+# blocks come every 12 s: weights sent on an older head wait minutes for an inclusion that cannot happen
+STOPPED_HEAD_SECONDS = 120
+BLOCK_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # DAH-6011: on a rollout's SIGTERM the running cycle may finish for this long; the pod's
 # terminationGracePeriodSeconds must be longer, or the kubelet's SIGKILL still cuts the cycle.
 STOP_CYCLE_WAIT_SECONDS = 25 * 60
@@ -137,6 +140,14 @@ def settle_cycle_results(
     return total_gpu_model_count_map
 
 
+def parse_block_time(block_time: str) -> float | None:
+    """`get_time_from_block`'s text, also a round's id, as time.time(); None when the block could not be read."""
+    try:
+        return datetime.strptime(block_time, BLOCK_TIME_FORMAT).timestamp()
+    except ValueError:
+        return None
+
+
 class Validator:
     def __init__(self):
 
@@ -144,6 +155,7 @@ class Validator:
         self.last_job_run_blocks = 0
         self.last_round_started_at: float | None = None  # time.time()
         self.last_completed_job_block: int | None = None
+        self.last_round_block = 0
         self._score_restore_pending = False
         self.default_extra = {}
         self.log = StructuredLogger(logger, self.default_extra)
@@ -271,7 +283,7 @@ class Validator:
             self.miner_scores = json.loads(scores) if scores is not None else {}
             self.live_cycle_ids = json.loads(cycle_ids or "[]")
             if completed is not None and not settings.DRY_RUN:
-                self.last_completed_job_block = int(completed)
+                self.last_completed_job_block = self.last_round_block = int(completed)
             self._score_restore_pending = False
         except Exception as e:
             self.log.error("[initiate_services] Failed to initialize miner_scores", error=str(e))
@@ -364,6 +376,10 @@ class Validator:
         try:
             if not await self.subtensor_client.should_set_weights():
                 return
+            if await self.chain_stands_still():
+                # the scores stay for the first tick after the chain moves, and a due round is not held up
+                self.log.warning("[set_weights] the chain stands still: not submitting")
+                return
             if self.completed_cycles_since_start < 1:
                 self.log.warning(
                     "[set_weights] post-restart warm-up: skipping until first cycle completes",
@@ -388,6 +404,14 @@ class Validator:
                 await self.submit_live_weights()
         except Exception as e:
             self.log.error("[sync] Error setting weights", error=str(e))
+
+    async def chain_stands_still(self) -> bool:
+        # an unreadable head is not a stopped one: the submission is tried as before
+        head = await self.settlement.current_block_or_none()
+        if head is None:
+            return False
+        head_time = parse_block_time(await self.subtensor_client.get_time_from_block(head))
+        return head_time is not None and time.time() - head_time > STOPPED_HEAD_SECONDS
 
     async def submit_live_weights(self) -> None:
         # the accumulator goes on chain as is; the backend learns the block it landed in
@@ -538,20 +562,28 @@ class Validator:
     ) -> WaveStart | None:
         # A missing rented list skips this cycle and leaves a forced request pending.
         job_block = (current_block // settings.BLOCKS_FOR_JOB) * settings.BLOCKS_FOR_JOB
-        if not cycle_asked_for_now and not chain_stalled and job_block == self.last_completed_job_block:
+        completed_bucket = (
+            None
+            if self.last_completed_job_block is None
+            else self.last_completed_job_block // settings.BLOCKS_FOR_JOB * settings.BLOCKS_FOR_JOB
+        )
+        if not cycle_asked_for_now and not chain_stalled and job_block == completed_bucket:
             # Wait for the next bucket, without counting a restored cycle as warm-up.
             self.last_job_run_blocks = job_block
-            # the restored round started at its job block: after a restart on a stopped chain the next is due by that
-            job_block_time = await self.subtensor_client.get_time_from_block(job_block)
-            self.last_round_started_at = (
-                time.time()
-                if job_block_time == "Unknown"
-                else datetime.strptime(job_block_time, "%Y-%m-%d %H:%M:%S").timestamp()
+            # after a restart on a stopped chain the next round is due by the start of the restored one: its id
+            restored_id = (
+                self.live_cycle_ids[-1]
+                if self.live_cycle_ids
+                else await self.subtensor_client.get_time_from_block(job_block)
             )
+            self.last_round_started_at = parse_block_time(restored_id) or time.time()
             return None
         if chain_stalled:
             # the job block is the last round's: its time as id again would make the backend drop this round
-            job_batch_id = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            job_batch_id = datetime.now().strftime(BLOCK_TIME_FORMAT)
+            # and its own number inside the bucket, the same for a retry: the backend's resume hold and the rollout
+            # window count rounds by it. shortcut: 74 rounds (a day) per bucket, then the last number repeats
+            job_block = min(max(job_block, self.last_round_block) + 1, job_block + settings.BLOCKS_FOR_JOB - 1)
         else:
             job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
@@ -595,6 +627,7 @@ class Validator:
         )
 
         self.last_job_run_blocks = current_block
+        self.last_round_block = job_block
         self.last_round_started_at = time.time()
         start_a_new_wave()
         if cycle_asked_for_now:
@@ -906,7 +939,8 @@ class Validator:
                 cycle_node_shares(scored.results_by_hotkey),
                 self.settlement.settlement_burner(start.miners),
                 job_batch_id,
-                start.inputs.job_block,
+                # a block the chain has reached: a stalled round's own number can lie past the head
+                start.inputs.job_block // settings.BLOCKS_FOR_JOB * settings.BLOCKS_FOR_JOB,
                 scored_at,
             )
 
