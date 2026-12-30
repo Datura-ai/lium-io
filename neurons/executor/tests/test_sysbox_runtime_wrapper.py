@@ -426,8 +426,7 @@ def test_a_docker_that_loses_its_dns_on_a_reload_is_not_reloaded(tmp_path, versi
     called = tmp_path / "called"
     script = (
         f"systemctl() {{ [ $1 = reload ] && touch {called}; return 0; }}\n"
-        # only the first read names the version, a second one is empty
-        f"docker() {{ if [ $1 = version ]; then [ -e {called}.read ] || echo {version}; touch {called}.read; "
+        f"docker() {{ if [ $1 = version ]; then echo {version}; "
         "else echo '{\"sysbox-runc\": {\"path\": \"/new\"}}'; fi; }\n"
         + "".join(_function(n) for n in ("version_ge", "docker_server_version"))
         + _function("docker_reload_runtime")
@@ -437,6 +436,21 @@ def test_a_docker_that_loses_its_dns_on_a_reload_is_not_reloaded(tmp_path, versi
                          env={k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"})
     assert (out.returncode == 0) == bool(version), out.stderr  # no version = failure, the caller undoes it
     assert called.exists() == reloads
+
+
+def test_a_reload_requires_two_matching_docker_versions_before_changing_the_runtime(tmp_path):
+    called = tmp_path / "called"
+    script = (
+        f"systemctl() {{ [ $1 = reload ] && touch {called}; return 0; }}\n"
+        "docker() { if [ $1 = version ]; then [ -e " + str(called) + ".read ] || echo 29.3.1; "
+        "touch " + str(called) + ".read; else echo '{\"sysbox-runc\": {\"path\": \"/new\"}}'; fi; }\n"
+        + "".join(_function(n) for n in ("version_ge", "docker_server_version"))
+        + _function("docker_reload_runtime")
+        + "docker_reload_runtime /new\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                         env={k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"})
+    assert out.returncode == 1 and not called.exists(), out.stdout + out.stderr
 
 
 def test_install_runtime_wrapper_mode_answers_one_line_without_root():

@@ -25,6 +25,23 @@ def test_a_lock_held_all_along_ends_the_install_and_its_no_upgrade_try_after_fiv
     assert "ended at 302\n" in run.stdout  # 300 s of waiting and the last call of each try
 
 
+def test_a_non_lock_failure_uses_time_before_the_no_upgrade_try(tmp_path):
+    count = tmp_path / "count"
+    function = re.search(r"^apt_install\(\) \{\n.*?^\}\n", open(SCRIPT).read(), re.S | re.M).group(0)
+    script = (
+        "set -e\nunset SECONDS; SECONDS=0\n"
+        f"sleep() {{ SECONDS=$((SECONDS + $1)); }}\nfail() {{ echo \"$1\"; }}\n"
+        f"apt-get() {{ n=$(wc -l < {count} 2>/dev/null || echo 0); "
+        "[ $n -gt 0 ] && SECONDS=$((SECONDS + 1)) || SECONDS=$((SECONDS + 4)); echo >> "
+        f"{count}; [ $n -gt 0 ] && echo 'E: Could not get lock' || echo 'E: package failed'; return 100; }}\n"
+        + function
+        + "APT_LOCK_WAIT=10\nif ! apt_install install x; then apt_install install --no-upgrade x || true; fi\n"
+        + f"echo remaining=$APT_LOCK_WAIT calls=$(wc -l < {count})\n"
+    )
+    run = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert "remaining=-1 calls=3" in run.stdout, run.stdout + run.stderr
+
+
 def _run(tmp_path, error, busy_calls, call):
     count = tmp_path / "count"
     function = re.search(r"^apt_install\(\) \{\n.*?^\}\n", open(SCRIPT).read(), re.S | re.M).group(0)

@@ -152,8 +152,8 @@ apt_install() {
     until LC_ALL=C apt-get "$@" > "$log" 2>&1; do
         # Ubuntu's automatic updates can hold apt's locks: wait while the caller's APT_LOCK_WAIT seconds last, apt's own
         # run time included. apt's own DPkg::Lock::Timeout does not cover the lists lock of `apt-get update`
+        APT_LOCK_WAIT=$((APT_LOCK_WAIT - (SECONDS - mark))) mark=$SECONDS
         if grep -q "Could not get lock" "$log"; then
-            APT_LOCK_WAIT=$((APT_LOCK_WAIT - (SECONDS - mark))) mark=$SECONDS
             if [ "$APT_LOCK_WAIT" -gt 0 ]; then
                 [ "$waited" = true ] || echo "  Another package update is running. Waiting up to 5 minutes for it..."
                 waited=true
@@ -1106,10 +1106,11 @@ docker_reload_runtime() {
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] && return 0
     systemctl is-active -q docker || return 0
     # Docker 29.0 to 29.2 loses its configured DNS servers on a reload, so containers started later resolve nothing
-    # (moby#52060). There the new path waits for Docker's next start. A Docker that names no version is not reloaded.
-    # Read once: a second read can come back empty and would pass for a version that may be reloaded
-    local version
+    # (moby#52060). There the new path waits for Docker's next start. A Docker that cannot report a stable version is
+    # not reloaded.
+    local version confirmed
     version=$(docker_server_version) && [ -n "$version" ] || return 1
+    confirmed=$(docker_server_version) && [ "$confirmed" = "$version" ] || return 1
     version_ge "$version" 29 0 && ! version_ge "$version" 29 3 && return 0
     systemctl reload docker || return 1
     # the reload only signals dockerd, which applies it a moment later: until then `docker info` shows the old path
