@@ -8,6 +8,7 @@ on PATH and the files it reads (/proc/modules, /etc/os-release, /etc/docker/daem
 under a fixture SYSBOX_SETUP_HOST_ROOT. The check functions are sourced with SYSBOX_SETUP_LIB=1.
 """
 
+import json
 import os
 import re
 import shutil
@@ -143,13 +144,15 @@ STUBS = {
     # records "<seconds> <command>" in .stub-docker/timeouts, then runs the command
     "timeout": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/timeouts"\nshift\nexec "$@"\n',
     "systemctl": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/systemctl"\n',
-    # `ip route` gives the default route; `ip route get X` routes X via it unless STUB_IP_LOCAL names X (a local subnet)
+    # `ip route` gives the default route; `ip route get X` routes X via it unless X matches STUB_IP_LOCAL (a local subnet);
+    # `ip route show root NET` names a route inside NET when NET matches STUB_IP_PART
     "ip": textwrap.dedent(
         """\
         #!/bin/bash
         case "$1 $2" in
             "route ") echo "default via 192.0.2.1 dev eth0" ;;
-            "route get") if [ "${STUB_IP_LOCAL:-}" = "$3" ]; then echo "$3 dev br0 src $3"; else echo "$3 via 192.0.2.1 dev eth0"; fi ;;
+            "route get") if [[ "$3" =~ ^(${STUB_IP_LOCAL:-none}) ]]; then echo "$3 dev br0 src $3"; else echo "$3 via 192.0.2.1 dev eth0"; fi ;;
+            "route show") if [[ "$4" =~ ^(${STUB_IP_PART:-none}) ]]; then echo "${4%.0.0/16}.16.0/20 dev eth0"; fi ;;
         esac
         """
     ),
@@ -168,7 +171,7 @@ STUBS = {
     # the real `sysbox-runc --version`: the name alone on line 1, the version on line 2
     "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.2}\\n\\tcommit:\\tabc123\\n"\n',
     "fusermount3": "#!/bin/bash\nexit 0\n",
-    "lspci": '#!/bin/bash\necho "${STUB_LSPCI:-17:00.0 3D controller: NVIDIA Corporation GH100 [H100 SXM5 80GB] (rev a1)}"\n',
+    "dpkg-query": '#!/bin/bash\nprintf "%b" "${STUB_DPKG:-}"\n',
     # loads the legacy iptables modules into the fixture /proc/modules, or fails with STUB_MODPROBE_FAILS
     "modprobe": textwrap.dedent(
         """\
@@ -312,6 +315,34 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="bash installer"
 # ── kernel ───────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(
+    ("kernel", "installed", "packages"),
+    [
+        ("5.15.0-130-generic", "", "linux-generic-hwe-22.04"),
+        ("5.15.0-1121-nvidia", "", "linux-nvidia-hwe-22.04"),
+        # the prebuilt driver modules of the running kernel line, not the per-build package next to them
+        (
+            "5.15.0-1121-nvidia",
+            "ii linux-modules-nvidia-570-server-open-5.15.0-1121-nvidia\\nii linux-modules-nvidia-570-server-open-nvidia\\n",
+            "linux-nvidia-hwe-22.04 linux-modules-nvidia-570-server-open-nvidia-hwe-22.04",
+        ),
+    ],
+)
+def test_an_old_2204_kernel_gets_the_newer_kernel_of_its_own_line(tmp_path, kernel, installed, packages):
+    rc, out, _ = run_check(tmp_path, "check_kernel", env={"STUB_KERNEL": kernel, "STUB_DPKG": installed})
+    assert rc == 1
+    assert f"sudo apt-get install -y {packages} && sudo reboot" in out
+
+
+def test_an_old_kernel_and_an_old_driver_are_named_in_one_run(tmp_path):
+    proc = run_script(tmp_path, env={"STUB_KERNEL": "5.15.0-130-generic", "STUB_NV_DRIVER": "570.1.1"})
+    assert proc.returncode == 1
+    assert "is below 5.19" in proc.stdout and "NVIDIA driver 570.1.1 is below" in proc.stdout
+    # run in the printed order, the two lines reboot the host once, after both installs
+    assert "sudo apt-get install -y linux-generic-hwe-22.04   # no reboot yet" in proc.stdout
+    assert proc.stdout.count("sudo reboot") == 1
+
+
 # ── docker ───────────────────────────────────────────────────────────────────
 
 
@@ -401,15 +432,19 @@ def test_a_driver_at_its_branch_floor_or_above_every_branch_passes(tmp_path, dri
 # ── iptables modules (ticket-0309) ───────────────────────────────────────────
 
 
+def _gpu(pci_id: str) -> dict[str, str]:
+    return {"sys/bus/pci/devices/0000:17:00.0/uevent": f"DRIVER=nvidia\nPCI_CLASS=30200\nPCI_ID=10DE:{pci_id}\n"}
+
+
 @pytest.mark.parametrize(
     ("env", "files", "package"),
     [
         ({"STUB_NV_DRIVER": "570.1.1"}, {}, "nvidia-driver-580-server &&"),
         ({"STUB_NV_DRIVER": "570.1.1"}, {"proc/driver/nvidia/version": "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  570.1.1\n"}, "nvidia-driver-580-server-open"),
-        ({"STUB_NV_DRIVER": "570.1.1", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-580-server-open"),
+        ({"STUB_NV_DRIVER": "570.1.1"}, _gpu("2B85"), "nvidia-driver-580-server-open"),   # RTX 5090
         # the package is the required version's branch, never a branch below it
         ({"STUB_NV_DRIVER": "595.84"}, {}, "nvidia-driver-595-server &&"),
-        ({"STUB_NV_DRIVER": "590.48.01", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-595-server-open &&"),
+        ({"STUB_NV_DRIVER": "590.48.01"}, _gpu("2B85"), "nvidia-driver-595-server-open &&"),   # RTX 5090
     ],
 )
 def test_driver_fix_keeps_the_open_module_where_it_is_needed(tmp_path, env, files, package):
@@ -418,11 +453,66 @@ def test_driver_fix_keeps_the_open_module_where_it_is_needed(tmp_path, env, file
     assert f"sudo apt-get install -y {package}" in out
 
 
-def test_blackwell_without_a_driver_gets_the_open_module_from_pci(tmp_path):
-    env = {"STUB_LSPCI": "17:00.0 3D controller: NVIDIA Corporation GB100 [B200] (rev a1)"}
-    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env, without=("nvidia-smi",))
+def test_the_driver_fix_moves_fabric_manager_along_where_it_is_installed(tmp_path):
+    _bin_dir(tmp_path, with_jq=False)
+    fabric = tmp_path / "bin" / "nv-fabricmanager"
+    fabric.write_text("#!/bin/bash\n")
+    fabric.chmod(0o755)
+    _, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": "570.1.1"})
+    assert "sudo apt-get install -y nvidia-driver-580-server nvidia-fabricmanager-580 && sudo reboot" in out
+
+
+_KERNELS = "ii  linux-image-6.8.0-90-generic\\nii  linux-image-generic-hwe-24.04\\nrc  linux-image-aws\\n"
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize(
+    ("kernels", "fix"),
+    [
+        (_KERNELS, "sudo apt-get install -y linux-modules-nvidia-580-server-generic-hwe-24.04 linux-modules-nvidia-580-server-6.8.0-90-generic nvidia-driver-580-server nvidia-dkms-580-server- && sudo reboot"),
+        ("", "turn it off in the BIOS/UEFI setup"),   # a kernel Ubuntu signs no driver for
+    ],
+)
+def test_with_secure_boot_the_fix_is_ubuntus_signed_driver(tmp_path, installed, kernels, fix):
+    # 29 Dec 2026: the module DKMS builds is refused ("Key was rejected by service"), and the fix said to reboot again
+    mokutil = _bin_dir(tmp_path, with_jq=False) / "mokutil"
+    mokutil.write_text("#!/bin/bash\necho SecureBoot enabled\n")
+    mokutil.chmod(0o755)
+    env = {"STUB_DPKG": kernels, "STUB_NV_DRIVER": "NVIDIA-SMI has failed because it couldn't communicate"}
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env, without=() if installed else ("nvidia-smi",))
+    assert rc == 1 and fix in out
+    assert ("Secure Boot is on and refuses a driver built on this machine" in out) == installed
+
+
+@pytest.mark.parametrize("missing", ["nvidia", "6.8.0-90-generic", "6.8.0-45-generic"])
+def test_secure_boot_fix_keeps_dkms_when_an_installed_kernel_has_no_signed_modules(tmp_path, monkeypatch, missing):
+    monkeypatch.setitem(STUBS, "mokutil", "#!/bin/bash\necho SecureBoot enabled\n")
+    monkeypatch.setitem(STUBS, "apt-cache", f'#!/bin/bash\n[[ "$2" != *-{missing} ]] && echo "Candidate: 580.178.04"\n')
+    env = {"STUB_NV_DRIVER": "580.65.06", "STUB_DPKG": f"ii  linux-image-generic\\nii  linux-image-{missing}\\nii  linux-image-6.8.0-90-generic\\n"}
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env)
+    assert rc == 1 and "turn it off in the BIOS/UEFI setup" in out
+    assert "nvidia-dkms-580-server-" not in out
+
+
+@pytest.mark.parametrize(
+    ("pci_id", "package"),
+    [
+        ("2901", "nvidia-driver-580-server-open"),   # B200, the lowest Blackwell id
+        ("3182", "nvidia-driver-580-server-open"),   # B300
+        ("28B0", "nvidia-driver-580-server &&"),   # RTX 2000 Ada
+        ("1DB6", "nvidia-driver-580-server &&"),   # V100: the open module does not run on it
+    ],
+)
+def test_without_a_driver_the_pci_id_picks_the_module(tmp_path, pci_id, package):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", files=_gpu(pci_id), without=("nvidia-smi",))
     assert rc == 1
-    assert "sudo apt-get install -y nvidia-driver-580-server-open" in out
+    assert f"sudo apt-get install -y {package}" in out
+
+
+def test_the_audio_function_of_a_card_does_not_pick_the_open_module(tmp_path):
+    files = _gpu("1DB6") | {"sys/bus/pci/devices/0000:17:00.1/uevent": "PCI_CLASS=40300\nPCI_ID=10DE:2F80\n"}
+    _, out, _ = run_check(tmp_path, "check_nvidia_driver", files=files, without=("nvidia-smi",))
+    assert "sudo apt-get install -y nvidia-driver-580-server &&" in out
 
 
 # ── disk >= 1.5x VRAM (validators' MIN_DISK_TO_VRAM_RATE) ────────────────────
@@ -459,8 +549,76 @@ def test_free_disk_needs_room_for_the_images_before_the_first_pull(tmp_path):
     env = {"STUB_DF_AVAIL_KB": str(97 * 1024 * 1024), "STUB_NO_EXECUTOR_IMAGE": "1"}
     rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", env=env)
     assert rc == 1
-    assert "FIX  Free disk 97.0 GB on " in out and "is below 140 GB" in out
-    assert "Use a disk of at least 150 GB" in out
+    assert "FIX  Free disk 97.0 GB on " in out and "is below 130 GB" in out
+    assert "Use a disk of at least 140 GB" in out
+
+
+@pytest.mark.parametrize(
+    ("source", "unused_gb", "offered"),
+    [
+        ("/dev/mapper/ubuntu--vg-ubuntu--lv", "400.00", True),
+        ("/dev/mapper/ubuntu--vg-ubuntu--lv", "20.00", False),  # still too small after it
+        ("/dev/mapper/ubuntu--vg-ubuntu--lv", "", False),  # vgs could not read the group
+        ("/dev/sdb1", "400.00", False),  # Docker's directory is on another disk
+    ],
+)
+def test_a_disk_ubuntus_installer_left_unused_is_named_as_the_fix(tmp_path, monkeypatch, source, unused_gb, offered):
+    # the installer's default is a 100 GiB system volume on any disk over 200 GiB
+    monkeypatch.setitem(STUBS, "vgs", f'#!/bin/bash\necho "  {unused_gb}"\n')
+    env = {"STUB_DF_SOURCE": source, "STUB_DF_AVAIL_KB": str(93 * 1024 * 1024), "STUB_NO_EXECUTOR_IMAGE": "1"}
+    rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", env=env)
+    assert rc == 1 and "FIX  Free disk 93.0 GB on " in out
+    assert ("left 400 GB of this disk unused" in out) == offered
+    assert ("sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv" in out) == offered
+
+
+def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images="", classic_container=False, failing=""):
+    """data-root on a 200 GB disk, Docker 29's image store on the system disk with 46 GB free."""
+    bin_dir = _bin_dir(tmp_path, with_jq=False)
+    for name, body in {
+        "docker": f"""[ "$*" != "{failing}" ] || exit 1
+            case "$*" in
+            *DriverStatus*) echo '[["driver-type","io.containerd.snapshotter.v1"]]' ;;
+            *DockerRootDir*) echo "$SYSBOX_SETUP_HOST_ROOT/var/lib/docker" ;;
+            "images -q") echo -n "{images}" ;;
+            "image inspect"*) exit 1 ;;
+            esac""",
+        "stat": f'case "$*" in "-f "*) echo {root_fs} ;; *containerd) echo 1 ;; *) echo {root_device} ;; esac',
+        "df": 'echo header; case "$*" in *containerd) free=46 ;; *) free=190 ;; esac; echo "/dev/x 1 1 $((free * 1048576)) 1% /"',
+    }.items():
+        (bin_dir / name).unlink(missing_ok=True)  # may be a link to the real tool
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    files = {"var/lib/containerd/.keep": "", "var/lib/docker/.keep": ""}
+    if classic_container:
+        files["var/lib/docker/containers/abc123/config.v2.json"] = "{}"
+    return files
+
+
+@pytest.mark.parametrize(
+    ("host", "moves"),
+    [
+        ({}, True),
+        ({"images": "abc123"}, False),       # switching would hide what Docker already has
+        ({"classic_container": True}, False),
+        ({"failing": "ps -aq"}, False),      # a listing killed before it prints looks like an empty Docker
+        ({"failing": "images -q"}, False),
+        ({"root_fs": "btrfs"}, True),
+        ({"root_fs": "zfs"}, False),         # Ubuntu 22.04's ZFS can't carry overlay2
+        ({"root_device": "1"}, False),       # one disk: nothing to win
+    ],
+)
+def test_the_images_go_to_the_owners_docker_disk_only_while_docker_is_empty(tmp_path, monkeypatch, host, moves):
+    # 29 Dec 2026: a 200 GB disk at /var/lib/docker stayed empty and VerifyX found 48 GB on the system disk
+    files = _host_with_docker_on_its_own_disk(tmp_path, **host)
+    monkeypatch.setattr(sys.modules[__name__], "_bin_dir", lambda *a, **k: tmp_path / "bin")
+    rc, _, _ = run_check(tmp_path, "data_root_should_hold_the_images", files=files)
+    assert (rc == 0) == moves
+    rc, out, _ = run_check(tmp_path, "check_free_disk_for_node", files=files)
+    assert rc == 1 and "FIX  Free disk 46.0 GB on " in out and "/var/lib/containerd is below 130 GB" in out
+    # the node may be rented: drain first and follow the guide, no inline switch or restart
+    assert "wait until every rental on the node has ended" in out and 'name=lium-storage-\' and \'sudo pgrep -f "(backup|restore)_storage[.]py"\' print nothing' in out and "docs.lium.io/providers/nodes/docker-storage" in out
+    assert "containerd-snapshotter" not in out and "systemctl restart docker" not in out
 
 
 def test_free_disk_needs_only_the_storage_test_once_the_images_are_pulled(tmp_path):
@@ -722,6 +880,15 @@ def test_install_mode_stops_on_a_stopped_rental(tmp_path):
     assert "Removing stopped containers" not in proc.stdout
 
 
+def test_install_mode_waits_for_a_running_backup(tmp_path):
+    # it used to be an "unknown container", which the script told the provider to stop by hand
+    proc = run_script(tmp_path, env={"STUB_SYSBOX_VERSION": "0.6.6", "STUB_RUNNING": "lium-storage-0a1b2c3d-4e5"})
+    assert proc.returncode == 1
+    assert "A renter's backup or restore is running" in proc.stdout, proc.stdout + proc.stderr
+    assert "Unknown containers found" not in proc.stdout
+    assert not [c for c in _docker_calls(tmp_path) if c.startswith("stop")]
+
+
 def test_install_mode_keeps_the_default_job(tmp_path):
     # the Default Job (filler_*) is not an unknown container; the install stops it, keeps it and starts it again
     proc = run_script(
@@ -771,6 +938,29 @@ def test_install_mode_loads_the_iptables_modules_itself(tmp_path):
     assert "The preflight printed" not in proc.stdout
     conf = tmp_path / "root" / "etc" / "modules-load.d" / "lium-iptables.conf"
     assert conf.read_text() == "ip_tables\niptable_nat\niptable_filter\n"
+
+
+TOOLKIT_CONFIG = "etc/nvidia-container-runtime/config.toml"
+CDI_MODE_CONFIG = '[nvidia-container-runtime]\nlog-level = "info"\nmode = "{}"\n\n[nvidia-container-runtime.modes.cdi]\ndefault-kind = "nvidia.com/gpu"\n'
+
+
+@pytest.mark.parametrize("mode", ["cdi", "jit-cdi"])
+def test_install_mode_takes_the_nvidia_toolkit_out_of_cdi_mode(tmp_path, mode):
+    # in that mode the toolkit refuses --gpus, so the script's own GPU test and every validator check failed
+    proc = run_script(tmp_path, files={TOOLKIT_CONFIG: CDI_MODE_CONFIG.format(mode)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Set the NVIDIA container toolkit back from CDI mode" in proc.stdout
+    assert "The preflight printed" not in proc.stdout
+    assert (tmp_path / "root" / TOOLKIT_CONFIG).read_text() == CDI_MODE_CONFIG.format("auto")
+
+
+@pytest.mark.parametrize(("mode", "fixes"), [("cdi", 1), ("auto", 0), ("legacy", 0)])
+def test_check_names_the_cdi_mode_and_changes_nothing(tmp_path, mode, fixes):
+    config = CDI_MODE_CONFIG.format(mode)
+    rc, out, fix = run_check(tmp_path, "check_nvidia_toolkit", files={TOOLKIT_CONFIG: config})
+    assert (rc, fix) == (fixes, fixes), out
+    assert ("toolkit is in CDI mode" in out) == bool(fixes)
+    assert (tmp_path / "root" / TOOLKIT_CONFIG).read_text() == config
 
 
 @pytest.mark.parametrize(
@@ -883,14 +1073,53 @@ def test_seed_leaves_daemon_json_alone_without_containers(tmp_path):
     assert not (tmp_path / "root/etc/docker/daemon.json").exists()
 
 
-def test_seed_stops_when_the_sysbox_subnet_is_a_local_network(tmp_path):
+# (local for `ip route get`, partly local, bip and pool the setup writes)
+@pytest.mark.parametrize(
+    ("local", "part", "bip", "pool"),
+    [
+        (r"192\.0", "", "172.31.2.1/24", "198.51.100.0/24"),
+        (r"198\.51", "", "192.0.2.1/24", "172.31.100.0/24"),
+        (r"192\.0|198\.51", r"172\.31", "172.30.2.1/24", "172.29.100.0/24"),
+    ],
+    ids=["bip_taken", "pool_taken", "both_taken_and_part_of_the_first_free_one"],
+)
+def test_seed_takes_a_free_subnet_when_the_sysbox_one_is_a_local_network(tmp_path, local, part, bip, pool):
     result = run_check(
         tmp_path,
         SEED,
-        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": "198.51.100.0"},
+        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": local, "STUB_IP_PART": part},
+        with_jq=True,
+    )
+    assert result.rc == 0, result.output
+    text = _daemon_json(tmp_path)
+    assert all(key.search(text) for key in SYSBOX_NET_KEYS), text
+    config = json.loads(text)
+    assert (config["bip"], config["default-address-pools"]) == (bip, [{"base": pool, "size": 24}])
+
+
+@pytest.mark.parametrize(
+    ("local", "owner", "added"),
+    [
+        (r"192\.0", {"default-address-pools": [{"base": "172.31.0.0/16", "size": 24}]}, {"bip": "172.30.2.1/24"}),
+        (r"192\.0|198\.51", {"bip": "203.0.113.1/24"}, {"default-address-pools": [{"base": "172.31.100.0/24", "size": 24}]}),
+    ],
+)
+def test_seed_chooses_only_the_missing_subnet_outside_the_owner_ranges(tmp_path, local, owner, added):
+    env = {"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": local}
+    files = {"etc/docker/daemon.json": json.dumps(owner)}
+    result = run_check(tmp_path, SEED, env=env, files=files, with_jq=True)
+    assert result.rc == 0, result.output
+    assert json.loads(_daemon_json(tmp_path)) == {**owner, **added}
+
+
+def test_seed_stops_when_no_subnet_is_free(tmp_path):
+    result = run_check(
+        tmp_path,
+        SEED,
+        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": r"[0-9]"},
         files={"etc/docker/daemon.json": "{}"},
         with_jq=True,
     )
     assert result.rc == 1
-    assert "overlaps a local network" in result.output
+    assert "No free subnet for Docker" in result.output
     assert _daemon_json(tmp_path) == "{}"

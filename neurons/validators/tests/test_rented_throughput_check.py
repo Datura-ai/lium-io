@@ -1769,3 +1769,20 @@ async def test_a_download_redis_refuses_to_save_is_sent_and_saved_later():
         redis.refuses = False
         assert await sent_mbps(ctx) == 0.5
         assert key not in download_module._UNSAVED_DOWNLOADS and json.loads(redis.store[key])[0] < 1
+
+
+async def test_the_node_state_keeps_the_rented_network_failure_until_the_network_side_passes():
+    with flags() as clock:
+        ctx, _ = make_ctx(GOOD, SLOW_NET, SLOW_NET.replace(RENTALS, "lium_dl_net name=bridge\n"), BUSY_NET, GOOD)
+        node = f"{ctx.miner_hotkey}:{EXECUTOR.uuid}"
+        node_states = ctx.services.node_states
+        node_states.remember(node, gpu_uuids="GPU-a", port_setup="ports", boot_id="boot-1")
+        check = RentedThroughputCheck()
+        failed_at = []
+        for _ in range(5):
+            await check.run(ctx)
+            failed_at.append(node_states.by_node[node].rented_network_failed_at)
+            clock.now += 4 * 3600
+        failure_time = clock.now - 4 * 4 * 3600
+    # a pass, the failure, then a bridge fallback and a busy host (neither judges the side), then the pass that clears it
+    assert failed_at == [0.0, failure_time, failure_time, failure_time, 0.0]

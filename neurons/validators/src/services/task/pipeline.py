@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from clients.backend_client import BackendClient
 from core.utils import _m
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
 from services.container_cleanup import ContainerCleanup
 from services.executor_connectivity.models import DindLogCause
@@ -387,7 +387,7 @@ class Context(BaseModel):
     # that ran in full this cycle and passed. A check says so with updates["idle_check_passed"]=True on its real pass
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
-    # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
+    # Set by GpuFingerprintCheck on a full set of other GPUs (full_set_changed) or on added ones (cards_added): ResultHandler
     # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
     # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
@@ -413,6 +413,9 @@ class Context(BaseModel):
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | dict[str, str | None]] = Field(default_factory=dict)
+    # (rented pod, container id) pairs the rented halt saw running: their SSH is recovered after the node's result.
+    # Filled in place, like gpu_cards_judged
+    ssh_reopens: list = Field(default_factory=list)
     # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
     # list the check accepted in its place ({"previous": [...], "current": [...]})
     gpu_set_moved: dict[str, list[str]] | None = None
@@ -424,6 +427,8 @@ class Context(BaseModel):
     rented: bool = False
     # the rental snapshot whose listed pods the rented halt judged all closed: a later halt judges only a fresher read
     rentals_judged_closed: RentedExecutorsResponse | None = None
+    # pod id -> the backend's answer, read earlier this cycle, that its rental on a named node ended
+    closed_rentals: dict[str, PodRentalActiveResponse] = Field(default_factory=dict)
     renting_in_progress: bool = False
     ssh_pub_keys: list[str] | None = None
     port_count: int = 0
@@ -451,6 +456,7 @@ class Context(BaseModel):
     # False only once RentedThroughputCheck reads two slow readings among a side's last three on a rented node;
     # non-fatal, so the score gate lives in calculate_scores.
     rented_throughput_passed: bool = True
+    rented_outbound_failed: bool = False
     # True when that failure is RENTED_THROUGHPUT_NOT_RUN (no reading ran), not a slow reading.
     rented_throughput_not_run: bool = False
     # which side failed and its measured vs required value (slow_detail), for the score warning

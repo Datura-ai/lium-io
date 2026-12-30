@@ -53,6 +53,7 @@ from services.executor_connectivity.external_probe import external_port_probe
 from services.executor_connectivity.port_verifiers import BatchVerifier, FallbackVerifier, SemiBatchVerifier
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.file_encrypt_service import FileEncryptService
+from services.host_report_events import HostReportWatcher, HostSilenceDetector
 from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
 from services.storage_operations import start_a_new_wave
@@ -63,8 +64,9 @@ from services.redis_service import (
     RedisService,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.pod_ssh_probe import probe_rented_pods
+from services.pod_ssh_probe import cycle_ssh_probes, probe_rented_pods
 from services.rented_pod_watch import RentedPodWatch
+from services.returned_host_recheck import ReturnedHostRecheck
 from services.task.availability import RunningOutageTally
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
@@ -82,6 +84,11 @@ from services.ssh_service import SSHService
 logger = get_logger(__name__)
 
 SYNC_CYCLE = 12
+# a round starts every BLOCKS_FOR_JOB blocks (~15 min); this long after the last one the chain stands still
+STALLED_CHAIN_ROUND_SECONDS = 20 * 60
+# blocks come every 12 s: weights sent on an older head wait minutes for an inclusion that cannot happen
+STOPPED_HEAD_SECONDS = 120
+BLOCK_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # DAH-6011: on a rollout's SIGTERM the running cycle may finish for this long; the pod's
 # terminationGracePeriodSeconds must be longer, or the kubelet's SIGKILL still cuts the cycle.
 STOP_CYCLE_WAIT_SECONDS = 25 * 60
@@ -133,12 +140,22 @@ def settle_cycle_results(
     return total_gpu_model_count_map
 
 
+def parse_block_time(block_time: str) -> float | None:
+    """`get_time_from_block`'s text, also a round's id, as time.time(); None when the block could not be read."""
+    try:
+        return datetime.strptime(block_time, BLOCK_TIME_FORMAT).timestamp()
+    except ValueError:
+        return None
+
+
 class Validator:
     def __init__(self):
 
         self.should_exit = False
         self.last_job_run_blocks = 0
+        self.last_round_started_at: float | None = None  # time.time()
         self.last_completed_job_block: int | None = None
+        self.last_round_block = 0
         self._score_restore_pending = False
         self.default_extra = {}
         self.log = StructuredLogger(logger, self.default_extra)
@@ -227,6 +244,21 @@ class Validator:
             cycle_inputs=self.express_lane_cycle_inputs,
             registry_digest=self.rollout.fetch_executor_digest_or_none,
         )
+        telemetry_registry = TelemetryRegistry(self.redis_service.redis)
+        self.host_report_watcher = HostReportWatcher(
+            telemetry_registry=telemetry_registry,
+            silence_detector=HostSilenceDetector(),
+            subscribers=[
+                ReturnedHostRecheck(
+                    express_lane=self.express_lane,
+                    spec_publisher=self.miner_service.spec_publisher,
+                    wave_results=self.miner_service.wave_results,
+                    telemetry_registry=telemetry_registry,
+                    redis_service=self.redis_service,
+                    backend_client=self.backend_client,
+                )
+            ],
+        )
         # DAH-5215: re-probes rented pods' SSH between cycles; observe only.
         self.rented_pod_watch = RentedPodWatch(backend_client=self.backend_client)
 
@@ -235,6 +267,7 @@ class Validator:
         )
         await self.restore_miner_scores()
         await self.snapshot_backup.restore_store_from_redis()
+        await self.snapshot_backup.seed_passes_from_old_redis_state()
         try:
             await self.redis_service.delete(PENDING_PODS_PREFIX)
         except Exception as e:
@@ -250,7 +283,7 @@ class Validator:
             self.miner_scores = json.loads(scores) if scores is not None else {}
             self.live_cycle_ids = json.loads(cycle_ids or "[]")
             if completed is not None and not settings.DRY_RUN:
-                self.last_completed_job_block = int(completed)
+                self.last_completed_job_block = self.last_round_block = int(completed)
             self._score_restore_pending = False
         except Exception as e:
             self.log.error("[initiate_services] Failed to initialize miner_scores", error=str(e))
@@ -312,11 +345,15 @@ class Validator:
             # the gate open on every following tick instead of running one cycle.
             cycle_asked_for_now = await self.an_operator_asked_for_a_cycle_now()
 
-            if (
-                cycle_asked_for_now
-                or current_block - self.last_job_run_blocks >= settings.BLOCKS_FOR_JOB
-            ):
-                await self.run_cycle(miners, current_block, cycle_asked_for_now)
+            blocks_due = current_block - self.last_job_run_blocks >= settings.BLOCKS_FOR_JOB
+            # nodes nobody checks count as silent, so a stopped chain must not stop the rounds
+            chain_stalled = (
+                not blocks_due
+                and self.last_round_started_at is not None
+                and time.time() - self.last_round_started_at >= STALLED_CHAIN_ROUND_SECONDS
+            )
+            if cycle_asked_for_now or blocks_due or chain_stalled:
+                await self.run_cycle(miners, current_block, cycle_asked_for_now, chain_stalled)
             else:
                 self.log_remaining_blocks(current_block)
         except Exception as e:
@@ -338,6 +375,10 @@ class Validator:
         # the accumulated cycle scores, once the chain says weights are due; an error never stops the tick
         try:
             if not await self.subtensor_client.should_set_weights():
+                return
+            if await self.chain_stands_still():
+                # the scores stay for the first tick after the chain moves, and a due round is not held up
+                self.log.warning("[set_weights] the chain stands still: not submitting")
                 return
             if self.completed_cycles_since_start < 1:
                 self.log.warning(
@@ -363,6 +404,14 @@ class Validator:
                 await self.submit_live_weights()
         except Exception as e:
             self.log.error("[sync] Error setting weights", error=str(e))
+
+    async def chain_stands_still(self) -> bool:
+        # an unreadable head is not a stopped one: the submission is tried as before
+        head = await self.settlement.current_block_or_none()
+        if head is None:
+            return False
+        head_time = parse_block_time(await self.subtensor_client.get_time_from_block(head))
+        return head_time is not None and time.time() - head_time > STOPPED_HEAD_SECONDS
 
     async def submit_live_weights(self) -> None:
         # the accumulator goes on chain as is; the backend learns the block it landed in
@@ -423,10 +472,14 @@ class Validator:
             self.log.warning("[sync] Failed to persist miner_scores", error=str(e))
 
     async def run_cycle(
-        self, miners: list[bittensor.NeuronInfo], current_block: int, cycle_asked_for_now: bool
+        self,
+        miners: list[bittensor.NeuronInfo],
+        current_block: int,
+        cycle_asked_for_now: bool,
+        chain_stalled: bool = False,
     ) -> None:
         # one validation cycle: every miner's nodes are checked, then settled, scored and published
-        start = await self.open_cycle(miners, current_block, cycle_asked_for_now)
+        start = await self.open_cycle(miners, current_block, cycle_asked_for_now, chain_stalled)
         if start is None:
             return
 
@@ -434,9 +487,13 @@ class Validator:
         job_block = start.inputs.job_block
         rollout_window = start.inputs.rollout_window
         # every listed rented pod's SSH (any status), probed once while the miners work
-        pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
-        self.miner_service.wave_results.open(job_batch_id, start.rented_executors)
-        jobs = self.miner_wave.launch_jobs(start)
+        token = cycle_ssh_probes.set({})
+        try:
+            pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
+            self.miner_service.wave_results.open(job_batch_id, start.rented_executors)
+            jobs = self.miner_wave.launch_jobs(start)
+        finally:
+            cycle_ssh_probes.reset(token)
 
         try:
             wave = await self.miner_wave.collect_results(jobs, start)
@@ -501,15 +558,38 @@ class Validator:
                 await self.snapshot_backup.save_store_to_redis()
 
     async def open_cycle(
-        self, miners: list[bittensor.NeuronInfo], current_block: int, cycle_asked_for_now: bool
+        self,
+        miners: list[bittensor.NeuronInfo],
+        current_block: int,
+        cycle_asked_for_now: bool,
+        chain_stalled: bool = False,
     ) -> WaveStart | None:
         # A missing rented list skips this cycle and leaves a forced request pending.
         job_block = (current_block // settings.BLOCKS_FOR_JOB) * settings.BLOCKS_FOR_JOB
-        if not cycle_asked_for_now and job_block == self.last_completed_job_block:
+        completed_bucket = (
+            None
+            if self.last_completed_job_block is None
+            else self.last_completed_job_block // settings.BLOCKS_FOR_JOB * settings.BLOCKS_FOR_JOB
+        )
+        if not cycle_asked_for_now and not chain_stalled and job_block == completed_bucket:
             # Wait for the next bucket, without counting a restored cycle as warm-up.
             self.last_job_run_blocks = job_block
+            # after a restart on a stopped chain the next round is due by the start of the restored one: its id
+            restored_id = (
+                self.live_cycle_ids[-1]
+                if self.live_cycle_ids
+                else await self.subtensor_client.get_time_from_block(job_block)
+            )
+            self.last_round_started_at = parse_block_time(restored_id) or time.time()
             return None
-        job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
+        if chain_stalled:
+            # the job block is the last round's: its time as id again would make the backend drop this round
+            job_batch_id = datetime.now().strftime(BLOCK_TIME_FORMAT)
+            # and its own number inside the bucket, the same for a retry: the backend's resume hold and the rollout
+            # window count rounds by it. shortcut: 74 rounds (a day) per bucket, then the last number repeats
+            job_block = min(max(job_block, self.last_round_block) + 1, job_block + settings.BLOCKS_FOR_JOB - 1)
+        else:
+            job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
         digests_read_at = time.time()
         default_image_digests = await self.fetch_default_image_digests_or_empty()
@@ -547,9 +627,12 @@ class Validator:
             miners=len(miners),
             current_block=current_block,
             job_batch_id=job_batch_id,
+            chain_stalled=chain_stalled,
         )
 
         self.last_job_run_blocks = current_block
+        self.last_round_block = job_block
+        self.last_round_started_at = time.time()
         start_a_new_wave()
         if cycle_asked_for_now:
             # Cleared here and not at the read: every return above this line means no
@@ -769,8 +852,8 @@ class Validator:
             rates = inputs.rates.model_copy(
                 update={
                     "tao_price": await cycle_prices.get_tao_price(self.redis_service),
-                    "alpha_rate": await cycle_prices.get_alpha_rate(),
-                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(),
+                    "alpha_rate": await cycle_prices.get_alpha_rate(self.redis_service),
+                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(self.redis_service),
                 }
             )
             inputs = inputs.model_copy(update={"rates": rates})
@@ -834,13 +917,13 @@ class Validator:
             return None
 
     async def book_cycle_scores(self, start: WaveStart, scored: ScoredWave, scored_at: datetime | None) -> None:
-        # the cycle's weights go into the accumulator and the settlement report, unless the TAO price or miner pool was missing
+        # the cycle's weights go into the accumulator and the settlement report, unless the TAO price, alpha rate or miner pool was missing
         job_batch_id = start.inputs.job_batch_id
         if scored_at is None:
-            # with no TAO price or miner pool, skip this weight update and keep the previous weights,
+            # with no TAO price, alpha rate or miner pool, skip this weight update and keep the previous weights,
             # so a made-up price never moves pay
             self.log.error(
-                "[sync] No TAO price or miner pool: this cycle is not scored into the weights",
+                "[sync] No TAO price, alpha rate or miner pool: this cycle is not scored into the weights",
                 job_batch_id=job_batch_id,
             )
             if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
@@ -860,7 +943,8 @@ class Validator:
                 cycle_node_shares(scored.results_by_hotkey),
                 self.settlement.settlement_burner(start.miners),
                 job_batch_id,
-                start.inputs.job_block,
+                # a block the chain has reached: a stalled round's own number can lie past the head
+                start.inputs.job_block // settings.BLOCKS_FOR_JOB * settings.BLOCKS_FOR_JOB,
                 scored_at,
             )
 
@@ -939,12 +1023,16 @@ class Validator:
         if not settings.RENTED_POD_SSH_PROBE_ENABLED:
             return {}
         try:
-            return await probe_rented_pods(
+            observations = await probe_rented_pods(
                 rented_executors,
                 timeout=settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS,
                 concurrency=settings.RENTED_POD_SSH_PROBE_CONCURRENCY,
                 job_batch_id=job_batch_id,
             )
+            self.miner_service.is_rented_fleet_reachable = all(
+                seen.fleet_ok for node_observations in observations.values() for seen in node_observations
+            )
+            return observations
         except Exception as exc:
             self.log.error(
                 "[sync] rented pod SSH probe failed; this cycle reports no observations",
@@ -1011,6 +1099,9 @@ class Validator:
                 # MinerService.node_locks.
                 self.express_lane_task = asyncio.create_task(
                     self.express_lane.run(lambda: self.should_exit)
+                )
+                self.host_report_watcher_task = asyncio.create_task(
+                    self.host_report_watcher.run(lambda: self.should_exit)
                 )
                 if settings.RENTED_POD_WATCH_INTERVAL_SECONDS > 0:
                     self.rented_pod_watch_task = asyncio.create_task(

@@ -50,6 +50,7 @@ from services.host_memory_guard import host_memory_guard_script
 from services.image_flatten import flatten_wait_command
 from services.nvidia_devices import (
     HOST_PROC_GPU_INFO_CMD,
+    LINK_GPUS_CMD,
     MissingRentedGpuError,
     build_gpu_docker_config_for_executor,
     shared_device_nodes_command,
@@ -181,13 +182,10 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
     whole = shared_device_nodes_command(is_whole_host_rental=True)
     tail = shared_device_nodes_command(is_whole_host_rental=True, whole_host_only=True)
     assert "/dev/infiniband" not in partial and "nvidia-caps" not in partial
-    assert (
-        "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
-        and "find /dev/nvidia-caps-imex-channels" in whole
-    )
+    assert "/dev/infiniband" in whole and "find /dev/nvidia-caps-imex-channels" in whole
     assert "nvswitch" not in partial and "/dev/nvidia-nvlink" not in partial
     assert "/dev/nvidia-nvswitchctl" in tail and "/dev/nvidia-nvlink" in tail
-    assert "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do" in tail
+    assert "$rdma_globs; do" in tail
     assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
@@ -315,22 +313,22 @@ async def test_a_slow_host_listing_is_ended_on_the_host_and_the_probe_falls_back
 @pytest.mark.asyncio
 async def test_gpu_config_with_probe_matches_live_partial_rental():
     proc = "GPU-1, 0\nGPU-2, 1\n"
-    live = _ssh(_ssh_result(stdout=proc), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
+    live = _ssh(_ssh_result(stdout=proc), _ssh_result(), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
     from_live = await build_gpu_docker_config_for_executor(live, ["GPU-2"])
     probe = _probe(
         gpu_minor_map_stdout=proc,
         shared_nodes=("/dev/nvidiactl", "/dev/nvidia-uvm"),
         shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
-    probed = _ssh()
+    probed = _ssh(_ssh_result())
     from_probe = await build_gpu_docker_config_for_executor(probed, ["GPU-2"], host_probe=probe)
     assert from_probe == from_live
     assert [d.path_on_host for d in from_probe.device_mounts] == [
-        "/dev/nvidia1",
+        "/dev/lium-gpu/GPU-2",
         "/dev/nvidiactl",
         "/dev/nvidia-uvm",
     ]
-    assert len(_cmds(live)) == 2 and _cmds(probed) == []
+    assert len(_cmds(live)) == 3 and _cmds(probed) == [LINK_GPUS_CMD]
 
 
 @pytest.mark.asyncio
@@ -353,6 +351,8 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
     ]
     assert [d.path_on_host for d in by_uuid.device_mounts] == expected
     assert [d.path_on_host for d in whole_node.device_mounts] == expected
+    default_job = await build_gpu_docker_config_for_executor(ssh, None, host_probe=probe, rdma=False)
+    assert [d.path_on_host for d in default_job.device_mounts] == [n for n in expected if "infiniband" not in n]
     assert _cmds(ssh) == []
 
 
@@ -389,6 +389,16 @@ async def test_create_container_without_an_encrypted_volume_probes_without_the_l
     svc.probe_prerun_host.assert_awaited_once()
     assert svc.probe_prerun_host.await_args.kwargs["with_label"] is False
     svc._image_has_encrypted_volume_label.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
+async def test_create_container_asks_for_rdma_devices_for_a_rental_only(svc_fixture, monkeypatch, kind):
+    from services import docker_service as ds
+
+    _wire(svc_fixture, monkeypatch, _deploy_ssh_client(), probe_result=_probe())
+    await _run_create_container(svc_fixture, _deploy_payload(workload_kind=kind))
+    assert ds.build_gpu_docker_config_for_executor.await_args.kwargs["rdma"] is (kind == WorkloadKind.CUSTOMER_RENTAL)
 
 
 def _wire(svc, monkeypatch, ssh_client, *, probe_result):
@@ -448,6 +458,10 @@ async def test_create_container_probes_once_and_hands_it_to_every_consumer(
 
     assert _probe_kwarg(ds.build_gpu_docker_config_for_executor) is probe
     assert _probe_kwarg(ds.restore_tracked_gpu_power_limits) is probe
+    # the restore beside the volume step: a closed session can still count when the next one opens, and the create's
+    # own command needs its two as well (OpenSSH's default MaxSessions is 10)
+    beside_the_volume_step = ds.restore_tracked_gpu_power_limits.await_args_list[0].kwargs["concurrency"]
+    assert 2 * (beside_the_volume_step + 1) <= 10
     port_check = svc.wait_for_port_check_containers.await_args.kwargs
     assert port_check["probed_container_names"] is probe.port_check_container_names
     # the last-resort raise runs minutes after the probe and never takes it
@@ -697,6 +711,25 @@ async def test_customer_create_relists_after_any_other_removal(
         port_check_containers_command("miner"),
     ]
     assert svc.probe_volume_host.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pod_limit, created", [(5, True), (0.1, False)])
+async def test_an_ended_pod_gets_its_own_longer_removal_limit(svc_fixture, monkeypatch, pod_limit, created):
+    """DAH-9183: a Spot pod's processes can take over a minute to exit after a Secure renter took the node."""
+    monkeypatch.setattr(ds_module, "_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(ds_module, "_ENDED_POD_REMOVAL_TIMEOUT_SECONDS", pod_limit)
+    svc = svc_fixture
+    ssh_client = _wire_customer_create_over_the_host(
+        svc, monkeypatch, probe=_probe_with_containers("pod_x"), docker_rm_seconds=0.4
+    )
+
+    result = await _run_create_container(svc, _deploy_payload())
+
+    assert [cmd for cmd in _cmds(ssh_client) if "/usr/bin/docker rm -fv" in cmd]
+    assert (type(result).__name__ == "ContainerCreated") is created, getattr(result, "msg", "")
+    if not created:
+        assert result.failure_step == "container_cleanup"
 
 
 @pytest.mark.asyncio

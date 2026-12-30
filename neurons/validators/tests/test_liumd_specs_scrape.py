@@ -269,6 +269,7 @@ async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
     specs = copy.deepcopy(LIUMD_SPECS)
     for detail in specs["gpu"]["details"]:
         detail["power_host_limit"] = 999
+        detail["board_part_number"] = "forged"
     _start_reading(monkeypatch, _answer(specs))
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
 
@@ -276,6 +277,7 @@ async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
 
     details = result.updates["state"].specs["gpu"]["details"]
     assert details and all("power_host_limit" not in detail for detail in details)
+    assert all("board_part_number" not in detail for detail in details)
 
 
 @pytest.mark.parametrize(

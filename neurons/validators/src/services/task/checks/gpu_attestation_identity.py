@@ -10,6 +10,7 @@ import re
 import secrets
 import shlex
 import time
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -328,6 +329,11 @@ async def new_cards_withheld(ctx: Context) -> str | None:
     GpuFingerprintCheck): judged once per cycle (the verdict is kept on ctx for the others) and only within the
     task's time left, so a slow read withholds the cards instead of the deadline cancelling the cycle."""
     listed = _listed(ctx)
+    judged_uuids = reported_gpu_uuids(ctx)
+    rows = ((ctx.state.specs or {}).get("gpu") or {}).get("details") or []
+    # the backend gets these rows: a partial scrape sets no UUID list, and a card outside the list is never judged
+    if not judged_uuids or any(not isinstance(row, dict) or row.get("uuid") not in judged_uuids for row in rows):
+        return FAULT_IDENTITY_UNREAD
     cached = ctx.gpu_cards_judged.get(listed)
     if isinstance(cached, str):
         return cached
@@ -392,6 +398,22 @@ def _reanchor_refused(
         # card (a UUID string alone proves nothing, so a first anchor listing a pinned UUID coexists)
         or (_claims_cards(ctx, verified) and "identity_moved" in findings)
     )
+
+
+def _with_board_part_numbers(ctx: Context, hw_by_uuid: dict[str, dict]) -> dict:
+    """The state update that sends each GPU's board part number with the GPU details."""
+    gpu = (ctx.state.specs or {}).get("gpu")
+    if not isinstance(gpu, dict) or not isinstance(gpu.get("details"), list):
+        return {}
+    # lium-platform drops this key until ReportedGpuDetail declares it (lium-platform#4929), so it can be sent first.
+    details = [
+        # NVML reports success with an empty string on a card without one
+        {**detail, "board_part_number": hw_by_uuid[detail["uuid"]]["board_part"] or None}
+        if isinstance(detail, dict) and str(detail.get("uuid")) in hw_by_uuid
+        else detail
+        for detail in gpu["details"]
+    ]
+    return {"state": replace(ctx.state, specs={**ctx.state.specs, "gpu": {**gpu, "details": details}})}
 
 
 class GpuAttestationIdentityCheck:
@@ -777,6 +799,7 @@ class GpuAttestationIdentityCheck:
                 **({"gpu_identity_pins": pins} if self.record and pins else {}),
                 **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
             }
+        board_parts = _with_board_part_numbers(ctx, hw_by_uuid)
         if findings:
             if cc_vbios_fails and not enforce:  # identity is shadow-only here: lead with the enforced VBIOS finding
                 template = Msg.CC_VBIOS_BELOW_MINIMUM
@@ -799,16 +822,20 @@ class GpuAttestationIdentityCheck:
                 **cc_updates,
                 **(cleared if passed else {}),
                 **shadow_refused,
+                **board_parts,
             }
             return CheckResult(passed=passed, event=event, fatal=not has_live_rental(ctx), updates=updates)
         if cc_vbios_fails:
             event = render_message(Msg.CC_VBIOS_BELOW_MINIMUM, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(
-                passed=False, event=event, fatal=not has_live_rental(ctx), updates={**cc_updates, **shadow_refused}
+                passed=False,
+                event=event,
+                fatal=not has_live_rental(ctx),
+                updates={**cc_updates, **shadow_refused, **board_parts},
             )
         template = Msg.OK if verified and not unavailable else Msg.UNAVAILABLE
         return CheckResult(
             passed=True,
             event=render_message(template, ctx=ctx, check_id=self.check_id, what=what),
-            updates={**cleared, **shadow_refused},
+            updates={**cleared, **shadow_refused, **board_parts},
         )

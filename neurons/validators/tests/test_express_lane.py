@@ -248,6 +248,7 @@ class _Harness:
             miner_service.wave_results = WaveNodeResults(miner_service.spec_publisher.published_gpu_uuids)
             miner_service.cleaning_up = {}
             miner_service.outage_tally = None
+            miner_service.is_rented_fleet_reachable = True
             miner_service.task_service = Mock()
             miner_service.miners_awaiting_wave_list = {}
             miner_service.express_queued = frozenset()
@@ -1074,6 +1075,11 @@ async def test_a_recheck_request_is_queued_and_a_bad_id_is_ignored():
 
     assert await redis_service.get_executor_recheck_requests() == {node}
     assert await redis_service.redis.ttl("express_lane:recheck_requests") > 0
+    assert await redis_service.redis.get(f"gpu_set:taken_out:{node}") is None
+
+    req = RecheckExecutorRequest(message_type="RecheckExecutorRequest", executor_id=node, keep_current_gpus=True)
+    await ComputeClient.handle_recheck_executor(client, req)
+    assert await redis_service.redis.ttl(f"gpu_set:taken_out:{node}") > 0
 
 
 @pytest.mark.asyncio
@@ -1257,7 +1263,7 @@ async def test_a_node_is_rechecked_once_when_its_maintenance_window_ends(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_recheck_of_a_rented_node_never_overlaps_the_next_wave(monkeypatch, wallet):
+async def test_a_recheck_of_a_fabric_host_never_overlaps_the_next_wave(monkeypatch, wallet):
     import core.express_lane as express_lane
 
     node = str(uuid4())
@@ -1266,9 +1272,7 @@ async def test_a_recheck_of_a_rented_node_never_overlaps_the_next_wave(monkeypat
         {"miner-a": [_portal_executor(node, registered_seconds_ago=7 * 86400)]},
         [_Neuron("miner-a")],
     )
-    harness.lane.backend_client.get_all_rented_executors.return_value = RentedExecutorsResponse(
-        executors={node: _rented_executor()}
-    )
+    harness.miner_service.wave_results._roce_or_efa_executor_ids.add(node)
     await harness.redis_service.mark_executors_validated([node])
     await harness.redis_service.request_executor_recheck(node)
     period = harness.settings.BLOCKS_FOR_JOB * express_lane.SECONDS_PER_BLOCK
@@ -1291,7 +1295,8 @@ async def test_a_recheck_of_a_rented_node_never_overlaps_the_next_wave(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_a_recheck_of_an_unrented_node_starts_right_before_the_next_wave(monkeypatch, wallet):
+@pytest.mark.parametrize("is_rented", [False, True])
+async def test_a_recheck_of_a_node_starts_right_before_the_next_wave(monkeypatch, wallet, is_rented: bool):
     node = str(uuid4())
     harness = _Harness(
         monkeypatch,
@@ -1301,6 +1306,10 @@ async def test_a_recheck_of_an_unrented_node_starts_right_before_the_next_wave(m
     await harness.redis_service.mark_executors_validated([node])
     await harness.redis_service.request_executor_recheck(node)
     harness.inputs.started_at = time.monotonic() - harness.settings.BLOCKS_FOR_JOB * SECONDS_PER_BLOCK
+    if is_rented:
+        harness.lane.backend_client.get_all_rented_executors.return_value = RentedExecutorsResponse(
+            executors={node: _rented_executor()}
+        )
 
     assert await harness.tick_and_settle() == 1
 

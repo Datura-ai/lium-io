@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -44,6 +45,7 @@ from storage.restic import (
     RESTIC_TMPFS_BYTES,
     JsonEventWriter,
     ResticOperationError,
+    ResticResult,
     ResticStorageRunner,
     RestoreStats,
     StorageOperationCancelled,
@@ -2307,6 +2309,141 @@ def test_only_a_backup_outside_the_volume_stays_on_one_file_system(
     # both paths can read /workspace: the other mode's snapshot must not be the parent
     host = commands[0][commands[0].index("--host") + 1]
     assert host == f"lium-pod-{runner._operation.pod_id}{'-container' if one_file_system else ''}"
+
+
+@pytest.mark.parametrize("step", ["_backup", "_ensure_repository_for_backup"])
+def test_an_operation_ends_soon_after_its_pod_is_gone(monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    pod = subprocess.Popen(["sleep", "60"])
+    container_id = Path(f"/proc/{pod.pid}/cgroup").read_text()  # whatever its cgroup says stands in for the ID in it
+    runner = ResticStorageRunner(
+        StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/")),
+        NamespaceWorkspace(pod.pid, container_id, PurePosixPath("/")),
+    )
+    restic_that_retries = ["sleep", "20"]
+    monkeypatch.setattr("storage.restic.SAVED_SNAPSHOT_LOOKUP_SECONDS", 1.5)
+    monkeypatch.setattr(runner, "_restic_command", lambda arguments: restic_that_retries)
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda arguments, working_directory: restic_that_retries)
+    ends = threading.Timer(1.5, lambda: (pod.kill(), pod.wait()))
+    ends.start()
+    started = time.monotonic()
+
+    with pytest.raises(ResticOperationError, match="the pod stopped or was removed"):
+        getattr(runner, step)()
+
+    assert 1.5 <= time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("exited_before_check", [True, False])
+def test_backup_keeps_its_snapshot_when_the_pod_stops_after_restic_exits(
+    monkeypatch: pytest.MonkeyPatch, exited_before_check: bool
+) -> None:
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    runner = ResticStorageRunner(operation, NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/")))
+    child = SimpleNamespace(stdout=_FakePopen(["backup"]).stdout, returncode=0 if exited_before_check else None)
+    child.poll = child.wait = lambda: child.returncode
+    monkeypatch.setattr("storage.restic.subprocess.Popen", lambda *args, **kwargs: child)
+
+    def read_cgroup(path: Path) -> str:
+        assert child.returncode is None
+        child.returncode = 0
+        raise FileNotFoundError
+
+    monkeypatch.setattr(Path, "read_text", read_cgroup)
+
+    result = runner._backup()
+
+    assert result.status == "COMPLETED"
+    assert result.result_quality is OperationResultQuality.FULL
+    assert result.snapshot_id == SNAPSHOT_ID
+
+
+@pytest.mark.parametrize("gone_at", ["status", "summary"])
+def test_backup_keeps_its_snapshot_during_lock_cleanup(monkeypatch: pytest.MonkeyPatch, gone_at: str) -> None:
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    workspace = NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/"))
+    output = io.StringIO()
+    events = JsonEventWriter(str(OPERATION_ID), 0, output=output)
+    runner = ResticStorageRunner(operation, workspace, event_writer=events)
+    lines = "".join(_FakePopen(["backup"]).stdout)
+    unlocking = [sys.executable, "-c", f"import time; print({lines!r}, flush=True); time.sleep(20)"]
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda *args: unlocking)
+    monkeypatch.setattr(Path, "read_text", lambda path: "" if gone_at in output.getvalue() else CONTAINER_ID)
+
+    result = runner._backup()
+
+    assert (result.status, result.snapshot_id) == ("COMPLETED", SNAPSHOT_ID)
+    assert (result.result_quality, result.exit_code) == (OperationResultQuality.PARTIAL, 128 + signal.SIGTERM)
+
+
+@pytest.mark.parametrize("listing", [
+    "saved", "saved-after-expiry", "saved-then-stalled", "saved-then-failed",
+    "cut-off", "not-saved", "refused", "stalled", "renewal-refused",
+])
+def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
+    monkeypatch: pytest.MonkeyPatch, listing: str
+) -> None:
+    session = _RenewalSession(410 if listing == "renewal-refused" else 200)
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    reporter = StorageEventReporter(
+        OPERATION_ID,
+        StorageAction.BACKUP,
+        ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.BACKUP),
+        session=session,
+    )
+    output = io.StringIO()
+    events = JsonEventWriter(str(OPERATION_ID), 0, output=output, reporter=reporter)
+    runner = ResticStorageRunner(operation, NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/")), event_writer=events)
+    # what restic 0.19.1 prints on a SIGTERM
+    stopped = (
+        "import signal, sys, time\n"
+        "def stop(*_):\n"
+        "    print('signal terminated received, cleaning up')\n"
+        "    print('{\"message_type\":\"exit_error\",\"code\":130,\"message\":\"Fatal: context canceled\"}')\n"
+        "    sys.exit(130)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "print('{\"message_type\":\"status\",\"percent_done\":0.5}', flush=True)\n"
+        "time.sleep(20)\n"
+    )
+    saved = [{"id": SNAPSHOT_ID, "summary": {"files_new": 3, "total_files_processed": 7, "total_bytes_processed": 9}}]
+    answers = {
+        "saved": ["echo", json.dumps(saved)],
+        # restic 0.19.1 retries an expired session for minutes and prints only "Stat: 400 Bad Request"
+        "saved-after-expiry": [
+            "sh", "-c", '[ "$AWS_SESSION_TOKEN" = token-1 ] || exec sleep 20; echo "$0"', json.dumps(saved),
+        ],
+        "saved-then-stalled": ["sh", "-c", 'echo "$0"; exec sleep 20', json.dumps(saved)],
+        "saved-then-failed": ["sh", "-c", 'echo "$0"; exit 1', json.dumps(saved)],
+        "cut-off": ["sh", "-c", 'printf %s "$0"; exec sleep 20', json.dumps(saved)[:-5]],
+        "not-saved": ["echo", "[]"],
+        "refused": ["false"],
+        "stalled": ["sleep", "20"],
+        "renewal-refused": ["false"],
+    }
+    asked: list[list[str]] = []
+    monkeypatch.setattr("storage.restic.SAVED_SNAPSHOT_LOOKUP_SECONDS", 1.5)
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda *args: [sys.executable, "-c", stopped])
+    monkeypatch.setattr(runner, "_restic_command", lambda arguments: asked.append(arguments) or answers[listing])
+    monkeypatch.setattr(Path, "read_text", lambda path: "" if "status" in output.getvalue() else CONTAINER_ID)
+
+    if listing.startswith("saved"):
+        result = runner._backup()
+        assert (result.status, result.result_quality) == ("COMPLETED", OperationResultQuality.PARTIAL)
+        assert result.snapshot_id == SNAPSHOT_ID
+        events.result(result)
+        sent = session.puts[-1]["json"]
+        assert (sent["snapshot_id"], sent["total_files"], sent["total_bytes"], sent["files_new"]) == (SNAPSHOT_ID, 7, 9, 3)
+    else:
+        with pytest.raises(ResticOperationError, match="the pod stopped or was removed") as error:
+            runner._backup()
+        events.diagnostic(str(error.value))
+        events.result(ResticResult("FAILED", None, None, 1))
+        assert session.puts[-1]["json"]["error_message"] == str(error.value)  # not restic's shutdown error
+    # a list, even an empty one, is the answer; only without one is the session renewed, and only then asked again
+    no_list = listing in ("saved-after-expiry", "cut-off", "refused", "stalled", "renewal-refused")
+    lookups = 2 if no_list and listing != "renewal-refused" else 1
+    assert len(session.posts) == int(no_list)
+    # after the backup itself
+    assert asked[1:] == [["snapshots", "--json", "--tag", f"lium-operation:{OPERATION_ID}"]] * lookups
 
 
 @pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])

@@ -1,11 +1,13 @@
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from weakref import WeakValueDictionary
 
 from core.config import settings
 from core.log_message import StructuredLogger
 from protocol.vc_protocol.validator_requests import bound_pod_states, chunk_pod_states
+from services.check_requests import CheckRequestRecorder
 from services.node_check_locks import NodeOfMiner
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.task.availability import (
@@ -15,6 +17,7 @@ from services.task.availability import (
 )
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.models import JobResult
+from services.wave_node_results import has_verdict
 
 log = StructuredLogger(logging.getLogger("services.miner_service"))
 
@@ -32,6 +35,13 @@ def published_spec(result: JobResult) -> dict | None:
 def _check_started_at(result: JobResult) -> str | None:
     """The one value every report of a node check carries (its spec and each pod-states chunk), so they never differ."""
     return result.check_started_at.isoformat() if result.check_started_at else None
+
+
+def _looked_at(result: JobResult) -> datetime | None:
+    """When the look at the node behind this report began: its check, or the miner's answer that it cannot be reached."""
+    if result.failure_reason_code in MINER_ANSWER_REASON_CODES:
+        return datetime.now(UTC) - timedelta(seconds=time.monotonic() - result.observed_at)
+    return result.check_started_at
 
 
 def build_machine_spec(
@@ -113,6 +123,7 @@ def build_machine_spec(
 class MachineSpecPublisher:
     def __init__(self, redis_service: RedisService):
         self.redis_service = redis_service
+        self.check_requests = CheckRequestRecorder(redis_service)
         # executor uuid -> GPU UUIDs of the spec this process last published for it (empty after a restart)
         self.published_gpu_uuids: dict[str, set[str]] = {}
         # executor uuid (lower case) -> the job_batch_id the express lane last published it under. That cycle has no
@@ -128,6 +139,9 @@ class MachineSpecPublisher:
         # DAH-8886: JobResult.run_id of the newest delivered check of each node, and of the newest delivered with a score
         self.newest_published_run_id: dict[NodeOfMiner, int] = {}
         self.newest_scored_run_id: dict[NodeOfMiner, int] = {}
+        # executors (lower case) that passed their last check, by the last published cycle and the express checks
+        # after it; None until the first cycle since start is published
+        self.passing_executor_ids: set[str] | None = None
         # one report of a node at a time; a lock nobody holds or waits for is dropped
         self._publish_locks: WeakValueDictionary[NodeOfMiner, asyncio.Lock] = WeakValueDictionary()
 
@@ -158,6 +172,34 @@ class MachineSpecPublisher:
                 or result.run_id <= self.newest_scored_run_id.get(node, 0)
             )
         )
+
+    def note_cycle_results(
+        self, job_batch_id: str, publication: dict[str, list[JobResult]], withheld_executor_ids: set[str]
+    ) -> None:
+        # the whole set anew: a node without a result is not passing, one with a withheld result keeps the benefit of the doubt
+        passing_executor_ids = set(withheld_executor_ids)
+        executor_ids_with_result: set[str] = set()
+        for miner_hotkey, results in publication.items():
+            for result in results:
+                node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+                is_older_than_express_check = self._express_passed_after_miner_answer(result, miner_hotkey) or (
+                    result.run_id is not None and result.run_id < self.newest_published_run_id.get(node, 0)
+                )
+                passed = (
+                    node.executor_id in self.express_published
+                    if is_older_than_express_check
+                    else result.score > 0 or result.job_score > 0
+                )
+                executor_ids_with_result.add(node.executor_id)
+                if passed:
+                    passing_executor_ids.add(node.executor_id)
+        # an express pass that came after the wave was collected has no row in the cycle
+        passing_executor_ids |= {
+            executor_id
+            for executor_id, batch in self.express_published.items()
+            if batch == job_batch_id and executor_id not in executor_ids_with_result
+        }
+        self.passing_executor_ids = passing_executor_ids
 
     async def publish_machine_specs(
         self,
@@ -260,12 +302,20 @@ class MachineSpecPublisher:
                 # the backend keeps the newer check, and so does the state below
                 await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, miner_log=miner_log)
                 return
+            if receivers and has_verdict(result) and (looked_at := _looked_at(result)) is not None:
+                self.check_requests.close_answered(
+                    result, miner_hotkey=miner_hotkey, looked_at=looked_at, is_express_run=is_express_run
+                )
             if receivers and is_express_run and (result.score > 0 or result.job_score > 0):
                 # Only a pass has the pod check billing needs; a failed or lost run leaves the cycle's
                 # result-missing fallback in place (review 4558671509).
                 self.express_published[node.executor_id] = result.job_batch_id
                 self.express_published_miner[node.executor_id] = miner_hotkey
                 self.express_passed_at[node.executor_id] = time.monotonic()
+                if self.passing_executor_ids is not None:
+                    self.passing_executor_ids.add(node.executor_id)
+            elif receivers and is_express_run and self.passing_executor_ids is not None:
+                self.passing_executor_ids.discard(node.executor_id)
             # review 4510532986: recorded only once published, so a failed publish leaves the backend's list in place
             published_key = (miner_hotkey, node.executor_id)
             if remember_availability and result.availability_errors is not None:

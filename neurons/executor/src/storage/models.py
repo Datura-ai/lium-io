@@ -109,7 +109,6 @@ class WorkspaceSpec:
         container_name = _optional_nullable_string(value, "container_name")
         if mode is not WorkspaceMode.PLAIN_VOLUME and not container_name:
             raise OperationSpecError(f"workspace.container_name is required for {mode.value}")
-        requested_path = _absolute_path(_required_string(value, "requested_path"), "workspace.requested_path")
         bootstrap = value.get("bootstrap", False)
         if not isinstance(bootstrap, bool):
             raise OperationSpecError("workspace.bootstrap must be a boolean")
@@ -125,7 +124,7 @@ class WorkspaceSpec:
             mode=mode,
             volume_name=_safe_identifier(_required_string(value, "volume_name"), "workspace.volume_name"),
             volume_path=_absolute_path(_required_string(value, "volume_path"), "workspace.volume_path"),
-            requested_path=requested_path,
+            requested_path=_absolute_path(_required_string(value, "requested_path"), "workspace.requested_path"),
             container_name=_safe_identifier(container_name, "workspace.container_name") if container_name else None,
             bootstrap=bootstrap,
             exclude_patterns=tuple(exclude_patterns),

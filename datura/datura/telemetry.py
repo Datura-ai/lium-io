@@ -119,7 +119,7 @@ class Observation(Reading):
 class Report(Reading):
     version: Literal[1]
     measured_at_ms: Count
-    collection_ms: int = Field(ge=0, le=5000)
+    collection_ms: int = Field(ge=0, le=12000)
     observation: Observation
 
 
