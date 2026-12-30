@@ -26,6 +26,7 @@ from core.utils import _m, get_extra_info
 from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
+from services.image_flatten import FLATTENED_IMAGE_REPO
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
 from services.static_sshd import ENVIRONMENT_SCRIPT
 
@@ -772,7 +773,12 @@ class RentalDockerSdkClient:
                 _m(
                     "Shell probe took",
                     extra=get_extra_info(
-                        {"image": image, "answer": answer, "seconds": round(time.monotonic() - started, 3)}
+                        {
+                            "image": image,
+                            "runtime": runtime,
+                            "answer": answer,
+                            "seconds": round(time.monotonic() - started, 3),
+                        }
                     ),
                 )
             )
@@ -815,6 +821,9 @@ class RentalDockerSdkClient:
                 _warn_shell_probe_no(image, f"exit code {status}")
             if image_digest and status in (0, 127):  # any other end can be the host's: asked again
                 _IMAGE_RUNS_SHELL[image_digest] = status == 0
+                if image.startswith(f"{FLATTENED_IMAGE_REPO}:"):
+                    # the copy's tag is its source's digest: the source's next create needs no probe that cannot start
+                    _IMAGE_RUNS_SHELL[f"sha256:{image.partition(':')[2]}"] = status == 0
             return status == 0
         finally:
             try:

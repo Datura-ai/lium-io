@@ -66,6 +66,7 @@ from services.rental_docker_sdk import (
     ContainerStateSnapshot,
     DriverVolumeMount,
     RentalDockerOperationError,
+    RentalDockerSdkClient,
     RentalPodBridgeGone,
     RentalDockerTransportNotReopened,
     VolumeFileMount,
@@ -14442,6 +14443,58 @@ async def test_a_delete_during_the_flatten_retry_rm_stops_the_create_before_the_
     with pytest.raises(docker_service_module._CreateCancelledByDelete):
         await _create_with_flatten(docker_service, client, flatten, before_retry=cancelled)
     assert client.events == ["run sglang", "rm pod_x"]  # no run from the flattened copy
+
+
+@pytest.mark.asyncio
+async def test_a_many_layer_sysbox_image_is_wrapped_on_its_one_layer_copy(docker_service, monkeypatch):
+    # review lio#3081: the shell probe of such an image dies on the mount error the create meets, so the copy is asked
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
+    monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
+    monkeypatch.setattr(docker_service_module, "_flatten_reserved_bytes", Mock(return_value=0))
+    image, digest = "daturaai/dlph:test", "3081" * 16
+    flat_image = f"lium-flattened:{digest}"
+    monkeypatch.setattr(docker_service, "_flatten_rental_image", AsyncMock(return_value=flat_image))
+
+    def start(name):
+        if name == image:
+            raise RuntimeError(_SYSBOX_MANY_LAYERS_ERR)
+
+    api_client = Mock()
+    api_client.inspect_image.side_effect = lambda name: {"Id": f"sha256:{digest if name == image else 'copy-3081'}"}
+    api_client.info.return_value = {"InitCommit": {"ID": "de40ad0"}}
+    api_client.containers.return_value = []
+    api_client.create_container.side_effect = lambda **kwargs: {"Id": kwargs["image"]}
+    api_client.start.side_effect = start
+    api_client.wait.return_value = {"StatusCode": 0}
+    client = docker_service.rental_docker_client_factory.client
+    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)))
+    client.image_runs_shell = RentalDockerSdkClient(api_client).image_runs_shell
+    run_specs = []
+
+    async def run_container(spec):
+        run_specs.append(spec)
+        start(spec.image)
+
+    client.run_container = run_container
+    payload = _cvm_socket_payload().model_copy(
+        update={
+            "is_sysbox": True,
+            "enable_volume_encryption": True,
+            "custom_options": CustomOptions(startup_commands="bash /root/app/launch.sh"),
+        }
+    )
+    await _create(docker_service, payload, tdx_quote=None)
+
+    assert [(spec.image, spec.init) for spec in run_specs] == [(image, False), (flat_image, True)]
+    assert run_specs[1].entrypoint == START_COMMAND_WRAPPER_ENTRYPOINT
+    assert "-ge" not in run_specs[1].command[2]  # waits for the encrypted volume inside the wrapper, without a limit
+    assert run_specs[1].command[3:] == ("sh", "/entry.sh", "bash", "/root/app/launch.sh")
+    # the copy's answer is its source's too: the next create starts no probe
+    probes = api_client.create_container.call_count
+    assert await client.image_runs_shell(image=image, runtime="sysbox-runc") is True
+    assert api_client.create_container.call_count == probes == 2
 
 
 _GIB = 1024**3

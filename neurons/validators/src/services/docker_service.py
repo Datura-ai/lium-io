@@ -5505,6 +5505,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        wrap_on_flat_image: Callable[[ContainerRunSpec], Awaitable[ContainerRunSpec]] | None = None,
         without_model: tuple[ContainerRunSpec, int | None] | None = None,
         pod_id: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
@@ -5534,6 +5535,7 @@ class DockerService:
                     flatten_reserved_bytes=flatten_reserved_bytes,
                     before_flatten_retry=before_flatten_retry,
                     flatten_beside_other_create=flatten_beside_other_create,
+                    wrap_on_flat_image=wrap_on_flat_image,
                     without_model=without_model,
                     flatten_lease=flatten_lease,
                     pod_id=pod_id,
@@ -5708,6 +5710,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        wrap_on_flat_image: Callable[[ContainerRunSpec], Awaitable[ContainerRunSpec]] | None = None,
         without_model: tuple[ContainerRunSpec, int | None] | None = None,
         flatten_lease: list[str],
         pod_id: str | None = None,
@@ -5899,10 +5902,12 @@ class DockerService:
                         await before_flatten_retry()
                     if flat_image is not None:
                         await clear_failed_container(exc, "FLATTEN_RETRY_RM_FAILED")
+                        run_spec = dataclasses.replace(run_spec, image=flat_image)
+                        if wrap_on_flat_image is not None:
+                            run_spec = await wrap_on_flat_image(run_spec)
                         if before_flatten_retry is not None:
                             # a delete can land during the awaited rm: check again right before the run
                             await before_flatten_retry()
-                        run_spec = dataclasses.replace(run_spec, image=flat_image)
                         attempt += 1
                         continue
 
@@ -15016,6 +15021,28 @@ class DockerService:
                         cached_model = ()
                     elif limit_gb < ordered_gb:
                         limit_without_model_gb, effective_storage_limit_gb = ordered_gb, limit_gb
+                start_argv = _start_command_to_wrap(payload, custom_options, image_default_command)
+                pod_runtime = "sysbox-runc" if payload.is_sysbox else None
+
+                async def wrap_on_flat_image(spec: ContainerRunSpec) -> ContainerRunSpec:
+                    """Sysbox cannot start the shell probe of a many-layer image either: the one-layer copy is asked."""
+                    if spec.init or not start_argv or not await docker_client.image_runs_shell(
+                        image=spec.image, runtime=pod_runtime
+                    ):
+                        return spec
+                    wait = (
+                        _start_after_mount(local_volume_path, " ".join(start_argv), bounded=False)
+                        if use_encrypted_volume
+                        else ()
+                    )
+                    return dataclasses.replace(
+                        spec,
+                        entrypoint=START_COMMAND_WRAPPER_ENTRYPOINT,
+                        command=(*wait, *start_argv),
+                        init=True,
+                        environment={**spec.environment, **START_COMMAND_WRAPPER_ENVIRONMENT},
+                    )
+
                 # host_pid_max was read and validated fail-closed before any host side-effect above
                 # (review finding on PR #1531); here it only sizes the container's pids.max.
                 build_run_spec = partial(
@@ -15038,10 +15065,8 @@ class DockerService:
                     image_default_command=image_default_command,
                     # starts a container only for an image this process has no answer for yet (log "Shell probe took")
                     image_runs_shell=(
-                        bool(_start_command_to_wrap(payload, custom_options, image_default_command))
-                        and await docker_client.image_runs_shell(
-                            image=payload.docker_image, runtime="sysbox-runc" if payload.is_sysbox else None
-                        )
+                        bool(start_argv)
+                        and await docker_client.image_runs_shell(image=payload.docker_image, runtime=pod_runtime)
                     ),
                     docker_data_volume_driver=local_volume_driver,
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
@@ -15174,6 +15199,7 @@ class DockerService:
                                 ssh_client, payload, default_extra, settle_early_probes
                             ),
                             flatten_beside_other_create=lambda: customer_creates.others_running(payload),
+                            wrap_on_flat_image=wrap_on_flat_image,
                             without_model=limit_without_model_gb and (
                                 build_run_spec(effective_storage_limit_gb=limit_without_model_gb),
                                 _flatten_reserved_bytes(
