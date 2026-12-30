@@ -184,6 +184,8 @@ class _Pending:
     requested: bool = False
     # Picked only because the host's reports resumed: nobody else requested the check.
     is_returned_host: bool = False
+    # its host had already returned when this run was chosen; a return during the run is not answered by it
+    answers_host_return: bool = False
     # The request generation this run started from; ending it leaves a newer request queued (review 4510532999).
     recheck_generation: int | None = None
 
@@ -349,7 +351,8 @@ class ExpressLane:
         chosen = self._select(snapshot, validated, inputs, rechecks)
         await self._restore_first_seen()
         for pending in chosen:
-            pending.requested = pending.executor.id in rechecks or pending.executor.id in self._returned_hosts
+            pending.answers_host_return = pending.executor.id in self._returned_hosts
+            pending.requested = pending.executor.id in rechecks or pending.answers_host_return
             if pending.requested and not pending.is_returned_host:
                 pending.recheck_generation = await self.redis_service.get_executor_recheck_generation(
                     pending.executor.id
@@ -649,6 +652,8 @@ class ExpressLane:
         wave_results = self.miner_service.wave_results
         if self._returned_hosts.get(executor_id) != wave_results.job_batch_id:
             return True
+        if self.find_listed_node(executor_id) != node:
+            return True  # another miner lists the id too by now
         if rental_of_node(executor_id, rented_data) is not None:
             return False
         return (
@@ -1110,7 +1115,8 @@ class ExpressLane:
         # Redis first: local state goes only once the request is gone or a newer one is confirmed (review 4523252183)
         if not pending.is_returned_host:
             await self.redis_service.pop_executor_recheck_request(executor_id, pending.recheck_generation)
-        self._returned_hosts.pop(executor_id, None)
+        if pending.answers_host_return:
+            self._returned_hosts.pop(executor_id, None)
         self._recheck_runs.pop(executor_id, None)
         self._recheck_pending.pop(executor_id, None)
 

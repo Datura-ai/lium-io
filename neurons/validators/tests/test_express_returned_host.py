@@ -344,6 +344,40 @@ async def test_a_rented_returned_host_that_waited_into_the_next_wave_is_left_to_
 
 
 @pytest.mark.asyncio
+async def test_a_host_that_returns_during_a_providers_last_run_still_gets_its_own_check(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    await harness.let_hosts_return()
+    await harness.redis_service.request_executor_recheck(node)
+    await harness.tick_and_settle()  # fails: the host is down
+    harness.let_the_retry_wait_pass(node)
+    harness.release.clear()
+    await harness.lane.tick()  # the last run of the provider's request
+
+    harness.lane.request_returned_host_check(node)
+    harness.release.set()
+    await asyncio.gather(*harness.lane._tasks)
+    harness.passing_nodes = {node}
+
+    assert await harness.redis_service.get_executor_recheck_requests() == set()
+    assert await harness.tick_and_settle() == 1
+    assert not harness.is_request_open(node)
+
+
+@pytest.mark.asyncio
+async def test_a_returned_host_another_miner_lists_too_by_now_is_not_checked(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    rented = RentedExecutorsResponse(executors={node: _rented_executor()})
+    harness.lane.backend_client.get_all_rented_executors.return_value = rented
+    await harness.let_hosts_return(node)
+    harness.portal_api.get_all_executors.return_value["miner-b"] = [_portal_executor(node, LONG_AGO_SECONDS)]
+
+    assert await harness.tick_and_settle() == 0
+    assert not harness.is_request_open(node)
+
+
+@pytest.mark.asyncio
 async def test_requests_that_still_wait_when_the_next_wave_begins_are_all_dropped(lane_of) -> None:
     returned_hosts = [str(uuid4()) for _ in range(9)]
     harness = lane_of(*returned_hosts)
