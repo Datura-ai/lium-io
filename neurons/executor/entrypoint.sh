@@ -194,6 +194,12 @@ if [ -n "$current_image" ] && docker tag "$current_image" daturaai/compute-subne
     done
 fi
 
+# The updater pulls the runner by digest, so the host's `latest` stays the image of the installation day, and the next
+# `docker compose up -d` (a provider's, or the setup script's after a Sysbox upgrade) would start that old release.
+if [ -n "$own" ] && [ -z "${UPDATER_STAGING:-}" ]; then
+    docker tag "$(docker inspect --format '{{.Image}}' "$own" 2>/dev/null)" daturaai/compute-subnet-executor-runner:latest || true
+fi
+
 # Clean docker images
 docker image prune -f
 
