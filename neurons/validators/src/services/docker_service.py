@@ -15057,11 +15057,23 @@ class DockerService:
                                 raise
                             except RuntimeError:
                                 # nvidia-smi hangs while our killed filler still frees the GPUs: not the host's fault
-                                if not await self._wait_for_exiting_fillers_gone(
-                                    ssh_client, default_extra, _POWER_READ_FILLER_WAIT_SECONDS
+                                async def restore_once_fillers_gone() -> bool:
+                                    gone = await self._wait_for_exiting_fillers_gone(
+                                        ssh_client, default_extra, _POWER_READ_FILLER_WAIT_SECONDS
+                                    )
+                                    if gone:
+                                        await restore_power()
+                                    return gone
+
+                                # a delete waits 30 s for this create: read later, our record would replace the next rental's
+                                if not await self._unless_cancelled_by_delete(
+                                    ssh_client,
+                                    payload,
+                                    default_extra,
+                                    restore_once_fillers_gone(),
+                                    settle_early_probes=settle_early_probes,
                                 ):
                                     raise
-                                await restore_power()
                         except GpuPowerRestoreStateError:
                             current_step = "gpu_power_restore_state"  # our Redis, not the host's fault
                             raise

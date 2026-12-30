@@ -802,6 +802,28 @@ async def test_a_power_read_blocked_by_an_exiting_filler_is_read_again_once_it_i
 
 
 @pytest.mark.asyncio
+async def test_a_delete_during_the_extra_filler_wait_ends_the_create_without_a_second_power_read(svc, monkeypatch):
+    # the delete stops waiting after 30 s; a read after that would replace the next rental's recorded start
+    ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=3, deadline_s=0)
+    read.fails_while_listed_with = "GPU power state could not be read to record the rental start: TimeoutError"
+    payload = _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL)
+    host_run = ssh_client.run.side_effect
+
+    def run(cmd, *args, **kwargs):
+        if "printf 'RM" in cmd and _STUCK_ID in cmd:  # the extra wait's first listing
+            ds_module.inflight_creates.cancel(payload.pod_id, ds_module.executor_key(payload))
+        return host_run(cmd, *args, **kwargs)
+
+    ssh_client.run.side_effect = run
+    with ds_module.inflight_creates.track(payload.pod_id, ds_module.executor_key(payload)):
+        result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "cancelled_by_delete"
+    assert read.listed_at_read == [True]
+
+
+@pytest.mark.asyncio
 async def test_a_filler_that_outlives_the_deadline_fails_the_power_read_as_before(svc, monkeypatch):
     monkeypatch.setattr(ds_module, "_POWER_READ_FILLER_WAIT_SECONDS", 0.05)
     ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=10**6, deadline_s=0.05)
