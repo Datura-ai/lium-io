@@ -16,11 +16,11 @@ from functools import cache
 from pathlib import Path
 
 import asyncssh
-from services.redis_service import create_started_at_key
 
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services import executor_payload
+from services.redis_service import create_started_at_key
 
 from ..messages import GpuProofMessages as Msg
 from ..messages import render_message
