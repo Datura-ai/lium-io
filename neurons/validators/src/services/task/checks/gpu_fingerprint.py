@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import logging
 
+from redis.exceptions import RedisError
 from services.gpu_spec_table import H100_PCIE, H100_SXM, normalize_gpu_model
-from services.redis_service import GPU_ANCHOR_KEY
+from services.redis_service import GPU_ANCHOR_KEY, GPUS_TAKEN_OUT_PREFIX, RedisWrites
+
+from core.config import settings
 
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -26,6 +29,52 @@ def full_set_changed(anchor: list[str], current: list[str]) -> bool:
     return bool(anchor) and len(current) == len(anchor) and set(current) != set(anchor)
 
 
+def cards_added(anchor: list[str], current: list[str]) -> bool:
+    """Every anchored card is still listed, with more cards beside them: the owner put GPUs into the same machine."""
+    return bool(anchor) and set(anchor) < set(current)
+
+
+async def cards_taken_out(ctx: Context, anchor: list[str], current: list[str]) -> bool:
+    """An idle node lists only some of its anchored cards and its provider said in the portal that the rest were taken
+    out. Without that word a missing card is a dropout. A card put back later is an added one (`cards_added`).
+    One word covers one removal: it ends once a card it covered, or the whole anchored set, is listed."""
+    if not anchor or not current:
+        return False
+    from .rented_gpu_drop import judge_rented_gpus
+
+    # the loss hold's own judgement of the scrape: a set it rejects never takes the provider's word
+    is_removal = set(current) < set(anchor) and not has_live_rental(ctx) and not judge_rented_gpus(
+        rented_gpu_count=None,
+        anchor_uuids=[],
+        nvml_count=ctx.state.gpu_count or 0,
+        listed_uuids=current,
+        listed_count=len(current),
+        scrape_error=(ctx.state.specs or {}).get("gpu_scrape_error"),
+    )
+    key = f"{GPUS_TAKEN_OUT_PREFIX}:{ctx.executor.uuid}"
+    left = ",".join(current)
+    try:
+        approval = await ctx.services.redis.get(key)
+        approval = approval.decode() if isinstance(approval, bytes) else approval
+        if not approval:
+            return False
+        if set(anchor) <= set(current) or (approval != "1" and set(current) - set(approval.split(","))):
+            if not settings.DRY_RUN:
+                await ctx.services.redis.delete(key)
+            return False
+        if not is_removal:
+            return False
+        if approval == "1":
+            # the provider's word covers the first clean smaller set seen live, through the reset and re-anchor
+            if not settings.DRY_RUN:
+                await ctx.services.redis.write_atomically(RedisWrites().set(key, left, keepttl=True))
+            return True
+        return approval == left
+    except (RedisError, OSError):
+        logger.warning("Redis unavailable: missing GPUs judged as a dropout", exc_info=True, extra=ctx.default_extra)
+        return False
+
+
 # DAH-6546: the same GPU under two datacenter names, one explicit pair as the backend's GPU-set move treats it
 # (executor_gpu.py _swap_model); never a broad grouping, which could let a node swap to a weaker GPU without a reset
 _SAME_MODEL = {H100_SXM: H100_PCIE, "NVIDIA B300 SXM6 PC": "NVIDIA B300 SXM6 AC"}
@@ -44,6 +93,12 @@ def as_listed(spec: str) -> str:
 def listed_model(spec: str) -> str:
     # the model only: a rented dropout respecs the record's count but keeps every anchored UUID (DAH-7001)
     return as_listed(spec).rpartition(":")[0]
+
+
+def _same_model(ctx: Context) -> bool:
+    previous = (ctx.verified or {}).get("spec")
+    current = ctx.state.gpu_model_count
+    return not previous or not current or listed_model(previous) == listed_model(current)
 
 
 def split_uuids(csv: str) -> list[str]:
@@ -76,7 +131,12 @@ class GpuFingerprintCheck:
     SpecChangeCheck fails them. The same
     GPU UUIDs listed by two nodes at once is judged by DuplicateExecutorCheck, not here.
 
-    Any other difference (cards missing, or a card count that changed) is fatal with a verification reset and
+    Cards of the record's model added beside every anchored one (`cards_added`) on a node with no live rental take
+    the same path, so the node keeps its ID: SpecChangeCheck resets it once for the new count, the next cycle anchors
+    and verifies the set.
+    So do fewer cards once the provider said the missing ones were taken out (`cards_taken_out`).
+
+    Any other difference (cards missing, or cards added under a live rental) is fatal with a verification reset and
     keeps the anchor: GPU_MISSING (DAH-3457) when only anchored cards are missing, GPU_UUID_CHANGED otherwise. The node passes again on the first cycle that shows the full set. This check runs
     before SpecChangeCheck (pipeline_factory), so every such change is filed here, and SpecChangeCheck only fires
     when the UUIDs match but the model:count string differs. Added cards another node's anchor holds fail it the same
@@ -115,7 +175,16 @@ class GpuFingerprintCheck:
             )
         seen = {"duplicate_uuid": True} if duplicated else {}
 
-        if full_set_changed(anchor, current):
+        if (
+            full_set_changed(anchor, current)
+            or (
+                cards_added(anchor, current)
+                and not has_live_rental(ctx)
+                and _same_model(ctx)
+                and not await new_cards_withheld(ctx)
+            )
+            or await cards_taken_out(ctx, anchor, current)
+        ):
             prev_spec = verified.get("spec") or ""
             current_spec = ctx.state.gpu_model_count or ""
             if prev_spec and current_spec and listed_model(prev_spec) != listed_model(current_spec):
@@ -129,9 +198,9 @@ class GpuFingerprintCheck:
                 )
                 return CheckResult(passed=True, event=event)
             # not a fault (owner decision, 29 Oct): anchor the new set and verify it now, rented or idle
-            logger.info("GPU set of executor %s changed in full; re-anchored: %s", ctx.executor.uuid, current_uuids)
+            logger.info("GPU set of executor %s changed; re-anchored: %s", ctx.executor.uuid, current_uuids)
             # other cards: the last probe proved the old ones, so the node is listed again on a probe of these
-            await revoke_rental_probe_pass(ctx, "full GPU set changed")
+            await revoke_rental_probe_pass(ctx, "GPU set changed")
             event = render_message(
                 Msg.UUID_OK,
                 ctx=ctx,

@@ -53,6 +53,7 @@ from services.executor_connectivity.external_probe import external_port_probe
 from services.executor_connectivity.port_verifiers import BatchVerifier, FallbackVerifier, SemiBatchVerifier
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.file_encrypt_service import FileEncryptService
+from services.host_report_events import HostReportWatcher, HostSilenceDetector
 from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
 from services.storage_operations import start_a_new_wave
@@ -63,8 +64,9 @@ from services.redis_service import (
     RedisService,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.pod_ssh_probe import probe_rented_pods
+from services.pod_ssh_probe import cycle_ssh_probes, probe_rented_pods
 from services.rented_pod_watch import RentedPodWatch
+from services.returned_host_recheck import ReturnedHostRecheck
 from services.task.availability import RunningOutageTally
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
@@ -226,6 +228,21 @@ class Validator:
             subtensor_client=self.subtensor_client,
             cycle_inputs=self.express_lane_cycle_inputs,
             registry_digest=self.rollout.fetch_executor_digest_or_none,
+        )
+        telemetry_registry = TelemetryRegistry(self.redis_service.redis)
+        self.host_report_watcher = HostReportWatcher(
+            telemetry_registry=telemetry_registry,
+            silence_detector=HostSilenceDetector(),
+            subscribers=[
+                ReturnedHostRecheck(
+                    express_lane=self.express_lane,
+                    spec_publisher=self.miner_service.spec_publisher,
+                    wave_results=self.miner_service.wave_results,
+                    telemetry_registry=telemetry_registry,
+                    redis_service=self.redis_service,
+                    backend_client=self.backend_client,
+                )
+            ],
         )
         # DAH-5215: re-probes rented pods' SSH between cycles; observe only.
         self.rented_pod_watch = RentedPodWatch(backend_client=self.backend_client)
@@ -435,9 +452,13 @@ class Validator:
         job_block = start.inputs.job_block
         rollout_window = start.inputs.rollout_window
         # every listed rented pod's SSH (any status), probed once while the miners work
-        pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
-        self.miner_service.wave_results.open(job_batch_id, start.rented_executors)
-        jobs = self.miner_wave.launch_jobs(start)
+        token = cycle_ssh_probes.set({})
+        try:
+            pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
+            self.miner_service.wave_results.open(job_batch_id, start.rented_executors)
+            jobs = self.miner_wave.launch_jobs(start)
+        finally:
+            cycle_ssh_probes.reset(token)
 
         try:
             wave = await self.miner_wave.collect_results(jobs, start)
@@ -1016,6 +1037,9 @@ class Validator:
                 # MinerService.node_locks.
                 self.express_lane_task = asyncio.create_task(
                     self.express_lane.run(lambda: self.should_exit)
+                )
+                self.host_report_watcher_task = asyncio.create_task(
+                    self.host_report_watcher.run(lambda: self.should_exit)
                 )
                 if settings.RENTED_POD_WATCH_INTERVAL_SECONDS > 0:
                     self.rented_pod_watch_task = asyncio.create_task(

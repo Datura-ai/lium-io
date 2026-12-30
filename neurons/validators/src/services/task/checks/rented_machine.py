@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import errno
 import functools
 import logging
 import re
@@ -14,10 +15,11 @@ from pydantic import BaseModel
 
 from core.docker_utils import ContainerDeathDiagnostics, DockerCommand, collect_container_death_diagnostics
 from core.utils import _m, get_extra_info
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedPod
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse, RentedPod
 from protocol.vc_protocol.validator_requests import (
     ContainerState,
     PodContainerState,
+    PodSshResult,
     ResetVerifiedJobReason,
 )
 
@@ -29,6 +31,7 @@ from ...const import (
     POD_CONTAINER_NAME_GRACE_MINUTES,
 )
 from core.config import settings
+from services import pod_ssh_probe
 from services.gpu_reset import renter_gpu_reset_in_progress
 from services.nvidia_devices import is_missing_gpu_link_error, link_gpus
 from services.rental_docker_sdk import (
@@ -38,6 +41,7 @@ from services.rental_docker_sdk import (
 )
 from services.redis_service import (
     EXECUTOR_CREATE_LOCK_TIMEOUT,
+    IN_CONTAINER_SSH_BOOTSTRAP_PATH,
     RECENT_FILLER_PREFIX,
     RECENT_FILLER_TTL_SECONDS,
     STOPPED_BY_RECOVERY_PREFIX,
@@ -581,6 +585,7 @@ class TenantEnforcementCheck:
                 if self.recover_stale_pods:
                     await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
+                    ctx.ssh_reopens.append((pod, pod_read.container_id))
             elif pod.container_name_pending and _within_container_name_grace(pod):
                 # DAH-4315: the backend lists a pod before it records the container's name, so
                 # its container may still be being created. Judged next cycle, not penalised.
@@ -601,7 +606,7 @@ class TenantEnforcementCheck:
                 if maintenance_window is not None:
                     ssh_pub_keys = []
                     continue
-                rental_active = await ctx.services.backend.get_pod_rental_active(pod_id)
+                rental_active = await _read_listed_pod_rental(ctx, pod_id)
                 if rental_active is None:
                     if await _hold_for_unknown_rental_state(ctx, pod_id, record=self.recover_stale_pods):
                         # the backend did not answer, so the renter may have ended the pod since the batch-start
@@ -1598,6 +1603,71 @@ async def _restore_missing_volume_mount(
     return running
 
 
+# No sshd before an encrypted volume is mounted: the renter's writes would land unencrypted on the host disk.
+_REOPEN_SSH_SCRIPT = (
+    f"[ -f {IN_CONTAINER_SSH_BOOTSTRAP_PATH} ] || exit 0; "
+    "if grep -q ' /lium-cipher ' /proc/mounts; then "
+    "grep -q '^/lium-cipher .* fuse.gocryptfs ' /proc/mounts || exit 0; fi; "
+    # A live sshd can fail the outside probe; a rerun reloads its config and can drop the renter's login.
+    "grep -qsE ':0016 0+:0+ 0A ' ${LIUM_PROC_TCP_FILES:-/proc/net/tcp*} && exit 0; "
+    # Older pods' bootstrap takes any live PID for its watchdog; [w] keeps this shell from matching itself.
+    'pidfile="${LIUM_RUN_DIR:-/run}/sshd-watchdog.pid"; '
+    'grep -qs -e "--[w]atchdog-loop" "/proc/$(cat "$pidfile" 2>/dev/null)/cmdline" || rm -f "$pidfile"; '
+    # An older bootstrap sends SIGHUP to any live PID in sshd's file, which would end a renter's process.
+    'pidfile="${LIUM_RUN_DIR:-/run}/sshd.pid"; '
+    'grep -qsx sshd "/proc/$(cat "$pidfile" 2>/dev/null)/comm" || rm -f "$pidfile"; '
+    # An older bootstrap cannot replace a lost config. Not while openssh-server installs: it would keep ours.
+    'config="${LIUM_SSHD_CONFIG:-/etc/ssh/sshd_config}"; '
+    'if [ ! -e "$config" ] && [ -x "${LIUM_SSHD_BIN:-/usr/sbin/sshd}" ] && '
+    """! grep -qsxE 'apt|apt-get|dpkg' "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; then """
+    """printf '%s\\n' 'Subsystem sftp internal-sftp' 'AuthenticationMethods publickey' > "$config"; """
+    # UsePAM is off unless set, and without it pam_env gives SSH sessions none of the renter's /etc/environment.
+    """[ ! -f "${LIUM_PAM_SSHD:-/etc/pam.d/sshd}" ] || echo 'UsePAM yes' >> "$config"; fi; """
+    f"exec sh {IN_CONTAINER_SSH_BOOTSTRAP_PATH}"
+)
+
+
+# asyncio itself keeps only a weak reference to a task
+_SSH_REOPENS: set[asyncio.Task] = set()
+
+
+def reopen_closed_ssh_after_result(ctx: Context, connection: contextlib.AsyncExitStack) -> None:
+    """Recover the queued pods once the node's result is out, on the check's own session, closed afterwards."""
+
+    async def reopen() -> None:
+        async with connection:
+            for pod, container_id in ctx.ssh_reopens:
+                await _reopen_closed_ssh(ctx, pod, container_id)
+
+    task = asyncio.create_task(reopen())
+    _SSH_REOPENS.add(task)
+    task.add_done_callback(_SSH_REOPENS.discard)
+
+
+async def _reopen_closed_ssh(ctx: Context, pod: RentedPod, container: str) -> None:
+    """Run the pod's own SSH bootstrap again when its container runs but its SSH port does not answer. Best effort, detached:
+    the script adopts a running sshd and locks against a second run."""
+    if not pod.ssh_port or pod.status != "RUNNING" or task_seconds_left(ctx) <= POD_READ_RESERVE_SECONDS:
+        return
+    with contextlib.suppress(asyncssh.Error, OSError):  # no time left or a dead session: judged later
+        async with asyncio.timeout(max(0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+            rental = rental_of_this_node(ctx)
+            # the address the cycle report dials, so both share one connection
+            host = rental.executor_ip_address if rental else ctx.executor.address
+            probe, _ = await pod_ssh_probe.probe_pod(
+                pod.pod_id, host, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
+            )
+            # docker-proxy, where it answers the port, accepts with nothing listening in the pod: that is no_banner
+            if probe.errno != errno.ECONNREFUSED and probe.result != PodSshResult.NO_BANNER:
+                return
+            result = await ctx.ssh.run(
+                f"/usr/bin/docker exec -d -u 0 {shlex.quote(container)} sh -c {shlex.quote(_REOPEN_SSH_SCRIPT)}",
+                timeout=10,
+            )
+        extra = {**ctx.default_extra, "pod_id": pod.pod_id, "exit_status": result.exit_status}
+        logger.warning(_m("POD_SSH_CLOSED_BOOTSTRAP_RERUN", extra=get_extra_info(extra)))
+
+
 async def _reprobe_split_shortfall(
     ctx: Context, split_short: tuple[int, tuple[int, int]], stale_pods: list[RentedPod]
 ) -> tuple[tuple[int, tuple[int, int]] | None, dict[str, Any]]:
@@ -1698,6 +1768,15 @@ async def _fresh_rental_read(
     return fresh, fresh.model_copy(update={"executors": executors})
 
 
+async def _read_listed_pod_rental(ctx: Context, pod_id: str) -> PodRentalActiveResponse | None:
+    rental = await ctx.services.backend.get_pod_rental_active(pod_id)
+    # a balance stop or an unfinished delete is no close: only a close time is remembered
+    if rental and not rental.active and rental.rental_closed_at and rental.executor_id is not None:
+        # filled in place: every copy of this cycle's context shares the dict
+        ctx.closed_rentals[pod_id] = rental
+    return rental
+
+
 async def _every_listed_pod_stale(
     ctx: Context, rented_pods: list[RentedPod], stale_pod_index: int, closed_pod_ids: set[str]
 ) -> bool:
@@ -1721,7 +1800,7 @@ async def _every_listed_pod_stale(
             return False
         if other_state.running:
             return False
-        rental_active = await ctx.services.backend.get_pod_rental_active(other.pod_id)
+        rental_active = await _read_listed_pod_rental(ctx, other.pod_id)
         if not rental_active or not _rental_ended(rental_active):
             return False
     return True

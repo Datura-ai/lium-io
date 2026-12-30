@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,7 @@ from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .checks.rental_probe import with_the_hold_when_free, with_the_unproven_hold
+from .checks.rented_machine import reopen_closed_ssh_after_result
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
     REASONS_THAT_KEEP_STORED,
@@ -461,13 +463,14 @@ class TaskService:
             progress.host_policy = await self.attestate(miner_info, executor_info, attestation_nonce)
 
             progress.is_opening_ssh_connection = True
-            async with InteractiveShellService(
-                host=executor_info.address,
-                username=executor_info.ssh_username,
-                private_key=private_key,
-                port=executor_info.ssh_port,
-                known_hosts=progress.host_policy.known_hosts,
-            ) as shell:
+            async with contextlib.AsyncExitStack() as connection:
+                shell = await connection.enter_async_context(InteractiveShellService(
+                    host=executor_info.address,
+                    username=executor_info.ssh_username,
+                    private_key=private_key,
+                    port=executor_info.ssh_port,
+                    known_hosts=progress.host_policy.known_hosts,
+                ))
                 progress.is_opening_ssh_connection = False
                 progress.has_reached_the_node = True
 
@@ -498,6 +501,9 @@ class TaskService:
                     ok, events, last_context, base_ctx, miner_info, executor_info, hold_rollout_resets, progress
                 )
                 await finish_pipeline_result(result, ok, events, last_context, checks, progress.host_policy, executor_info)
+                if last_context.ssh_reopens:
+                    # the session goes with it, so the node's result does not wait for a renter's closed SSH
+                    reopen_closed_ssh_after_result(last_context, connection.pop_all())
                 return result
 
         except Exception as e:
