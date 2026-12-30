@@ -319,19 +319,15 @@ async def test_a_slow_disk_is_read_again_after_an_hour_until_it_passes():
 
 
 @pytest.mark.parametrize("nothing", ["", "lium_disk bytes=0 start=0.00 end=150.00 rc=124\n"])
-@pytest.mark.parametrize("mb_per_s, count", [(13, 3), (400, 2)])
-async def test_a_write_that_measured_nothing_is_retried_after_an_hour_only_while_the_last_reading_is_slow(
-    nothing, mb_per_s, count
-):
+async def test_a_write_that_measured_nothing_is_retried_every_hour_until_a_reading_passes(nothing):
     with flags() as clock:
-        ctx, runner, _ = make_ctx(clock, IDLE, write(mb_per_s))
+        ctx, runner, _ = make_ctx(clock, IDLE, write(13))
         await IdleDiskWriteCheck().run(ctx)
-        clock.now += 86400
-        for _ in range(2):
+        for hour in range(1, 75):  # past the three days a reading is kept
+            clock.now += 3600
             runner.answers = [IDLE, nothing]
             await IdleDiskWriteCheck().run(ctx)
-            clock.now += 3600
-    assert writes(runner) == count
+            assert writes(runner) == hour + 1
 
 
 GIB = 1024**3
