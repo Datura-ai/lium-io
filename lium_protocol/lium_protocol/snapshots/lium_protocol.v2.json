@@ -5729,6 +5729,11 @@
           "title": "Executor Id",
           "type": "string"
         },
+        "keep_current_gpus": {
+          "default": false,
+          "title": "Keep Current Gpus",
+          "type": "boolean"
+        },
         "message_type": {
           "$ref": "#/$defs/BackendMessageType",
           "default": "RecheckExecutorRequest"

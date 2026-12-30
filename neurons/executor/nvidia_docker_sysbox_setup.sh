@@ -151,6 +151,15 @@ apt_install() {
     log=$(mktemp)
     if ! apt-get "$@" > "$log" 2>&1; then
         fail "apt-get $* failed:"
+        # one line for the outcome file: the first error and the line above it (a .deb's own script says why there),
+        # else the last line; without the login a private mirror's address can hold
+        LAST_FAIL=$(awk -v action="apt-get $1:" -v failed="$LAST_FAIL" '
+            /^(dpkg: error|E:)/ {error = $0; exit}
+            NF {prev = $0}
+            END {
+                if (error) print action, error (prev != "" ? " | " prev : "")
+                else print failed (prev != "" ? " " prev : "")
+            }' "$log" | sed 's#://[^/@ ]*@#://#g')
         tail -n 20 "$log" | sed 's/^/      /'
         rm -f "$log"
         return 1
@@ -1384,25 +1393,39 @@ daemon_feature_off() {
 
 # The sysbox .deb's config script exits 1 when dockerd runs, daemon.json lacks bip / default-address-pools
 # (matched line by line, so the file must be indented) and any container exists, before its postinst runs.
-# Write the .deb's own subnets ($1 bip, $2 pool base) first, so the provider's containers stay; same overlap
-# rule as its postinst (Docker is restarted in step 5).
+# Write them first, so the provider's containers stay (Docker is restarted in step 5): the .deb's own subnets
+# ($1 bip, $2 pool base), or a free one where the host already has that network. Docker gives its networks
+# 172.18, 172.19, 172.20 … in turn, so a few compose projects are enough to take the .deb's.
+free_docker_subnet() {
+    # $1, or the same address in the highest free 172.x /16. $2: CIDRs whose /16 is taken, one per line
+    local gw subnet
+    gw=$(ip route | awk '/default/ {print $3; exit}')
+    for subnet in "$1" $(seq -f "172.%g.${1#*.*.}" 31 -1 16); do
+        ! grep -q "^${subnet%.*.*}\." <<< "$2" || continue
+        # the first address can leave by the default route while part of the /16 is local (AWS: 172.31.16.0/20)
+        if ip route get "${subnet%/*}" | grep -q "via $gw" && [ -z "$(ip route show root "${subnet%.*.*}.0.0/16")" ]; then
+            echo "$subnet"
+            return 0
+        fi
+    done
+    return 1
+}
+
 seed_sysbox_network_config() {
-    local file gw subnet
+    local file bip pool
     file=$(host_path /etc/docker/daemon.json)
     docker ps -a --format '{{.ID}}' 2>/dev/null | grep -q . || return 0
     [ -n "$1" ] && [ -n "$2" ] || { fail "Could not read sysbox's Docker subnets from its package."; return 1; }
     mkdir -p "$(dirname "$file")"
     [ -s "$file" ] || echo '{}' > "$file"
-    if ! jq -e '(.bip // "") != "" and ((."default-address-pools" // []) | length) > 0' "$file" > /dev/null 2>&1; then
-        gw=$(ip route | awk '/default/ {print $3; exit}')
-        for subnet in "${1%/*}" "${2%/*}"; do
-            if ! ip route get "$subnet" | grep -q "via $gw"; then
-                fail "$subnet overlaps a local network: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
-                return 1
-            fi
-        done
+    bip=$(jq -r '.bip // empty' "$file")
+    pool=$(jq -r '."default-address-pools"[]?.base' "$file")
+    if { [ -z "$bip" ] && ! bip=$(free_docker_subnet "$1" "${pool:-$2}"); } ||
+       { [ -z "$pool" ] && ! pool=$(free_docker_subnet "$2" "$bip"); }; then
+        fail "No free subnet for Docker: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
+        return 1
     fi
-    jq --indent 4 --arg bip "$1" --arg pool "$2" 'if (.bip // "") == "" then .bip = $bip else . end
+    jq --indent 4 --arg bip "${bip:-}" --arg pool "${pool:-}" 'if (.bip // "") == "" then .bip = $bip else . end
         | if ((."default-address-pools" // []) | length) == 0 then ."default-address-pools" = [{"base": $pool, "size": 24}] else . end' \
         "$file" > "$file.tmp" && mv "$file.tmp" "$file" || { fail "Failed to update $file (invalid JSON?)."; return 1; }
     ok "Docker network settings for sysbox are in daemon.json (applied at the Docker restart below)."
@@ -1646,9 +1669,24 @@ check_nvidia_driver() {
         "${fix[@]}"
 }
 
+# another marketplace's host software can leave the toolkit in this mode; the hook reads the file at every container
+# start, so the change needs no Docker restart
+TOOLKIT_CDI_MODE='^([[:space:]]*mode[[:space:]]*=[[:space:]]*)"(jit-)?cdi"'
+
+toolkit_in_cdi_mode() { grep -qE "$TOOLKIT_CDI_MODE" "$(host_path /etc/nvidia-container-runtime/config.toml)" 2>/dev/null; }
+
+set_toolkit_mode_auto() {
+    toolkit_in_cdi_mode && sed -i -E "s/$TOOLKIT_CDI_MODE/\\1\"auto\"/" "$(host_path /etc/nvidia-container-runtime/config.toml)"
+}
+
 check_nvidia_toolkit() {
     local version
     version=$(nvidia-container-cli --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    if [ -n "$version" ] && toolkit_in_cdi_mode; then
+        pf_fix "NVIDIA container toolkit is in CDI mode — it refuses every container started with --gpus." \
+            "$(self_cmd)   # sets the toolkit back to its default, mode = \"auto\""
+        return 1
+    fi
     if [ -n "$version" ]; then
         pf_pass "NVIDIA container toolkit (nvidia-container-cli $version)."
         return 0
@@ -2281,6 +2319,11 @@ fi
 if load_iptables_modules; then
     ok "Loaded the iptables modules (ip_tables iptable_nat iptable_filter) and made them load at boot."
     PREFLIGHT_FIX=$((PREFLIGHT_FIX - 1))
+fi
+
+# before "Already working?": its GPU test starts a container with --gpus
+if set_toolkit_mode_auto; then
+    ok "Set the NVIDIA container toolkit back from CDI mode to mode = \"auto\"."
 fi
 
 # before "Already working?": a host that already runs pods needs it most, and that path exits early

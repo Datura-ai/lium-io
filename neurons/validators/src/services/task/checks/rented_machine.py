@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from core.docker_utils import ContainerDeathDiagnostics, DockerCommand, collect_container_death_diagnostics
 from core.utils import _m, get_extra_info
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedPod
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse, RentedPod
 from protocol.vc_protocol.validator_requests import (
     ContainerState,
     PodContainerState,
@@ -601,7 +601,7 @@ class TenantEnforcementCheck:
                 if maintenance_window is not None:
                     ssh_pub_keys = []
                     continue
-                rental_active = await ctx.services.backend.get_pod_rental_active(pod_id)
+                rental_active = await _read_listed_pod_rental(ctx, pod_id)
                 if rental_active is None:
                     if await _hold_for_unknown_rental_state(ctx, pod_id, record=self.recover_stale_pods):
                         # the backend did not answer, so the renter may have ended the pod since the batch-start
@@ -1698,6 +1698,15 @@ async def _fresh_rental_read(
     return fresh, fresh.model_copy(update={"executors": executors})
 
 
+async def _read_listed_pod_rental(ctx: Context, pod_id: str) -> PodRentalActiveResponse | None:
+    rental = await ctx.services.backend.get_pod_rental_active(pod_id)
+    # a balance stop or an unfinished delete is no close: only a close time is remembered
+    if rental and not rental.active and rental.rental_closed_at and rental.executor_id is not None:
+        # filled in place: every copy of this cycle's context shares the dict
+        ctx.closed_rentals[pod_id] = rental
+    return rental
+
+
 async def _every_listed_pod_stale(
     ctx: Context, rented_pods: list[RentedPod], stale_pod_index: int, closed_pod_ids: set[str]
 ) -> bool:
@@ -1721,7 +1730,7 @@ async def _every_listed_pod_stale(
             return False
         if other_state.running:
             return False
-        rental_active = await ctx.services.backend.get_pod_rental_active(other.pod_id)
+        rental_active = await _read_listed_pod_rental(ctx, other.pod_id)
         if not rental_active or not _rental_ended(rental_active):
             return False
     return True

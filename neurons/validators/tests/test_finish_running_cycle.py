@@ -21,6 +21,7 @@ def _validator(monkeypatch: pytest.MonkeyPatch, cycle_seconds: float, cycles: li
     validator.initiate_services = AsyncMock()
     validator.express_lane = _Lane()
     validator.rented_pod_watch = _Lane()
+    validator.host_report_watcher = _Lane()
 
     async def sync() -> None:
         cycles.append("started")

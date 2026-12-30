@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from clients.backend_client import BackendClient
 from core.utils import _m
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
 from services.container_cleanup import ContainerCleanup
 from services.executor_connectivity.models import DindLogCause
@@ -387,7 +387,7 @@ class Context(BaseModel):
     # that ran in full this cycle and passed. A check says so with updates["idle_check_passed"]=True on its real pass
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
-    # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
+    # Set by GpuFingerprintCheck on a full set of other GPUs (full_set_changed) or on added ones (cards_added): ResultHandler
     # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
     # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
@@ -424,6 +424,8 @@ class Context(BaseModel):
     rented: bool = False
     # the rental snapshot whose listed pods the rented halt judged all closed: a later halt judges only a fresher read
     rentals_judged_closed: RentedExecutorsResponse | None = None
+    # pod id -> the backend's answer, read earlier this cycle, that its rental on a named node ended
+    closed_rentals: dict[str, PodRentalActiveResponse] = Field(default_factory=dict)
     renting_in_progress: bool = False
     ssh_pub_keys: list[str] | None = None
     port_count: int = 0

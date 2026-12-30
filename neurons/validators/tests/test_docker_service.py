@@ -59,12 +59,14 @@ from services.docker_service import (
     rental_volume_is_sparse,
 )
 from services.rental_docker_sdk import (
+    START_COMMAND_WRAPPER_ENTRYPOINT,
     ContainerExecResult,
     ContainerNameTakenOnRetry,
     ContainerRunSpec,
     ContainerStateSnapshot,
     DriverVolumeMount,
     RentalDockerOperationError,
+    RentalDockerSdkClient,
     RentalPodBridgeGone,
     RentalDockerTransportNotReopened,
     VolumeFileMount,
@@ -222,7 +224,7 @@ class _FakeRentalDockerClient:
         self.inspected_images.append(image)
         return image in self.existing_images
 
-    async def image_runs_shell(self, *, image: str) -> bool:
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
         return True
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
@@ -9978,19 +9980,20 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error"),
+    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error", "runs_shell"),
     [
-        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None),
-        ("/root/app/launch.sh", "bash", {}, ("bash",), None),
+        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None, True),
+        ("/root/app/launch.sh", "bash", {}, ("bash",), None, True),
         # CustomOptions.sanitize keeps the first word of a custom entrypoint
-        ("/root/app/launch.sh", "bash -e", {}, ("bash",), None),
-        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None),
-        ("bash /opt/launch.sh", None, {}, None, None),
-        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed")),
+        ("/root/app/launch.sh", "bash -e", {}, ("bash",), None, True),
+        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None, False),
+        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None, True),
+        ("bash /opt/launch.sh", None, {}, None, None, True),
+        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed"), True),
     ],
 )
 async def test_create_container_holds_only_a_start_command_on_the_encrypted_volume(
-    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error
+    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error, runs_shell
 ):
     monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
     _patch_create_container_happy_path(docker_service, monkeypatch)
@@ -9998,6 +10001,7 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
     client = docker_service.rental_docker_client_factory.client
     client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)), side_effect=inspect_error)
+    client.image_runs_shell = AsyncMock(return_value=runs_shell)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
         executor_id=str(uuid4()),
@@ -10042,12 +10046,22 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
         assert result.failure_step == "encrypted_volume_image_inspect"
         return
     run_spec = client.run_specs[-1]
-    assert run_spec.command == tuple(startup_commands.split())
-    if wrapped is None:
-        assert run_spec.entrypoint == entrypoint
-    else:
+    command = tuple(startup_commands.split())
+    if environment:  # `sh` would drop the variable: neither the keep-alive wrapper nor the wait
+        assert (run_spec.entrypoint, run_spec.command) == (entrypoint, command)
+    elif not runs_shell:  # the wait without the keep-alive wrapper
         assert run_spec.entrypoint[:2] == ("sh", "-c")
-        assert run_spec.entrypoint[3:] == ("sh", *wrapped)
+        assert "-ge 90" in run_spec.entrypoint[2]
+        assert (run_spec.entrypoint[3:], run_spec.command) == (("sh", *wrapped), command)
+    else:
+        assert run_spec.entrypoint == START_COMMAND_WRAPPER_ENTRYPOINT
+        if wrapped is None:
+            assert run_spec.command == ("/entry.sh", *command)
+        else:
+            # inside the wrapper, which clears the last run's exit code before the wait
+            assert run_spec.command[:2] == ("sh", "-c")
+            assert "-ge" not in run_spec.command[2]  # no limit: the wrapper runs the command only once
+            assert run_spec.command[3:] == ("sh", *wrapped, *command)
 
 
 @pytest.mark.asyncio
@@ -14429,6 +14443,58 @@ async def test_a_delete_during_the_flatten_retry_rm_stops_the_create_before_the_
     with pytest.raises(docker_service_module._CreateCancelledByDelete):
         await _create_with_flatten(docker_service, client, flatten, before_retry=cancelled)
     assert client.events == ["run sglang", "rm pod_x"]  # no run from the flattened copy
+
+
+@pytest.mark.asyncio
+async def test_a_many_layer_sysbox_image_is_wrapped_on_its_one_layer_copy(docker_service, monkeypatch):
+    # review lio#3081: the shell probe of such an image dies on the mount error the create meets, so the copy is asked
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
+    monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
+    monkeypatch.setattr(docker_service_module, "_flatten_reserved_bytes", Mock(return_value=0))
+    image, digest = "daturaai/dlph:test", "3081" * 16
+    flat_image = f"lium-flattened:{digest}"
+    monkeypatch.setattr(docker_service, "_flatten_rental_image", AsyncMock(return_value=flat_image))
+
+    def start(name):
+        if name == image:
+            raise RuntimeError(_SYSBOX_MANY_LAYERS_ERR)
+
+    api_client = Mock()
+    api_client.inspect_image.side_effect = lambda name: {"Id": f"sha256:{digest if name == image else 'copy-3081'}"}
+    api_client.info.return_value = {"InitCommit": {"ID": "de40ad0"}}
+    api_client.containers.return_value = []
+    api_client.create_container.side_effect = lambda **kwargs: {"Id": kwargs["image"]}
+    api_client.start.side_effect = start
+    api_client.wait.return_value = {"StatusCode": 0}
+    client = docker_service.rental_docker_client_factory.client
+    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)))
+    client.image_runs_shell = RentalDockerSdkClient(api_client).image_runs_shell
+    run_specs = []
+
+    async def run_container(spec):
+        run_specs.append(spec)
+        start(spec.image)
+
+    client.run_container = run_container
+    payload = _cvm_socket_payload().model_copy(
+        update={
+            "is_sysbox": True,
+            "enable_volume_encryption": True,
+            "custom_options": CustomOptions(startup_commands="bash /root/app/launch.sh"),
+        }
+    )
+    await _create(docker_service, payload, tdx_quote=None)
+
+    assert [(spec.image, spec.init) for spec in run_specs] == [(image, False), (flat_image, True)]
+    assert run_specs[1].entrypoint == START_COMMAND_WRAPPER_ENTRYPOINT
+    assert "-ge" not in run_specs[1].command[2]  # waits for the encrypted volume inside the wrapper, without a limit
+    assert run_specs[1].command[3:] == ("sh", "/entry.sh", "bash", "/root/app/launch.sh")
+    # the copy's answer is its source's too: the next create starts no probe
+    probes = api_client.create_container.call_count
+    assert await client.image_runs_shell(image=image, runtime="sysbox-runc") is True
+    assert api_client.create_container.call_count == probes == 2
 
 
 _GIB = 1024**3
