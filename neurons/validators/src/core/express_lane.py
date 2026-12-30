@@ -269,7 +269,8 @@ class ExpressLane:
         # when a node of an earlier one is missing (monotonic).
         self._listed: set[tuple[str, str]] | None = None
         self._missing_since: dict[tuple[str, str], float] = {}
-        # this validator's nodes of the last tick's snapshot, self-hosted miners' ones included
+        # this validator's nodes of the last tick's snapshot, self-hosted miners' ones included; an executor id two
+        # miners list is left out, because the id alone does not tell whose node it is
         self._listed_nodes: dict[str, NodeOfMiner] = {}
         # executor id of a host whose reports resumed -> job_batch_id of the wave its check was requested in
         self._returned_hosts: dict[str, str | None] = {}
@@ -332,12 +333,14 @@ class ExpressLane:
             return 0
         await self._release_removed_nodes(snapshot)
         snapshot = self._with_self_hosted(snapshot)
-        self._listed_nodes = {
-            executor.id: NodeOfMiner.of(miner_hotkey, executor.id)
+        nodes = [
+            NodeOfMiner.of(miner_hotkey, executor.id)
             for miner_hotkey, executors in snapshot.items()
             for executor in executors
             if executor.validator_hotkey == self._hotkey()
-        }
+        ]
+        miners_per_executor = Counter(node.executor_id for node in nodes)
+        self._listed_nodes = {node.executor_id: node for node in nodes if miners_per_executor[node.executor_id] == 1}
 
         validated = await self.redis_service.get_validated_executors()
         self._record_new_nodes(snapshot, validated)
@@ -568,6 +571,17 @@ class ExpressLane:
                     continue
                 present.add(executor.id)
                 pending = self._pending.get(executor.id) or self._recheck_pending.get(executor.id)
+                if (
+                    pending is not None
+                    and pending.is_returned_host
+                    and executor.id in rechecks
+                    and not node_locks.is_held(executor.id)
+                ):
+                    # somebody asked for the check too: the request gets its whole budget and no inherited wait
+                    self._pending.pop(executor.id, None)
+                    self._recheck_pending.pop(executor.id, None)
+                    self._recheck_runs.pop(executor.id, None)
+                    pending = None
                 if pending is None:
                     pending = _Pending(
                         executor=executor,
@@ -684,7 +698,9 @@ class ExpressLane:
             if node_locks.is_held(pending.executor.id):
                 # The wave took it during the awaits above; asked again once the wave's check of it ends.
                 continue
-            if pending.is_returned_host and self._is_returned_host_check_void(pending, rented_data):
+            if pending.is_returned_host and (
+                pending.miner_hotkey not in miners or self._is_returned_host_check_void(pending, rented_data)
+            ):
                 await self._end_recheck(pending)  # no Redis for a returned host, so nothing runs in between
                 continue
             is_validated_recheck = pending.requested and not pending.is_first_pass

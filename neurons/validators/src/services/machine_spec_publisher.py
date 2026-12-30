@@ -173,9 +173,12 @@ class MachineSpecPublisher:
             )
         )
 
-    def note_cycle_results(self, publication: dict[str, list[JobResult]], withheld_executor_ids: set[str]) -> None:
+    def note_cycle_results(
+        self, job_batch_id: str, publication: dict[str, list[JobResult]], withheld_executor_ids: set[str]
+    ) -> None:
         # the whole set anew: a node without a result is not passing, one with a withheld result keeps the benefit of the doubt
         passing_executor_ids = set(withheld_executor_ids)
+        executor_ids_with_result: set[str] = set()
         for miner_hotkey, results in publication.items():
             for result in results:
                 node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
@@ -187,8 +190,15 @@ class MachineSpecPublisher:
                     if is_older_than_express_check
                     else result.score > 0 or result.job_score > 0
                 )
+                executor_ids_with_result.add(node.executor_id)
                 if passed:
                     passing_executor_ids.add(node.executor_id)
+        # an express pass that came after the wave was collected has no row in the cycle
+        passing_executor_ids |= {
+            executor_id
+            for executor_id, batch in self.express_published.items()
+            if batch == job_batch_id and executor_id not in executor_ids_with_result
+        }
         self.passing_executor_ids = passing_executor_ids
 
     async def publish_machine_specs(

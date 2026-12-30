@@ -104,15 +104,20 @@ class ReturnedHostRecheck:
         return RecheckDecision.REQUESTED
 
     async def _is_ready_by_report(self, node: NodeOfMiner) -> bool:
-        # Docker answers, both disks are writable and the cards are those of the last accepted check
-        report = await self.telemetry_registry.get_latest_report(UUID(node.executor_id))
+        # the node's last report against its last accepted check
+        try:
+            report = await self.telemetry_registry.get_latest_report(UUID(node.executor_id))
+            last_accepted_check = await self.redis_service.get_verified_job_info(node.miner_hotkey, node.executor_id)
+        except Exception as exc:
+            # one unreadable host must not cost the other returned hosts their checks
+            log.error("Host report not read", executor_uuid=node.executor_id, error=repr(exc))
+            return False
         if report is None:
             return False
         observation = report.observation
         disks = (observation.root_disk, observation.docker_disk)
         if not observation.docker_info_ok or any(disk is None or disk.read_only for disk in disks):
             return False
-        if observation.gpu is None or not observation.gpu.devices:
+        if observation.gpu is None or observation.gpu.incomplete or not observation.gpu.devices:
             return False
-        last_accepted_check = await self.redis_service.get_verified_job_info(node.miner_hotkey, node.executor_id)
         return {gpu_uuid_key(gpu.uuid) for gpu in observation.gpu.devices} == set(anchor_uuids(last_accepted_check))

@@ -147,6 +147,66 @@ async def test_a_providers_request_made_during_the_check_stays_and_gets_its_own_
 
 
 @pytest.mark.asyncio
+async def test_a_providers_request_after_a_failed_run_starts_at_once_with_both_its_runs(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    await harness.let_hosts_return(node)
+    await harness.tick_and_settle()  # fails; the repeat would wait
+
+    await harness.redis_service.request_executor_recheck(node)
+
+    assert await harness.tick_and_settle() == 1
+    assert await harness.redis_service.get_executor_recheck_requests() == {node}
+    harness.let_the_retry_wait_pass(node)
+    assert await harness.tick_and_settle() == 1
+    assert await harness.redis_service.get_executor_recheck_requests() == set()
+
+
+@pytest.mark.asyncio
+async def test_a_providers_request_for_a_returned_host_still_queued_as_new_runs(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of()
+    harness.add_node(node)
+    harness.lane.subtensor_client.get_miners.return_value = []
+    await harness.tick_and_settle()  # queued as a new node, its miner does not serve yet
+    harness.lane._pending[node].not_before = 0.0
+    harness.known_nodes = (node,)
+    await harness.let_hosts_return(node)  # by now a cycle has validated it
+    harness.lane.backend_client.get_all_rented_executors.return_value = None
+    await harness.tick_and_settle()  # chosen as a returned host, not launched
+    harness.lane.backend_client.get_all_rented_executors.return_value = NOTHING_RENTED
+    harness.lane.subtensor_client.get_miners.return_value = [_Neuron("miner-a")]
+
+    await harness.redis_service.request_executor_recheck(node)
+
+    assert await harness.tick_and_settle() == 1
+    assert set(harness.lane._pending) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_returned_host_whose_miner_does_not_serve_is_left_to_the_wave(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    harness.lane.subtensor_client.get_miners.return_value = []
+    await harness.let_hosts_return(node)
+
+    assert await harness.tick_and_settle() == 0
+
+    assert not harness.is_request_open(node)
+
+
+@pytest.mark.asyncio
+async def test_an_executor_id_two_miners_list_is_nobodys_node(lane_of) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)
+    harness.portal_api.get_all_executors.return_value["miner-b"] = [_portal_executor(node, LONG_AGO_SECONDS)]
+
+    await harness.tick_and_settle()
+
+    assert harness.lane.find_listed_node(node) is None
+
+
+@pytest.mark.asyncio
 async def test_a_run_for_a_providers_request_ends_the_returned_hosts_request_too(lane_of) -> None:
     node = str(uuid4())
     harness = lane_of(node)
@@ -363,10 +423,10 @@ async def test_each_published_cycle_replaces_the_passing_nodes(lane_of) -> None:
     passed, failed, withheld, gone = (str(uuid4()) for _ in range(4))
     publisher = lane_of().miner_service.spec_publisher
     publisher.passing_executor_ids = None
-    publisher.note_cycle_results({"miner-a": [_checked(gone, True, 1)]}, set())
+    publisher.note_cycle_results("batch", {"miner-a": [_checked(gone, True, 1)]}, set())
     assert publisher.passing_executor_ids == {gone}
 
-    publisher.note_cycle_results({"miner-a": [_checked(passed, True, 2), _checked(failed, False, 3)]}, {withheld})
+    publisher.note_cycle_results("batch", {"miner-a": [_checked(passed, True, 2), _checked(failed, False, 3)]}, {withheld})
 
     assert publisher.passing_executor_ids == {passed, withheld}
 
@@ -397,7 +457,7 @@ async def test_an_express_result_that_lands_while_the_cycle_is_published_outlive
     publisher = harness.miner_service.spec_publisher
     await _publish_express(harness, _checked(node, passed, run_id=8))
 
-    publisher.note_cycle_results({"miner-a": [_checked(node, not passed, run_id=7)]}, set())
+    publisher.note_cycle_results("batch", {"miner-a": [_checked(node, not passed, run_id=7)]}, set())
 
     assert publisher.passing_executor_ids == ({node} if passed else set())
 
@@ -409,6 +469,21 @@ async def test_a_cycles_newer_failure_beats_an_earlier_express_pass(lane_of) -> 
     publisher = harness.miner_service.spec_publisher
     await _publish_express(harness, _checked(node, True, run_id=8))
 
-    publisher.note_cycle_results({"miner-a": [_checked(node, False, run_id=9)]}, set())
+    publisher.note_cycle_results("batch", {"miner-a": [_checked(node, False, run_id=9)]}, set())
 
     assert publisher.passing_executor_ids == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("express_batch,is_passing", [("batch", True), ("earlier batch", False)])
+async def test_an_express_pass_the_cycle_has_no_row_for_counts_only_in_that_cycle(
+    lane_of, express_batch: str, is_passing: bool
+) -> None:
+    node = str(uuid4())
+    harness = lane_of()
+    publisher = harness.miner_service.spec_publisher
+    await _publish_express(harness, _checked(node, True, run_id=8).model_copy(update={"job_batch_id": express_batch}))
+
+    publisher.note_cycle_results("batch", {}, set())
+
+    assert publisher.passing_executor_ids == ({node} if is_passing else set())

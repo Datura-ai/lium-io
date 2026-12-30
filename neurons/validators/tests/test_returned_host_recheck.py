@@ -45,14 +45,15 @@ NOTHING_RENTED = RentedExecutorsResponse(executors={})
 DISK = {"free_bytes": 1, "free_inodes": 1, "read_only": False}
 
 
+READY_GPU = {"count": 1, "incomplete": False, "devices": [{"uuid": CARD} | dict.fromkeys(
+    ("vram_total_mib", "vram_used_mib", "utilization_pct", "temperature_c", "power_mw", "power_limit_w")
+    + ("clock_mhz", "clocks_event_reasons")
+)]}
+
+
 def ready_report(**changes: object) -> Report:
     base = json.loads(report(0))
-    card = dict.fromkeys(
-        ("vram_total_mib", "vram_used_mib", "utilization_pct", "temperature_c", "power_mw", "power_limit_w")
-        + ("clock_mhz", "clocks_event_reasons")
-    )
-    gpu = {"count": 1, "incomplete": False, "devices": [{"uuid": CARD, **card}]}
-    ready = {"docker_info_ok": True, "root_disk": DISK, "docker_disk": DISK, "gpu": gpu}
+    ready = {"docker_info_ok": True, "root_disk": DISK, "docker_disk": DISK, "gpu": READY_GPU}
     base["observation"] = base["observation"] | ready | changes
     return Report.model_validate_json(json.dumps(base))
 
@@ -171,8 +172,9 @@ async def test_a_host_that_needs_no_check_is_skipped_with_its_reason(logged_deci
         {"docker_disk": None},
         {"gpu": None},
         {"gpu": {"count": 0, "incomplete": False, "devices": []}},
+        {"gpu": READY_GPU | {"count": 2, "incomplete": True}},
     ],
-    ids=["docker-down", "root-read-only", "docker-disk-read-only", "disk-unreadable", "no-gpu-reading", "no-cards"],
+    ids=["docker-down", "root-read-only", "docker-disk-read-only", "disk-unreadable", "no-gpu-reading", "no-cards", "a-card-unread"],
 )
 async def test_a_host_that_reports_a_fault_is_left_to_the_wave(logged_decisions, observed: dict) -> None:
     rule = _Rule()
@@ -219,6 +221,18 @@ async def test_a_mass_return_costs_one_read_of_the_rentals() -> None:
 
 
 @pytest.mark.asyncio
+async def test_one_unreadable_report_does_not_cost_the_other_hosts_their_checks(logged_decisions) -> None:
+    rule = _Rule()
+    hosts = [str(uuid4()) for _ in range(3)]
+    rule.telemetry_registry.get_latest_report.side_effect = [ready_report(), ConnectionError("redis"), ready_report()]
+
+    await rule.handle([resumed_after(300, host) for host in hosts])
+
+    assert rule.requested() == [hosts[0], hosts[2]]
+    assert (hosts[1], RecheckDecision.NOT_READY) in logged_decisions()
+
+
+@pytest.mark.asyncio
 async def test_the_rentals_are_not_read_when_no_host_needs_a_check() -> None:
     rule = _Rule()
 
@@ -260,7 +274,7 @@ async def test_a_published_cycle_tells_which_nodes_passed(
     await _run_sync_with_jobs(validator_with_mocks, [miner], {"miner": [checked]})
 
     publisher.note_cycle_results.assert_called_once()
-    publication, withheld_executor_ids = publisher.note_cycle_results.call_args.args
+    _, publication, withheld_executor_ids = publisher.note_cycle_results.call_args.args
     assert [result.executor_info.uuid for result in publication["miner"]] == [NODE]
     assert withheld_executor_ids == set()
 

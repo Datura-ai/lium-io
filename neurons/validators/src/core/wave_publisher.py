@@ -83,7 +83,9 @@ class WavePublisher:
         await self.publish_withheld_pod_states(settled.withheld_results)
 
         self.spec_publisher.note_cycle_results(
-            publication, {str(withheld.result.executor_info.uuid).lower() for withheld in settled.withheld_results}
+            job_batch_id,
+            publication,
+            {str(withheld.result.executor_info.uuid).lower() for withheld in settled.withheld_results},
         )
 
         # DAH-3405: a withheld executor was handled by this cycle too — the express
