@@ -464,8 +464,8 @@ LEGACY_S3FS_PLUGIN_ALIAS = "s3fs"
 
 
 def _start_command_to_wrap(payload, custom_options, image_default_command) -> tuple[str, ...]:
-    """DAH-7429: a customer pod's start command runs under the keep-alive wrapper; sysbox keeps its own init."""
-    if payload.is_sysbox or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+    """DAH-7429: a customer pod's start command runs under the keep-alive wrapper."""
+    if payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
         return ()
     if not sh_holds_env_names(custom_options.environment or {}):
         return ()
@@ -4946,23 +4946,29 @@ def _gocryptfs_mount_listed(plaintext_path: str, mounts_file: str = "/proc/mount
     )
 
 
-def _start_after_mount(plaintext_path: str, start: str, mounts_file: str = "/proc/mounts") -> tuple[str, ...]:
+def _start_after_mount(
+    plaintext_path: str, start: str, mounts_file: str = "/proc/mounts", bounded: bool = True
+) -> tuple[str, ...]:
     """Entrypoint prefix for a start command stored on the pod's encrypted volume, () when ``start`` names no file there.
 
     The volume is mounted after the container starts. Without the wait such a command exits first, and the mount
     then meets a container Docker restarted. A named path the image itself has starts at once: the mount hides it.
-    Bounded, so a restart nobody remounts still runs its command.
+    Bounded, so a restart nobody remounts still runs its command and Docker starts it again when it ends. Not under the
+    keep-alive wrapper, which runs it once: a mount after the bound (a host reboot) would find a command that ended.
     """
     named = set(re.findall(rf"(?<![\w./-]){re.escape(plaintext_path.rstrip('/'))}/[\w./+@-]*\w", start))
     if not named:
         return ()
     in_image = " || ".join(f"[ -e {shlex.quote(path)} ]" for path in sorted(named))
+    limit = f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]" if bounded else ""
     return (
         "sh",
         "-c",
         f"i=0; until {in_image} || {_gocryptfs_mount_listed(plaintext_path, mounts_file)} "
-        # whole seconds: some images' sleep refuses 0.2
-        f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]; do i=$((i + 1)); sleep 1; done; "
+        # whole seconds: some images' sleep refuses 0.2. No `sleep` in the image: a timed read of a pipe that stays silent,
+        # not a busy loop. shortcut: dash has no timed read and spins until the mount; no known image has dash and no `sleep`
+        f"{limit}; do i=$((i + 1)); sleep 1 || sh -c 'echo $$; kill -STOP $$' | "
+        "{ read p; read -t 1 x; kill -KILL $p; }; done 2>/dev/null; "
         # the working directory may be on the volume: enter it again, now mounted
         'cd "$PWD"; exec "$@"',
         "sh",
@@ -5499,6 +5505,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        wrap_on_flat_image: Callable[[ContainerRunSpec], Awaitable[ContainerRunSpec]] | None = None,
         without_model: tuple[ContainerRunSpec, int | None] | None = None,
         pod_id: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
@@ -5528,6 +5535,7 @@ class DockerService:
                     flatten_reserved_bytes=flatten_reserved_bytes,
                     before_flatten_retry=before_flatten_retry,
                     flatten_beside_other_create=flatten_beside_other_create,
+                    wrap_on_flat_image=wrap_on_flat_image,
                     without_model=without_model,
                     flatten_lease=flatten_lease,
                     pod_id=pod_id,
@@ -5702,6 +5710,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        wrap_on_flat_image: Callable[[ContainerRunSpec], Awaitable[ContainerRunSpec]] | None = None,
         without_model: tuple[ContainerRunSpec, int | None] | None = None,
         flatten_lease: list[str],
         pod_id: str | None = None,
@@ -5893,10 +5902,12 @@ class DockerService:
                         await before_flatten_retry()
                     if flat_image is not None:
                         await clear_failed_container(exc, "FLATTEN_RETRY_RM_FAILED")
+                        run_spec = dataclasses.replace(run_spec, image=flat_image)
+                        if wrap_on_flat_image is not None:
+                            run_spec = await wrap_on_flat_image(run_spec)
                         if before_flatten_retry is not None:
                             # a delete can land during the awaited rm: check again right before the run
                             await before_flatten_retry()
-                        run_spec = dataclasses.replace(run_spec, image=flat_image)
                         attempt += 1
                         continue
 
@@ -6373,8 +6384,8 @@ class DockerService:
         devices = tuple(device_mounts)
 
         custom_command = build_container_command_argv(custom_options.startup_commands)
-        # DAH-7429: a customer pod outlives its start command (sysbox keeps its own init as PID 1). The wrapper is a
-        # shell script: an image with no `sh` on its PATH runs its own command, as before
+        # DAH-7429: a customer pod outlives its start command. The wrapper is a shell script: an image with no `sh` on
+        # its PATH runs its own command, as before
         start_argv = _start_command_to_wrap(payload, custom_options, image_default_command) if image_runs_shell else ()
         if start_argv:
             environment.update(START_COMMAND_WRAPPER_ENVIRONMENT)
@@ -15010,6 +15021,28 @@ class DockerService:
                         cached_model = ()
                     elif limit_gb < ordered_gb:
                         limit_without_model_gb, effective_storage_limit_gb = ordered_gb, limit_gb
+                start_argv = _start_command_to_wrap(payload, custom_options, image_default_command)
+                pod_runtime = "sysbox-runc" if payload.is_sysbox else None
+
+                async def wrap_on_flat_image(spec: ContainerRunSpec) -> ContainerRunSpec:
+                    """Sysbox cannot start the shell probe of a many-layer image either: the one-layer copy is asked."""
+                    if spec.init or not start_argv or not await docker_client.image_runs_shell(
+                        image=spec.image, runtime=pod_runtime
+                    ):
+                        return spec
+                    wait = (
+                        _start_after_mount(local_volume_path, " ".join(start_argv), bounded=False)
+                        if use_encrypted_volume
+                        else ()
+                    )
+                    return dataclasses.replace(
+                        spec,
+                        entrypoint=START_COMMAND_WRAPPER_ENTRYPOINT,
+                        command=(*wait, *start_argv),
+                        init=True,
+                        environment={**spec.environment, **START_COMMAND_WRAPPER_ENVIRONMENT},
+                    )
+
                 # host_pid_max was read and validated fail-closed before any host side-effect above
                 # (review finding on PR #1531); here it only sizes the container's pids.max.
                 build_run_spec = partial(
@@ -15030,9 +15063,10 @@ class DockerService:
                     quote_socket=quote_socket,
                     image_command_fallback=image_command_fallback,
                     image_default_command=image_default_command,
+                    # starts a container only for an image this process has no answer for yet (log "Shell probe took")
                     image_runs_shell=(
-                        bool(_start_command_to_wrap(payload, custom_options, image_default_command))
-                        and await docker_client.image_runs_shell(image=payload.docker_image)
+                        bool(start_argv)
+                        and await docker_client.image_runs_shell(image=payload.docker_image, runtime=pod_runtime)
                     ),
                     docker_data_volume_driver=local_volume_driver,
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
@@ -15054,7 +15088,11 @@ class DockerService:
                 # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
                 if use_encrypted_volume and sh_holds_env_names(run_spec.environment):
                     start = " ".join((run_spec.entrypoint or "", *run_spec.command))
-                    if wait := _start_after_mount(local_volume_path, start):
+                    wait = _start_after_mount(local_volume_path, start, bounded=not run_spec.init)
+                    if wait and run_spec.init:
+                        # inside the keep-alive wrapper, which clears the last run's exit code before the wait
+                        run_spec.command = (*wait, *run_spec.command)
+                    elif wait:
                         current_step = "encrypted_volume_image_inspect"
                         entrypoint = tuple(shlex.split(run_spec.entrypoint)) if run_spec.entrypoint else (
                             await docker_client.image_default_command(image=payload.docker_image)
@@ -15161,6 +15199,7 @@ class DockerService:
                                 ssh_client, payload, default_extra, settle_early_probes
                             ),
                             flatten_beside_other_create=lambda: customer_creates.others_running(payload),
+                            wrap_on_flat_image=wrap_on_flat_image,
                             without_model=limit_without_model_gb and (
                                 build_run_spec(effective_storage_limit_gb=limit_without_model_gb),
                                 _flatten_reserved_bytes(
