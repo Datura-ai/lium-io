@@ -320,6 +320,16 @@ def test_the_host_reserve_is_max_8_gib_or_10_percent_of_host_ram():
     assert DockerService._rental_memory_gb(0, 16 * 1024 * 1024) == 16 - 8
 
 
+def test_the_host_reserve_is_at_most_128_gib():
+    # 10 % of a 4,012 GiB host would keep back 401 GiB
+    host_kib = 4012 * 1024 * 1024
+    assert DockerService._rental_memory_gb(0, host_kib) == 4012 - 128
+    assert DockerService._rental_memory_gb(0, host_kib, 0.5) == (4012 - 128) // 2
+    # the same limit on either side of the size where 10 % is 128 GiB
+    assert DockerService._rental_memory_gb(0, 1280 * 1024 * 1024) == 1280 - 128
+    assert DockerService._rental_memory_gb(0, 1290 * 1024 * 1024) == 1290 - 128
+
+
 def test_a_rental_with_a_memory_limit_keeps_the_backend_value():
     assert DockerService._rental_memory_gb(8, 64 * 1024 * 1024) == 8
     # unreadable host RAM keeps the backend's limit, as before

@@ -714,6 +714,25 @@ async def test_customer_create_relists_after_any_other_removal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pod_limit, created", [(5, True), (0.1, False)])
+async def test_an_ended_pod_gets_its_own_longer_removal_limit(svc_fixture, monkeypatch, pod_limit, created):
+    """DAH-9183: a Spot pod's processes can take over a minute to exit after a Secure renter took the node."""
+    monkeypatch.setattr(ds_module, "_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(ds_module, "_ENDED_POD_REMOVAL_TIMEOUT_SECONDS", pod_limit)
+    svc = svc_fixture
+    ssh_client = _wire_customer_create_over_the_host(
+        svc, monkeypatch, probe=_probe_with_containers("pod_x"), docker_rm_seconds=0.4
+    )
+
+    result = await _run_create_container(svc, _deploy_payload())
+
+    assert [cmd for cmd in _cmds(ssh_client) if "/usr/bin/docker rm -fv" in cmd]
+    assert (type(result).__name__ == "ContainerCreated") is created, getattr(result, "msg", "")
+    if not created:
+        assert result.failure_step == "container_cleanup"
+
+
+@pytest.mark.asyncio
 async def test_customer_create_whose_filler_removal_times_out_fails_at_its_own_step(
     svc_fixture, monkeypatch
 ):

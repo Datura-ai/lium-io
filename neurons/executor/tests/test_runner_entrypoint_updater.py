@@ -54,14 +54,16 @@ DOCKER_STUB = textwrap.dedent(
     """
 )
 
+# the log-follow loop never ends; a `sleep` that fails ends the script after one round
+SLEEP_STUB = "#!/bin/sh\nexit 7\n"
+
 
 def run(tmp_path, script, **env):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(DOCKER_STUB)
     (bin_dir / "docker").chmod(0o755)
-    # the log-follow loop never ends; a `sleep` that fails ends the script after one round
-    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 7\n")
+    (bin_dir / "sleep").write_text(SLEEP_STUB)
     (bin_dir / "sleep").chmod(0o755)
     for tool in ("sh", "tail", "timeout", "sed", "head", "tr"):
         os.symlink(shutil.which(tool), bin_dir / tool)

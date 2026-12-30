@@ -318,7 +318,7 @@ MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: a node 
 NVIDIA_DRIVER_BRANCH_FLOORS="580.178.04 595.91.07 610.57.04 615.71.09"   # validators' NVIDIA_DRIVER_BRANCH_FLOORS (ascending)
 MIN_DISK_TO_VRAM_RATE="1.5"     # validators' MIN_DISK_TO_VRAM_RATE (rental_price.py): idle pay needs total disk >= 1.5x total VRAM
 MIN_FREE_STORAGE_GB=100         # VerifyX storage challenge: "Insufficient storage: N GB allocated, 100 GB required"
-NODE_IMAGES_GB=40               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
+NODE_IMAGES_GB=30               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
 PREFLIGHT_PASS=0 PREFLIGHT_FIX=0 PREFLIGHT_SKIP=0
 
 pf_pass() { PREFLIGHT_PASS=$((PREFLIGHT_PASS + 1)); echo -e "  ${G}PASS${N} $1"; }
@@ -1613,33 +1613,62 @@ allow_sysboxfs_in_fusermount3_apparmor() {
 
 nvidia_driver_package() {
     # Blackwell (RTX 50xx, RTX PRO 6000 Blackwell, B200, B300) runs only the open kernel module, and a host already on
-    # the open module would otherwise be switched to the closed one by the FIX command
+    # the open module would otherwise be switched to the closed one by the FIX command. Its PCI ids start at 2900, here
+    # without any driver; by name lspci misses them, the lists of Ubuntu 22.04 and 24.04 are older than Blackwell.
+    # Display classes only (0300, 0302): an older card's audio function can have an id above 2900
     if grep -q "Open Kernel Module" "$(host_path /proc/driver/nvidia/version)" 2>/dev/null \
-        || nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -Eq 'RTX 50[0-9]{2}|Blackwell|B200|B300' \
-        || lspci 2>/dev/null | grep -i nvidia | grep -Eq 'GB[12][0-9]{2}|RTX 50[0-9]{2}|Blackwell|B200|B300'; then
-        # lspci names the chip (GB100, GB202, ...) even before any driver is installed
+        || awk 'FNR == 1 {gpu = 0} /^PCI_CLASS=30[02]/ {gpu = 1} gpu && /^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])/ {found = 1} END {exit !found}' \
+            "$(host_path /sys/bus/pci/devices)"/*/uevent 2>/dev/null; then
         echo nvidia-driver-580-server-open
     else
         echo nvidia-driver-580-server
     fi
 }
 
+apt_candidate() {
+    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
+    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
+    LC_ALL=C apt-cache policy "$1" 2>/dev/null \
+        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }'
+}
+
+secure_boot_on() { mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled"; }
+
+signed_driver_packages() {
+    # $1 a driver package. Ubuntu ships the same driver as signed modules, one package per kernel flavour: the names to
+    # install instead of the module DKMS builds here. Empty when the installed kernels have none.
+    local kernel releases modules=""
+    # a saved GRUB entry can boot any installed kernel, and it may have no metapackage
+    releases=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
+        | awk '$1 ~ /^.i$/ && $2 ~ /^linux-image-(unsigned-)?[0-9]/ { sub(/^linux-image-(unsigned-)?/, "", $2); print $2 }')
+    for kernel in $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
+        | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }') $releases; do
+        kernel=${1/nvidia-driver/linux-modules-nvidia}-$kernel
+        # the fix removes DKMS, so each of these needs signed modules
+        [ -n "$(apt_candidate "$kernel")" ] || return 0
+        modules="$modules$kernel "
+    done
+    [ -z "$modules" ] || echo "$modules$1 ${1/driver/dkms}-"
+}
+
 driver_fix_lines() {
     # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
     # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
-    local required=$1 branch=${1%%.*} pkg candidate fabric=""
+    local required=$1 branch=${1%%.*} pkg candidate fabric="" signed=""
     pkg=$(nvidia_driver_package)
     pkg=${pkg/580/$branch}
-    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
-    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
-    candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
-        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
+    candidate=$(apt_candidate "$pkg")
     # NVSwitch servers (HGX, DGX): CUDA works only while Fabric Manager has the driver's exact version
     command -v nv-fabricmanager &>/dev/null && fabric=1
     if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
-        echo "sudo apt-get install -y $pkg${fabric:+ nvidia-fabricmanager-$branch} && sudo reboot   # stop rentals first; apt installs $candidate"
+        # the kernel refuses a module DKMS built here ("Key was rejected by service"): a reboot never loads it
+        if secure_boot_on; then signed=$(signed_driver_packages "$pkg"); fi
+        echo "sudo apt-get install -y ${signed:-$pkg}${fabric:+ nvidia-fabricmanager-$branch} && sudo reboot   # stop rentals first; apt installs $candidate"
     else
         echo "Install NVIDIA's $branch-branch driver $required or later${fabric:+, and Fabric Manager in the same version,} from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+    fi
+    if [ -z "$signed" ] && secure_boot_on; then
+        echo "Secure Boot is on and can refuse this driver: turn it off in the BIOS/UEFI setup during that reboot."
     fi
     echo "After the reboot: $(self_cmd --check)"
 }
@@ -1655,6 +1684,11 @@ check_nvidia_driver() {
     # dotted number counts as a version
     driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
     if ! echo "$driver" | grep -Eq '^[0-9]+(\.[0-9]+)+$' || ! ls "$(host_path /proc/driver/nvidia)" &>/dev/null; then
+        if secure_boot_on; then
+            mapfile -t fix < <(driver_fix_lines "$(driver_required_version 0)")
+            pf_fix "NVIDIA driver is installed but not loaded: Secure Boot is on and refuses a driver built on this machine." "${fix[@]}"
+            return 1
+        fi
         pf_fix "NVIDIA driver is installed but not loaded (nvidia-smi: ${driver:-no output}; /proc/driver/nvidia $(ls "$(host_path /proc/driver/nvidia)" &>/dev/null && echo present || echo missing))." \
             "sudo reboot   # then check 'nvidia-smi'; if it still fails: sudo dkms autoinstall && sudo reboot"
         return 1
@@ -1776,11 +1810,37 @@ check_data_root_loop_dio() {
         "Keep it across reboots: https://github.com/Datura-ai/lium-io/blob/main/neurons/executor/README.md#docker-data-root-on-a-loop-image, or move the data-root to a real disk."
 }
 
+image_dir() {
+    # Docker 29's image store keeps the images and the containers' files in /var/lib/containerd, whatever data-root says
+    local store
+    store=$(host_path /var/lib/containerd)
+    if [ -d "$store" ] && docker info --format '{{json .DriverStatus}}' 2>/dev/null | grep -q io.containerd.snapshotter; then
+        echo "$store"
+    else
+        docker info --format '{{.DockerRootDir}}' 2>/dev/null
+    fi
+}
+
+data_root_should_hold_the_images() {
+    # an owner's big disk at Docker's data-root stays empty with that store: the images fill the system disk and VerifyX
+    # finds too little room. Turning the store off hides what Docker has, so only while Docker is empty; not on ZFS,
+    # which carries Docker's overlay2 only since 2.2 (Ubuntu 22.04 has 2.1)
+    local store root held
+    store=$(image_dir); root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    [ -d "$store" ] && [ -d "$root" ] && [ "$store" != "$root" ] || return 1
+    held=$(docker ps -aq 2>&1 && docker images -q 2>&1) || return 1   # a listing that failed says nothing about Docker
+    [ -z "$held" ] || return 1
+    ! compgen -G "$root/containers/*/config.v2.json" >/dev/null || return 1   # containers the other store hides
+    case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs | btrfs) ;; *) return 1 ;; esac
+    [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
+    [ "$(df -Pk "$root" | awk 'NR == 2 {print $4}')" -gt "$(df -Pk "$store" | awk 'NR == 2 {print $4}')" ]
+}
+
 check_free_disk_for_node() {
     # VerifyX allocates MIN_FREE_STORAGE_GB on the node's filesystem; before the first `lium mine` the node's images
     # still have to come out of the same free space
-    local data_root free_kb free_gb needed_gb
-    data_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    local data_root free_kb free_gb needed_gb remedy spare_gb
+    data_root=$(image_dir)
     if [ -z "$data_root" ] || [ ! -d "$data_root" ]; then data_root=/var/lib/docker; fi
     [ -d "$data_root" ] || data_root=/
     free_kb=$(df -Pk "$data_root" 2>/dev/null | awk 'NR == 2 {print $4}')
@@ -1793,8 +1853,19 @@ check_free_disk_for_node() {
         pf_pass "Free disk ${free_gb} GB on $data_root >= ${needed_gb} GB for the node's images and the validators' ${MIN_FREE_STORAGE_GB} GB storage test."
         return 0
     fi
+    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended and 'sudo docker ps -q --filter name=lium-storage-' and 'sudo pgrep -f \"(backup|restore)_storage[.]py\"' print nothing (a backup or restore can outlive its rental), then follow https://docs.lium.io/providers/nodes/docker-storage"
+    if [ "$data_root" = "$(host_path /var/lib/containerd)" ]; then
+        remedy="$remedy (\"Turn off the containerd image store\": Docker keeps its images in $data_root whatever data-root says)."
+    fi
+    # Ubuntu Server's installer makes the system volume 100 GiB on any disk over 200 GiB and leaves the rest free
+    if [[ "$(df -Pk "$data_root" 2>/dev/null)" == */ubuntu--vg-ubuntu--lv\ * ]]; then
+        spare_gb=$(vgs --noheadings --nosuffix --units g -o vg_free ubuntu-vg 2>/dev/null | awk '{printf "%d", $1}')
+        if [ $((free_kb + ${spare_gb:-0} * 1024 * 1024)) -ge $((needed_gb * 1024 * 1024)) ]; then
+            remedy="Ubuntu Server's installer left ${spare_gb} GB of this disk unused. Give it to the system, nothing is deleted: sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv"
+        fi
+    fi
     pf_fix "Free disk ${free_gb} GB on $data_root is below ${needed_gb} GB — the validators' storage test needs ${MIN_FREE_STORAGE_GB} GB free after the node's images (~${NODE_IMAGES_GB} GB) are pulled, so \`lium mine\` would fail at validation." \
-        "Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space / move Docker's data-root (\"data-root\" in /etc/docker/daemon.json, then sudo systemctl restart docker)."
+        "$remedy"
 }
 
 resolve_preflight_ports() {
@@ -2530,7 +2601,9 @@ if [ "$SKIP_INSTALL" = false ]; then
         SYSBOX_DEB=$(mktemp /tmp/sysbox-ce.XXXXXX.deb)
         DOWNLOADED_DEB="$SYSBOX_DEB"
         ok "Downloading sysbox v${SYSBOX_VERSION}..."
-        wget -q -O "$SYSBOX_DEB" "$SYSBOX_DEB_URL"
+        # wget's own limits are 20 tries without a connect timeout: a blocked address would wait 20 minutes in silence
+        wget -nv --timeout=30 --tries=3 -O "$SYSBOX_DEB" "$SYSBOX_DEB_URL" \
+            || { fail "Could not download Sysbox: $SYSBOX_DEB_URL (GitHub sends the file from release-assets.githubusercontent.com). Open outgoing port 443 to both, then run this again."; exit 1; }
         actual=$(sha256sum "$SYSBOX_DEB" | cut -d' ' -f1)
         [ "$actual" = "$SYSBOX_SHA" ] || { fail "Checksum mismatch!"; exit 1; }
     fi
@@ -2558,6 +2631,11 @@ CONFIG='{"runtimes":{"sysbox-runc":{"path":"/usr/bin/sysbox-runc"},"nvidia":{"pa
 if docker_version_ge 29 5; then
     CONFIG=$(echo "$CONFIG" | jq -c '.features["time-namespaces"] = false')
     ok "Docker >= 29.5: disabling time namespaces for sysbox."
+fi
+
+if data_root_should_hold_the_images; then
+    CONFIG=$(echo "$CONFIG" | jq -c '.features["containerd-snapshotter"] = false')
+    ok "Docker's images go to its own disk, not to the system disk."
 fi
 
 mkdir -p /etc/docker
