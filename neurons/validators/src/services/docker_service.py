@@ -5298,7 +5298,8 @@ def _image_volume_folders_script(folders: dict[str, str]) -> str:
 
     A path inside another one (/data/sub in /data) is mounted on a directory Docker makes in the outer folder. A renter
     who empties the workspace cannot remove that one, and Docker copies the image's files only into an empty folder.
-    So an outer folder that holds nothing else is emptied first, and so is a workspace with only empty folders of ours."""
+    So an outer folder that holds nothing else is emptied first. A workspace with only empty folders of ours is reported
+    (``workspace-empty``); the folders stay, a failed edit's previous container still mounts them."""
     lines = ["if [ -d .lium-image-volumes ]; then"]
     for outer, folder in folders.items():
         mountpoints = set()
@@ -5314,9 +5315,9 @@ def _image_volume_folders_script(folders: dict[str, str]) -> str:
             )
     names = " ".join(shlex.quote(folder) for folder in folders.values())
     lines += [
-        # rmdir takes only empty ones; by name, an empty folder of the renter's own beside them stays
-        f'[ "$(ls -A)" != .lium-image-volumes ] || rmdir {names} .lium-image-volumes 2>/dev/null',
-        '[ -n "$(ls -A)" ] || { echo workspace-empty; exit 0; }',
+        # by name: an empty folder of the renter's own beside ours is theirs
+        '[ "$(ls -A)" != .lium-image-volumes ] || find .lium-image-volumes -mindepth 1 '
+        f"| grep -qvxF -e {names.replace(' ', ' -e ')} || echo workspace-empty",
         "fi",
         f"mkdir -p {names} || exit 1",
         f'for folder in {names}; do [ -n "$(ls -A "$folder")" ] || echo "$folder"; done',
@@ -5844,11 +5845,11 @@ class DockerService:
                     if before_flatten_retry is not None:
                         # a delete that landed meanwhile has removed the volume: the helper would make it anew
                         await before_flatten_retry()
+                    workspace = next(mount.target for mount in run_spec.volumes if mount.source == local_volume)
                     mounts, empty_folders = await self._image_volume_mounts(
-                        ssh_client, local_volume, exc.targets, default_extra
+                        ssh_client, local_volume, exc.targets, default_extra, image=run_spec.image, workspace=workspace
                     )
-                    # none: the workspace is empty again, so the next run fills it from the image and is refused once more
-                    image_volumes_mounted = bool(mounts)
+                    image_volumes_mounted = True
                     run_spec = dataclasses.replace(run_spec, volumes=(*run_spec.volumes, *mounts))
                     attempt += 1
                     continue
@@ -6053,12 +6054,19 @@ class DockerService:
                 raise
 
     async def _image_volume_mounts(
-        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, targets: list[str], default_extra: dict
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        local_volume: str,
+        targets: list[str],
+        default_extra: dict,
+        *,
+        image: str,
+        workspace: str,
     ) -> tuple[list[VolumeMount], list[str]]:
         """The image's own VOLUME paths as folders of the pod's workspace volume, made here: they share its size.
         Docker copies the image's files into a folder that is still empty, as it does for a new volume. Returned with
-        the folders that are empty; no mounts when only our own empty folders were left in the workspace: they are gone
-        then, and Docker fills the workspace itself from the image at the next create."""
+        the folders that are empty. A workspace with only our own empty folders in it gets the image's files here: to
+        Docker it is not empty, and without the folders a failed edit's previous container could not start again."""
         mounts = [
             VolumeMount(source=local_volume, target=target, subpath=f".lium-image-volumes/{quote(target, safe='')}")
             for target in targets
@@ -6085,7 +6093,21 @@ class DockerService:
             raise RentalDockerOperationError("could not make the image's VOLUME folders in the pod's workspace volume")
         answer = str(made.stdout or "").splitlines()
         if "workspace-empty" in answer:
-            return [], []
+            # `-w` makes the path when the image has none; the container is never started
+            filled = await ssh_client.run(
+                f"c=$(timeout 300 /usr/bin/docker create --pull never --network none -w {shlex.quote(workspace)} "
+                f"{shlex.quote(image)} true) || exit 4; "
+                f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null && "
+                f'timeout 300 /usr/bin/docker cp "$c":{shlex.quote(workspace)}/. - | '
+                f"timeout 300 /usr/bin/docker run --rm -i --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} tar -xpf -; "
+                'done=$?; timeout 60 /usr/bin/docker rm -fv "$c" >/dev/null; exit $done',
+                check=False,
+            )
+            if filled.exit_status:
+                logger.warning(
+                    _m("Emptied workspace not filled", extra=get_extra_info({**default_extra, "error": filled.stderr}))
+                )
+                raise RentalDockerOperationError("could not copy the image's files into the pod's emptied workspace volume")
         return mounts, [mount.subpath for mount in mounts if mount.subpath in answer]
 
     async def _empty_image_volume_folders(

@@ -64,6 +64,7 @@ from services.rental_docker_sdk import (
     ContainerRunSpec,
     ContainerStateSnapshot,
     DriverVolumeMount,
+    VolumeMount,
     RentalDockerOperationError,
     RentalPodBridgeGone,
     RentalDockerTransportNotReopened,
@@ -7392,7 +7393,7 @@ async def test_an_images_volume_folders_are_made_after_a_stale_mountpoint_is_rep
     create = docker_service._run_rental_docker_create_with_port_retry(
         docker_client=client,
         ssh_client=ssh_client,
-        run_spec=ContainerRunSpec(image="img", name="pod_test"),
+        run_spec=ContainerRunSpec(image="img", name="pod_test", volumes=(VolumeMount("volume_test", "/root"),)),
         container_name="pod_test",
         default_extra={},
         local_volume="volume_test",

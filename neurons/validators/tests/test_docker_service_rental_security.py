@@ -1497,30 +1497,35 @@ async def test_create_container_puts_the_images_own_volumes_into_the_pods_volume
 
 
 @pytest.mark.asyncio
-async def test_an_emptied_workspace_is_filled_from_the_image_before_the_volume_folders_are_made(
-    docker_service, executor_info, keypair, monkeypatch
+@pytest.mark.parametrize("fill_exit", [0, 1])
+async def test_an_emptied_workspace_gets_the_images_files_before_the_second_create(
+    docker_service, executor_info, keypair, monkeypatch, fill_exit
 ):
-    answers = ["workspace-empty\n", ".lium-image-volumes/%2Fdata\n"]
-
     class Helper(RecordingSSHClient):
         async def run(self, command, *args, **kwargs):
             result = await super().run(command, *args, **kwargs)
-            if ".lium-image-volumes" in command:
-                return SimpleNamespace(exit_status=0, stdout=answers.pop(0), stderr="")
+            if "mkdir -p .lium-image-volumes" in command:
+                return SimpleNamespace(exit_status=0, stdout="workspace-empty\n", stderr="")
+            if " tar -xpf -" in command:
+                return SimpleNamespace(exit_status=fill_exit, stdout="", stderr="")
             return result
 
-    _patch_create_harness(monkeypatch, docker_service, Helper())
+    ssh_client = Helper()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
     client = docker_service.rental_docker_client_factory.client
-    uncovered = UncoveredImageVolumes(["/data"])
-    client.run_container = AsyncMock(side_effect=[uncovered, uncovered, "cid"])
+    client.run_container = AsyncMock(side_effect=[UncoveredImageVolumes(["/data"]), "cid"])
 
     result = await docker_service.create_container(
         payload=_base_create_payload(), executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
     )
 
-    assert not isinstance(result, FailedContainerRequest)
-    runs = [[mount.target for mount in call.args[0].volumes] for call in client.run_container.await_args_list]
-    assert ["/data" in targets for targets in runs] == [False, False, True]
+    first = client.run_container.await_args_list[0].args[0]
+    workspace = first.volumes[0]
+    (fill,) = [command for command in ssh_client.commands if " tar -xpf -" in command]
+    assert f"-w {workspace.target} {first.image} true" in fill and f'cp "$c":{workspace.target}/. -' in fill
+    assert f"-v {workspace.source}:/v " in fill and 'rm -fv "$c"' in fill
+    assert client.run_container.await_count == 2 - fill_exit
+    assert isinstance(result, FailedContainerRequest) is bool(fill_exit)
 
 
 @pytest.mark.asyncio
@@ -1568,8 +1573,8 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
 @pytest.mark.parametrize(
     "files, printed, left",
     [
-        # what an emptied workspace keeps: the directories a nested path is mounted on
-        (["%2Fd/a/b/"], ["workspace-empty"], []),
+        # what an emptied workspace keeps: the directories a nested path is mounted on. Our folders stay (a parked pod's)
+        (["%2Fd/a/b/"], ["workspace-empty", "%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
         (["%2Fd/a/b/", "../mine"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
         # an empty directory of the renter's own is theirs
         (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
