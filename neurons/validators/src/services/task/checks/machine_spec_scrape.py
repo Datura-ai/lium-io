@@ -466,6 +466,7 @@ class MachineSpecScrapeCheck:
         for detail in raw_gpu_details:
             if isinstance(detail, dict):
                 detail.pop("power_host_limit", None)
+                detail.pop("board_part_number", None)
         gpu_details = list_sxm_on_pcie_adapter_as_pcie(specs, _normalize_gpu_details(raw_gpu_details))
         gpu_model = gpu_details[0].get("name") if gpu_count > 0 and gpu_details else None
         gpu_model_count = f"{gpu_model}:{gpu_count}" if gpu_model is not None else None

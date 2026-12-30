@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
@@ -189,3 +190,17 @@ class TelemetryRegistry:
         # can be up to LATEST_REPORT_TTL_SECONDS old; measured_at_ms is the host's clock, which can be wrong
         report = await self.redis.get(latest_report_key(executor))
         return Report.model_validate_json(report) if report else None
+
+    async def get_last_report_times(self) -> dict[str, float]:
+        # when we received the last report of each registered executor that has one stored, on the monotonic clock
+        executors = sorted({str(bound_executor(binding.decode())) for binding in await self.redis.hvals(REGISTRY)})
+        read_at = time.monotonic()
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for executor in executors:
+                pipe.pttl(latest_report_key(executor))
+            remaining_ttls_ms = await pipe.execute()
+        return {
+            executor: read_at - (LATEST_REPORT_TTL_SECONDS - ttl_ms / 1000)
+            for executor, ttl_ms in zip(executors, remaining_ttls_ms, strict=True)
+            if ttl_ms > 0
+        }

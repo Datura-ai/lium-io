@@ -36,6 +36,7 @@ DOCKER_STUB = textwrap.dedent(
         *com.docker.compose.project\\"}}\\ "$OWN_ID") echo "${STUB_PROJECT-executor}" ;;
         "ps --all --filter label=com.docker.compose.project="*) echo "${STUB_UPDATERS-wt1 executor-watchtower-1}" ;;
         "inspect --format {{.Config.Image}} "*) echo "$STUB_UPDATER_IMAGE" ;;
+        "inspect --format {{.Image}} $OWN_ID") echo sha256:runnerimage ;;
         "inspect --format {{.State.Running}} "*) echo "${STUB_RUNNING-true}" ;;
         "inspect --format {{.Name}} wt1") echo "/executor-watchtower-1" ;;
         "inspect --format {{range .Config.Env}}{{println .}}{{end}} wt1") printf '%s' "${STUB_UPDATER_ENV-}" ;;
@@ -298,3 +299,14 @@ def test_an_updater_image_for_another_platform_is_not_installed(tmp_path, script
     assert any(c.startswith("pull ") for c in calls)
     assert not any(c.startswith(("rename ", "stop ", "run --detach ")) for c in calls)
     assert "not built for this host's platform" in result.stdout
+
+
+@pytest.mark.parametrize("staging, tagged", [("", True), ("1", False)])
+def test_the_host_keeps_the_running_release_as_latest(tmp_path, staging, tagged):
+    # `docker compose up -d` starts the host's `latest`; the updater pulls by digest and never moves that tag
+    _, calls = run(tmp_path, EXECUTOR, STUB_UPDATER_IMAGE="daturaai/lium-watchtower:1.2.6", UPDATER_STAGING=staging)
+
+    tag = "tag sha256:runnerimage daturaai/compute-subnet-executor-runner:latest"
+    assert (tag in calls) is tagged
+    if tagged:
+        assert calls.index("compose up --pull always --detach --wait --force-recreate") < calls.index(tag)

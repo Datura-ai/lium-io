@@ -82,6 +82,12 @@ class WavePublisher:
         await self.publish_session_lost_findings(settled.withheld_results, wave.coldkeys, pod_ssh)
         await self.publish_withheld_pod_states(settled.withheld_results)
 
+        self.spec_publisher.note_cycle_results(
+            job_batch_id,
+            publication,
+            {str(withheld.result.executor_info.uuid).lower() for withheld in settled.withheld_results},
+        )
+
         # DAH-3405: a withheld executor was handled by this cycle too — the express
         # lane must not treat it as never validated and run a first pass on it.
         published_executor_ids.extend(
@@ -118,6 +124,9 @@ class WavePublisher:
                 await self.spec_publisher.publish_machine_specs(
                     specs_to_publish(results), miner_hotkey, miner_coldkey
                 )
+                for result in results:
+                    if result.carried_for_renter_gpu_reset:
+                        await self.spec_publisher.publish_pod_states(result, miner_hotkey)
                 # an unpublished duplicate copy is still handled by this cycle: the
                 # express lane must not run it as a new node
                 published_executor_ids.extend(

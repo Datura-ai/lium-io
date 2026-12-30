@@ -759,7 +759,8 @@ class SpecChangeMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Keep GPU configuration stable between checks.",
+        remediation="Keep GPU configuration stable between checks. If you added GPUs or took some out, wait: the node is "
+        "verified with them in its next checks.",
     )
     SPEC_MODEL_CHANGED = MessageTemplate(
         event="Other GPUs of another model",
@@ -792,7 +793,8 @@ class GpuFingerprintMessages:
         category="env",
         impact="Verification reset; score set to 0",
         remediation="Ensure every GPU of the node stays attached and visible. A node that comes back with the same "
-        "number of GPUs, all of them other cards, is verified again on its own.",
+        "number of GPUs, all of them other cards, is verified again on its own. So is a node with no rental that has "
+        "all its GPUs and more of the same model.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
     # scores again on the first cycle that shows the full set.
@@ -1999,13 +2001,13 @@ class TenantEnforcementMessages:
         category="policy",
         impact="Proceed",
     )
-    # the run gives no verdict and its kept result is dropped: the cycle saw the rental state change
+    # the run gives no verdict of its own: the idle pass of the cycle before stands in, else the run is withheld
     RENTED_SINCE_CYCLE_START = MessageTemplate(
         event="Executor rented since the cycle started",
         reason="RENTED_SINCE_CYCLE_START",
         severity="info",
         category="policy",
-        impact="Validation halted — no verdict this cycle",
+        impact="Validation halted — the last idle result stands, or no verdict this cycle",
     )
 
 
@@ -2311,9 +2313,9 @@ class RegistryPullMessages:
         impact="Score set to 0",
         remediation=REGISTRY_PULL_REMEDIATION,
     )
-    # one failed pull: a finding only once the next pull fails too
+    # a failed pull: a finding only once a later pull confirms it
     REGISTRY_PULL_FAILED_ONCE = MessageTemplate(
-        event="Public registry image pull failed once; the next pull decides",
+        event="Public registry image pull failed once; not confirmed yet",
         reason="REGISTRY_PULL_FAILED_ONCE",
         severity="info",
         category="runtime",
@@ -2397,7 +2399,7 @@ class ContainerDownloadSpeedMessages:
         impact="Score set to 0",
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
-    # the same finding when a failing reading in the streak was not on the rentals network: logged, score unchanged
+    # a failing reading not taken on the rentals network: logged, score unchanged
     SLOW_OBSERVED = MessageTemplate(
         event="Downloads from inside a container on this node are too slow (not enforced)",
         reason="CONTAINER_DOWNLOAD_SLOW_OBSERVED",
@@ -2407,7 +2409,7 @@ class ContainerDownloadSpeedMessages:
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
     SLOW_ONCE = MessageTemplate(
-        event="A container download was slow once; the next reading decides",
+        event="A container download was slow once; not confirmed yet",
         reason="CONTAINER_DOWNLOAD_SLOW_ONCE",
         severity="info",
         category="runtime",
@@ -4241,7 +4243,8 @@ NO_TASK_TIME_REASONS = (
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create
-# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it
+# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it,
+# but for an idle pass before a create stop (DAH-7343, executor_rollout.kept_result_stands_in)
 RENTED_AFTER_START_REASONS = (
     RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason,
     TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,

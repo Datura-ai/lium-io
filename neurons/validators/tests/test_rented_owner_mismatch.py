@@ -153,9 +153,9 @@ async def test_container_download_speed_measures_beside_another_miners_rental(co
     monkeypatch.setattr(cds.settings, "CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED", True)
 
     async def unreadable(*_args):
-        raise RuntimeError("redis down")
+        return None
 
-    monkeypatch.setattr(cds, "get_or_adopt_legacy", unreadable)
+    monkeypatch.setattr(cds.FailureStreaks, "read", unreadable)
     own = await cds.ContainerDownloadSpeedCheck().run(_ctx(context_factory, rental_miner_hotkey="miner-hotkey"))
     other = await cds.ContainerDownloadSpeedCheck().run(_ctx(context_factory, **OTHER))
     assert "rented" in str(own.event) and "rented" not in str(other.event)

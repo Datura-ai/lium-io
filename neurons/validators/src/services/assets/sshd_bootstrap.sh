@@ -720,8 +720,16 @@ fi
 # without one. Best effort: it never fails the bootstrap.
 ensure_vulkan_egl_icd() {
     icd_dir="${LIUM_VULKAN_ICD_DIR:-/etc/vulkan/icd.d}"
+    egl_dir="${LIUM_EGL_VENDOR_DIR:-/usr/share/glvnd/egl_vendor.d}"
     for lib_dir in ${LIUM_NVIDIA_LIB_DIRS:-/usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib/aarch64-linux-gnu}; do
         [ -e "$lib_dir/libEGL_nvidia.so.0" ] || continue
+        # the same for OpenGL without a display: without this file it runs on the CPU (Mesa llvmpipe)
+        if ! grep -qs libEGL_nvidia "$egl_dir"/*.json /etc/glvnd/egl_vendor.d/*.json; then
+            mkdir -p "$egl_dir" &&
+                printf '%s\n' '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' \
+                    > "$egl_dir/10_nvidia.json" &&
+                log "Registered the NVIDIA EGL OpenGL driver"
+        fi
         if grep -qs libEGL_nvidia "$icd_dir"/*.json /usr/share/vulkan/icd.d/*.json; then
             return 0
         fi

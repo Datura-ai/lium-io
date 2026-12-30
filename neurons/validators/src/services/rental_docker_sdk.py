@@ -4,12 +4,14 @@ import asyncio
 import http.client
 import ipaddress
 import logging
+import re
+import shlex
 import socket as socket_module
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -24,6 +26,7 @@ from core.utils import _m, get_extra_info
 from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
+from services.image_flatten import FLATTENED_IMAGE_REPO
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
 from services.static_sshd import ENVIRONMENT_SCRIPT
 
@@ -493,6 +496,8 @@ class ContainerRunSpec:
     # json-file log options (max-size, max-file); empty keeps the daemon's log driver
     log_opts: dict[str, str] = field(default_factory=dict)
     entrypoint: str | tuple[str, ...] | None = None
+    # --init: docker-init as PID 1, reaping orphaned processes
+    init: bool = False
     # None keeps the daemon's default bridge (the CVM quote broker talks over unix sockets only)
     network: str | None = None
     # the ID of the pod's own bridge its egress drop was applied to (DAH-6737): the container is bound to this ID, so
@@ -740,6 +745,104 @@ class RentalDockerSdkClient:
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
+
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
+        """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs, and sets no variable
+        `sh` would drop; False when unknown.
+
+        Asked of a throwaway container, so the lookup is the runtime's own (a shell outside /bin, a symlink)."""
+        started = time.monotonic()
+        answer = False
+        try:
+            answer = await asyncio.wait_for(
+                _in_docker_thread(self._image_runs_shell_sync, image, runtime), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
+            )
+            return answer
+        except Exception as exc:
+            if _is_docker_not_found_error(exc):
+                reason = "probe not found"
+            elif isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__:
+                reason = "timeout"
+            else:
+                reason = f"error {type(exc).__name__}"  # the type only: a message can carry the host
+            _warn_shell_probe_no(image, reason)
+            return False
+        finally:
+            # what a wrapped customer create waited here: a container start only for an image not yet known
+            logger.info(
+                _m(
+                    "Shell probe took",
+                    extra=get_extra_info(
+                        {
+                            "image": image,
+                            "runtime": runtime,
+                            "answer": answer,
+                            "seconds": round(time.monotonic() - started, 3),
+                        }
+                    ),
+                )
+            )
+
+    def _image_runs_shell_sync(self, image: str, runtime: str | None) -> bool:
+        image_info = self._api_client.inspect_image(image)
+        config = image_info.get("Config") or {}
+        if not sh_holds_env_names(entry.partition("=")[0] for entry in config.get("Env") or ()):
+            _warn_shell_probe_no(image, "environment name sh cannot hold")
+            return False
+        image_digest = image_info.get("Id")
+        known = _IMAGE_RUNS_SHELL.get(image_digest)
+        if known is False:
+            _warn_shell_probe_no(image, "remembered: no sh")
+            return False
+        # docker-init is the host's, not the image's: without it ("N/A") the wrapped pod would fail, so this host is asked
+        if known and (self._api_client.info().get("InitCommit") or {}).get("ID") not in (None, "N/A"):
+            return True
+        with suppress(Exception):  # a failed sweep must not decide this probe
+            self._remove_leftover_shell_probes_sync()
+        created = self._api_client.create_container(
+            image=image,
+            entrypoint=["sh", "-c", ":"],
+            environment={"NVIDIA_VISIBLE_DEVICES": "void"},  # no GPUs, even under a default nvidia runtime
+            network_disabled=True,
+            labels={IMAGE_SHELL_PROBE_LABEL: "1"},
+            # init as the wrapped pod starts (a host whose docker-init is missing answers no, as the pod would fail).
+            # No auto-remove: docker-init exits 127 at once without sh, and a removed probe's code cannot be read.
+            # Bounded and on the pod's own runtime: it runs the renter's own sh, so an image must not OOM or fork-bomb
+            # the pods beside it, and gets the isolation its pod gets
+            host_config=self._api_client.create_host_config(
+                network_mode="none", init=True, mem_limit="256m", pids_limit=64, runtime=runtime
+            ),
+        )
+        try:
+            self._api_client.start(created["Id"])
+            # any failure to read the code (a vanished probe included) raises, and the caller reads it as no
+            status = self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS)["StatusCode"]
+            if status != 0:
+                _warn_shell_probe_no(image, f"exit code {status}")
+            if image_digest and status in (0, 127):  # any other end can be the host's: asked again
+                _IMAGE_RUNS_SHELL[image_digest] = status == 0
+                if image.startswith(f"{FLATTENED_IMAGE_REPO}:"):
+                    # the copy's tag is its source's digest: the source's next create needs no probe that cannot start
+                    _IMAGE_RUNS_SHELL[f"sha256:{image.partition(':')[2]}"] = status == 0
+            return status == 0
+        finally:
+            try:
+                self._api_client.remove_container(created["Id"], force=True, v=True)  # anonymous volumes too
+            except Exception as exc:
+                if not _is_docker_not_found_error(exc):
+                    raise
+
+    def _remove_leftover_shell_probes_sync(self) -> None:
+        """Removes probes a validator that died mid-probe left behind, running or exited; the next probe on the host
+        runs this, and only probes older than the probe deadline go, so a concurrent create's probe is kept."""
+        cutoff = time.time() - IMAGE_SHELL_PROBE_SECONDS - 10
+        for container in self._api_client.containers(all=True, filters={"label": IMAGE_SHELL_PROBE_LABEL}):
+            # a pod inherits its image's labels: one with a create token is a rental's container, never a probe
+            if RENTAL_CREATE_TOKEN_LABEL in (container.get("Labels") or {}):
+                continue
+            if container.get("Created", cutoff) < cutoff:
+                with suppress(Exception):
+                    self._api_client.remove_container(container["Id"], force=True, v=True)
 
     async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
         """The digest the registry gives this rent for the image; raises when the registry does not answer it.
@@ -1950,6 +2053,69 @@ def keep_alive_command_for(entrypoint: tuple[str, ...], cmd: tuple[str, ...]) ->
     return ()
 
 
+# DAH-7429: a pod whose start command ends (a training run that finished, a crash) used to stop the
+# container, which read as POD_NOT_RUNNING against the provider. The start command now runs as a child
+# of this shell, under docker-init as PID 1 (reaps orphans): its exit code goes to the file below and the
+# shell stays up. The command runs in the foreground, as a background job of a non-interactive sh starts with
+# SIGINT/SIGQUIT ignored; docker stop reaches it through docker-init's process-group kill
+# (START_COMMAND_WRAPPER_ENVIRONMENT), and the shell then exits 0.
+START_COMMAND_EXIT_CODE_FILE = "/tmp/.lium_start_command_exit_code"
+START_COMMAND_WRAPPER_SCRIPT = (
+    f'f={START_COMMAND_EXIT_CODE_FILE}; rm -f "$f"; '
+    "trap 'exit 0' TERM INT; "
+    '"$@"; echo "$?" > "$f"; '
+    # an image may have no `sleep`: then wait on a child that stopped itself, both shell builtins, never a busy loop
+    "while sleep 86400; do :; done; sh -c 'kill -STOP $$' & wait"
+)
+START_COMMAND_WRAPPER_ENVIRONMENT = {"TINI_KILL_PROCESS_GROUP": "1"}
+# `sh` from the image's PATH, as the key-setup exec finds it: an image may keep its shell outside /bin, or have none
+# (then its pod runs unwrapped, as before, with no exit code: image_runs_shell)
+IMAGE_SHELL_PROBE_SECONDS = 20
+IMAGE_SHELL_PROBE_LABEL = "io.lium.shell-probe"
+# image digest -> whether it runs `sh`: only an image's first create waits for the probe
+_IMAGE_RUNS_SHELL: dict[str, bool] = {}
+
+
+def sh_holds_env_names(names: Iterable[str]) -> bool:
+    """Whether `sh` passes all these variables on: dash drops a name such as `discovery.type` from its children."""
+    return all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names)
+
+
+def _warn_shell_probe_no(image: str, reason: str) -> None:
+    logger.warning(
+        _m(
+            "Shell probe answered no: the pod runs its own command without the keep-alive wrapper",
+            extra=get_extra_info({"image": image, "reason": reason}),
+        )
+    )
+START_COMMAND_WRAPPER_ENTRYPOINT = shlex.join(("sh", "-c", START_COMMAND_WRAPPER_SCRIPT, "lium-start"))
+# PID 1 must be these themselves; a sysbox pod's image commonly boots systemd
+_OWN_PID1_COMMANDS = frozenset({"init", "systemd"})
+
+
+def wrapped_start_argv(
+    custom_entrypoint: str | None,
+    custom_command: tuple[str, ...],
+    image_default: tuple[tuple[str, ...], tuple[str, ...]] | None,
+) -> tuple[str, ...]:
+    """The argv Docker would run for the pod (Entrypoint + Cmd, as the daemon merges them), to run under the
+    start-command wrapper; () when it is not known (image not read) or must stay PID 1."""
+    if custom_entrypoint and custom_entrypoint.strip():
+        try:
+            argv = tuple(shlex.split(custom_entrypoint)) + custom_command
+        except ValueError:
+            return ()
+    elif image_default is None:
+        return ()
+    else:
+        # a given Cmd replaces the image's; the image Entrypoint stays. An image Cmd that exits at start (a bare
+        # shell) runs the keep-alive under the wrapper instead, so a healthy pod reports no exit code
+        argv = image_default[0] + (custom_command or keep_alive_command_for(*image_default) or image_default[1])
+    if not argv or argv[0].rsplit("/", 1)[-1] in _OWN_PID1_COMMANDS:
+        return ()
+    return argv
+
+
 def build_container_command_argv(startup_commands: str | None) -> tuple[str, ...]:
     if not startup_commands or not startup_commands.strip():
         return ()
@@ -2385,6 +2551,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
         "shm_size": spec.shm_size,
         "log_config": {"type": "json-file", "config": spec.log_opts} if spec.log_opts else None,
         "network_mode": spec.network_id or spec.network,
+        "init": True if spec.init else None,
     }
     return {key: value for key, value in kwargs.items() if value is not None}
 
@@ -2763,6 +2930,15 @@ def _format_exec_result_failure(result: ContainerExecResult) -> str:
 
 def _state_snapshot(info: dict, state: dict) -> ContainerStateSnapshot:
     exit_code = state.get("ExitCode")
+    # DAH-7429: the keep-alive wrapper never ends by itself, its 0 is a stop's TERM: read it as the 143 a Sysbox pod left
+    # before it was wrapped (container_gone_cause). Every other wrapped pod keeps the code Docker reports
+    if (
+        exit_code == 0
+        and state.get("Status") in _CONTAINER_GONE_STATUSES
+        and (info.get("HostConfig") or {}).get("Runtime") == "sysbox-runc"
+        and (info.get("Config") or {}).get("Entrypoint") == shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT)
+    ):
+        exit_code = 143
     restart_count = info.get("RestartCount")
     return ContainerStateSnapshot(
         status=state.get("Status"),
