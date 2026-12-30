@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from clients.backend_client import BackendClient
 from core.utils import _m
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
 from services.container_cleanup import ContainerCleanup
 from services.executor_connectivity.models import DindLogCause
@@ -424,6 +424,8 @@ class Context(BaseModel):
     rented: bool = False
     # the rental snapshot whose listed pods the rented halt judged all closed: a later halt judges only a fresher read
     rentals_judged_closed: RentedExecutorsResponse | None = None
+    # pod id -> the backend's answer, read earlier this cycle, that its rental on a named node ended
+    closed_rentals: dict[str, PodRentalActiveResponse] = Field(default_factory=dict)
     renting_in_progress: bool = False
     ssh_pub_keys: list[str] | None = None
     port_count: int = 0
