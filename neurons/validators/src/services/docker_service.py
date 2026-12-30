@@ -4233,6 +4233,14 @@ def _is_stale_vloopback_mountpoint_error(error_text: str) -> bool:
     return all(phrase in error_text for phrase in _VLOOPBACK_MOUNT_ERROR_PHRASES)
 
 
+def _is_repairable_mount_error(error_text: str) -> bool:
+    """What _repair_stale_mountpoint_of_container_volume repairs: a stale mountpoint, or the deleted folder of an image's
+    VOLUME path."""
+    return _is_stale_vloopback_mountpoint_error(error_text) or (
+        f"/{_IMAGE_VOLUMES_DIR}" in error_text and "no such file or directory" in error_text
+    )
+
+
 # a half-started pod's stop, retried until Docker reports it stopped
 _HALF_STARTED_STOP_ATTEMPTS = 3
 _HALF_STARTED_STOP_RETRY_SEC = 2
@@ -5291,6 +5299,7 @@ def pod_seccomp_profile() -> str:
 
 
 _DIND_STOP_ATTEMPTS = 3
+_IMAGE_VOLUMES_DIR = ".lium-image-volumes"  # in the pod's workspace volume
 
 
 def _image_volume_folders_script(folders: dict[str, str]) -> str:
@@ -5298,18 +5307,22 @@ def _image_volume_folders_script(folders: dict[str, str]) -> str:
 
     A path inside another one (/data/sub in /data) is mounted on a directory Docker makes in the outer folder. A renter
     who empties the workspace cannot remove that one, and Docker copies the image's files only into an empty folder.
-    So an outer folder that holds nothing else is emptied first; the folder itself stays, a failed edit's previous
-    container still mounts it."""
+    So an outer folder that holds nothing else is emptied first, but only when the innermost paths' own folders are gone
+    too: a renter who emptied just the outer path left those. The folder itself stays, a failed edit's previous container
+    still mounts it."""
     lines = []
     for outer, folder in folders.items():
-        mountpoints = set()
+        mountpoints, innermost = set(), []
         for inner in folders:
             if inner.startswith(f"{outer}/"):
                 path = PurePosixPath(inner[len(outer) + 1 :])
                 mountpoints |= {f"{folder}/{part}" for part in (path, *path.parents[:-1])}
+                if not any(other.startswith(f"{inner}/") for other in folders):
+                    innermost.append(shlex.quote(folders[inner]))
         if mountpoints:
             deepest_first = [shlex.quote(path) for path in sorted(mountpoints, reverse=True)]
             lines.append(
+                f"[ -e {' ] || [ -e '.join(innermost)} ] || "
                 f"find {shlex.quote(folder)} -mindepth 1 2>/dev/null | grep -qvxF -e {' -e '.join(deepest_first)} "
                 f"|| rmdir {' '.join(deepest_first)} 2>/dev/null"
             )
@@ -6055,7 +6068,7 @@ class DockerService:
         Docker copies the image's files into a folder that is still empty, as it does for a new volume. Returned with
         the folders that are empty."""
         mounts = [
-            VolumeMount(source=local_volume, target=target, subpath=f".lium-image-volumes/{quote(target, safe='')}")
+            VolumeMount(source=local_volume, target=target, subpath=f"{_IMAGE_VOLUMES_DIR}/{quote(target, safe='')}")
             for target in targets
         ]
         script = _image_volume_folders_script({mount.target: mount.subpath for mount in mounts})
@@ -16619,7 +16632,7 @@ class DockerService:
                     try:
                         await _start()
                     except Exception as exc:
-                        if not _is_stale_vloopback_mountpoint_error(str(exc)) and not is_missing_gpu_link_error(str(exc)):
+                        if not _is_repairable_mount_error(str(exc)) and not is_missing_gpu_link_error(str(exc)):
                             raise
                         start_error = exc
                     async with node_ssh_connect(
@@ -17224,7 +17237,8 @@ class DockerService:
                         # container's own start fails on "file exists" and the customer's pod stays down
                         # (pod 6577912c, 22 Oct). Same repair as the create retry: rmdir only an empty,
                         # unmounted mountpoint, then start once more.
-                        if not _is_stale_vloopback_mountpoint_error(str(exc)):
+                        # A workspace the renter emptied lacks the folders of the image's VOLUME paths: made again.
+                        if not _is_repairable_mount_error(str(exc)):
                             raise
                         if not await self._repair_stale_mountpoint_of_container_volume(
                             ssh_client, container_id, default_extra
@@ -17365,7 +17379,7 @@ class DockerService:
             orphaned_task_id
             or stale_cgroup
             or missing_gpu_link
-            or _is_stale_vloopback_mountpoint_error(container_error)
+            or _is_repairable_mount_error(container_error)
         ):
             return False
         # one recovery per pod at a time: a second check cycle acting on the same stale verdict
@@ -17788,7 +17802,7 @@ class DockerService:
         stopped = await self._stop_half_recovered_container(ssh_client, container_id)
         if not stopped or (
             start_error
-            and (_is_stale_vloopback_mountpoint_error(start_error) or _is_stale_container_cgroup_error(start_error))
+            and (_is_repairable_mount_error(start_error) or _is_stale_container_cgroup_error(start_error))
         ):
             return False
         return await self._park_by_id(ssh_client, container_id, parked)
@@ -18105,7 +18119,38 @@ class DockerService:
                 {**log_extra, "local_volume": candidate_volume},
             )
         ]
+        repaired += await self._make_image_volume_folders_of_container(ssh_client, container_name)
         return repaired[0] if repaired else None
+
+    async def _make_image_volume_folders_of_container(
+        self, ssh_client: asyncssh.SSHClientConnection, container_name: str
+    ) -> list[str]:
+        """Makes the folders a stopped container mounts for its image's VOLUME paths: Docker refuses its start without
+        them. The volumes they were made in."""
+        inspected = await ssh_client.run(
+            f"/usr/bin/docker inspect {shlex.quote(container_name)} --format '{{{{json .HostConfig.Mounts}}}}'",
+            timeout=_VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC,
+        )
+        try:
+            mounts = json.loads(inspected.stdout or "null") or ()
+        except ValueError:  # Docker's answer was cut off or is an error
+            return []
+        folders: dict[str, list[str]] = {}
+        for mount in mounts:
+            subpath = (mount.get("VolumeOptions") or {}).get("Subpath") or ""
+            if subpath.startswith(f"{_IMAGE_VOLUMES_DIR}/"):
+                folders.setdefault(mount["Source"], []).append(shlex.quote(subpath))
+        made = []
+        for volume, subpaths in folders.items():
+            result = await ssh_client.run(
+                f"timeout 60 /usr/bin/docker volume inspect {shlex.quote(volume)} >/dev/null || exit 3; "
+                f"timeout 60 /usr/bin/docker run --rm --network none -v {shlex.quote(volume)}:/v -w /v "
+                f"{ALPINE_HELPER_IMAGE} mkdir -p {' '.join(subpaths)}",
+                check=False,
+            )
+            if not result.exit_status:
+                made.append(volume)
+        return made
 
     async def _log_failed_bootstrap(
         self,

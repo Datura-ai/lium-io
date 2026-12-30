@@ -3692,7 +3692,13 @@ _MISSING_GPU_LINK_ERROR = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error, repaired, starts", [(_STALE_START, "volume_x", 2), (_STALE_START, None, 1), (_MISSING_GPU_LINK_ERROR, None, 2)]
+    "error, repaired, starts",
+    [
+        (_STALE_START, "volume_x", 2),
+        (_STALE_START, None, 1),
+        (_MISSING_GPU_LINK_ERROR, None, 2),
+        ("lstat /mnt/volume_x/.lium-image-volumes: no such file or directory", "volume_x", 2),
+    ],
 )
 async def test_start_existing_container_repairs_what_a_reboot_left_and_starts_again(
     docker_service, monkeypatch, error, repaired, starts

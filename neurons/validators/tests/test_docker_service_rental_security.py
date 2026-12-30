@@ -1547,6 +1547,8 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
         (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
         (["%2Fd/a/b/", "mine-empty/"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "mine-empty"]),
         ([], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
+        # only the outer path was emptied: the nested path still has its own folder, so /d stays as the renter left it
+        (["%2Fd/a/b/", "%2Fd%2Fa%2Fb/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd%2Fa%2Fb"]),
     ],
 )
 def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files, printed, left):
@@ -1565,6 +1567,30 @@ def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files
 
     assert [line.removeprefix(".lium-image-volumes/") for line in done.stdout.splitlines()] == printed
     assert sorted(str(path.relative_to(ours)) for path in ours.rglob("*")) == sorted(left)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_status, repaired", [(0, "volume_x"), (3, None)])
+async def test_the_folders_a_stopped_container_mounts_are_made_again(docker_service, exit_status, repaired):
+    folder = ".lium-image-volumes/%2Fa%20b"
+    mounts = [
+        {"Type": "volume", "Source": "volume_x", "Target": "/a b", "VolumeOptions": {"Subpath": folder}},
+        {"Type": "volume", "Source": "other", "Target": "/c", "VolumeOptions": {"Subpath": "theirs"}},
+        {"Type": "volume", "Target": "/var/lib/docker", "VolumeOptions": {"DriverConfig": {"Name": "vloopback"}}},
+    ]
+    commands = []
+
+    async def run(command, **kwargs):
+        commands.append(command)
+        if ".HostConfig.Mounts" in command:
+            return SimpleNamespace(exit_status=0, stdout=json.dumps(mounts), stderr="")
+        return SimpleNamespace(exit_status=exit_status if " mkdir " in command else 0, stdout="", stderr="")
+
+    ssh_client = SimpleNamespace(run=run)
+
+    assert await docker_service._repair_stale_mountpoint_of_container_volume(ssh_client, "cid", {}) == repaired
+    (made,) = [command for command in commands if " mkdir " in command]
+    assert "-v volume_x:/v " in made and made.endswith(f"mkdir -p {folder}")
 
 
 @pytest.mark.asyncio
