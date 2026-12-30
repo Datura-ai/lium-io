@@ -54,6 +54,8 @@ MAX_BLOCKS = 1 << 20
 
 STEP_SECONDS = 60
 CARD_SECONDS = 90
+# how long the test runs on without knowing whether a rental has started
+RENT_ANSWER_SECONDS = 2
 # one SSH channel per card; OpenSSH allows 10 per connection
 MAX_CONCURRENT_CARDS = 8
 # what the rental probe, scoring and the rest of the run still need after this check
@@ -124,9 +126,13 @@ class GpuProofCheck:
 
         work = asyncio.ensure_future(asyncio.gather(*(one(card) for card in cards)))
         try:
-            # Redis is asked here, not in a task of its own: its client can lose a cancel, and the check would hang
             while not work.done():
-                if await redis.renting_in_progress(ctx.miner_hotkey, uuid):
+                asked = asyncio.ensure_future(redis.renting_in_progress(ctx.miner_hotkey, uuid))
+                await asyncio.wait({asked}, timeout=RENT_ANSWER_SECONDS)
+                if not asked.done():
+                    asked.cancel()  # not awaited: the Redis client can lose a cancel, and the check would hang
+                    return "stopped: rental state unknown"
+                if asked.result():
                     return "stopped: a rental started"
                 await asyncio.wait({work}, timeout=1)
             proofs = work.result()

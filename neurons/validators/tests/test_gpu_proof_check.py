@@ -217,6 +217,23 @@ async def test_it_stops_when_a_rental_starts():
     assert result.event.what_we_saw["reason"] == "stopped: a rental started"
 
 
+async def test_it_stops_when_the_rental_state_does_not_answer():
+    asked = 0
+
+    async def poll(*_):
+        nonlocal asked
+        asked += 1
+        if asked > 2:
+            await asyncio.sleep(60)
+        return False
+
+    with patch.object(module, "RENT_ANSWER_SECONDS", 0.05):
+        async with asyncio.timeout(5):
+            result, logged, nodes, _ = await run("silent work", poll=poll)
+    assert logged is None and nodes and all(node.closed for node in nodes)
+    assert result.event.what_we_saw["reason"] == "stopped: rental state unknown"
+
+
 async def test_it_ends_when_redis_loses_a_cancel():
     async def poll(*_):
         try:
