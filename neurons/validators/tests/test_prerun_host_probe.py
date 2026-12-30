@@ -51,6 +51,7 @@ from services.image_flatten import flatten_wait_command
 from services.nvidia_devices import (
     HOST_PROC_GPU_INFO_CMD,
     LINK_GPUS_CMD,
+    SERVER_GPU_INFO_CMD,
     MissingRentedGpuError,
     build_gpu_docker_config_for_executor,
     shared_device_nodes_command,
@@ -155,7 +156,11 @@ def _ssh(*results):
 
 def _cmds(client) -> list[str]:
     # the DAH-4663 clock-lock safety net (`-rgc` before a create) is covered in test_gpu_clocks; these tests pin the probe order
-    return [c.args[0] for c in client.run.await_args_list if c.args and " -rgc " not in c.args[0]]
+    # SERVER_GPU_INFO_CMD runs beside the last steps (the NVENC library, test_docker_service)
+    return [
+        c.args[0] for c in client.run.await_args_list
+        if c.args and " -rgc " not in c.args[0] and c.args[0] != SERVER_GPU_INFO_CMD
+    ]
 
 
 # ------------------------------------------------------------------

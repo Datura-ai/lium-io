@@ -38,7 +38,7 @@ from services.docker_service import (
 from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_READ_COMMAND
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
-from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD
+from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD, SERVER_GPU_INFO_CMD
 from services.pod_layer_keep import journal_check_command
 from services.redis_service import GPU_RESET_PENDING_KIND
 from services.rental_docker_sdk import build_gpu_docker_config
@@ -222,8 +222,9 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     stopped_read = ssh.commands.index(STOPPED_UNITS_READ_COMMAND)
     assert ssh.commands.index('/usr/bin/docker volume ls --format "{{.Name}}"') < stopped_read < hung_query
     assert hung_query < len(ssh.commands) - 1 - ssh.commands[::-1].index(_POWER_READ)  # before the last power read
-    hung_check = (HUNG_GPU_QUERY_COMMAND, STOPPED_UNITS_READ_COMMAND)
-    assert [cmd for cmd in ssh.commands if cmd not in hung_check] == [
+    # the NVENC library's read of the server's cards runs beside the last steps
+    unordered = (HUNG_GPU_QUERY_COMMAND, STOPPED_UNITS_READ_COMMAND, SERVER_GPU_INFO_CMD)
+    assert [cmd for cmd in ssh.commands if cmd not in unordered] == [
         # with the host reads, before anything else on the session and before any container starts
         host_memory_guard_script(),
         # the Volume the old container has mounted: this restart names none, so it leaves the node afterwards

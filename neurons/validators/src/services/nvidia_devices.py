@@ -259,9 +259,7 @@ async def build_gpu_docker_config_for_executor(
         )
         if not rdma:
             shared = tuple(node for node in shared if not node.startswith("/dev/infiniband/"))
-        config = build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
-        config.is_partial_rental = is_partial_rental
-        return config
+        return build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
     except Exception as exc:
         # 1a: the kernel-truth verdict (a rented UUID absent from procfs) otherwise dies as a bare
         # WARNING. Surface it as a stable structured event so ops can alert on it.
@@ -723,9 +721,9 @@ async def query_gpu_minor_map_from_proc(
 
 
 async def has_lowest_uuid_gpu_of_server(ssh: asyncssh.SSHClientConnection, gpu_uuids: Sequence[str]) -> bool:
-    """False also when the server's list is empty."""
+    """Raises ValueError when the server's list is empty: nobody knows then."""
     res = await ssh.run(SERVER_GPU_INFO_CMD, timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS)
-    return min(_parse_uuid_minor_csv(res.stdout), default=None) in gpu_uuids
+    return min(_parse_uuid_minor_csv(res.stdout)) in gpu_uuids
 
 
 async def _query_gpu_minor_map_from_nvidia_smi_xml(
