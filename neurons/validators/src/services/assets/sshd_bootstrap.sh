@@ -435,8 +435,8 @@ reload_sshd_if_config_changed() {
             case "${sshd_pid:-}" in
                 *[!0-9]* | "") continue ;;
             esac
-            if kill -0 "$sshd_pid" 2>/dev/null; then
-                kill -HUP "$sshd_pid" 2>/dev/null || true
+            # a number left from before a container restart can be a renter's process, which SIGHUP would end
+            if grep -qsx sshd "/proc/$sshd_pid/comm" && kill -HUP "$sshd_pid" 2>/dev/null; then
                 log "Sent SIGHUP to sshd (pid $sshd_pid) to load hardened config"
                 return 0
             fi
@@ -501,6 +501,13 @@ prepare_sshd_runtime() {
         return 0
     fi
     ssh-keygen -A
+    # sshd does not start without its config: in a pod that lost the file no reboot would bring SSH back. Not while
+    # the image installs openssh-server: that writes the config last and would keep ours.
+    if [ ! -f "$SSHD_CONFIG" ] && ! grep -qsxE 'apt|apt-get|dpkg' "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; then
+        printf 'Subsystem sftp internal-sftp\n' > "$SSHD_CONFIG" || true
+        # UsePAM is off unless set, and without it pam_env gives SSH sessions none of the renter's /etc/environment
+        [ ! -f "${LIUM_PAM_SSHD:-/etc/pam.d/sshd}" ] || printf 'UsePAM yes\n' >> "$SSHD_CONFIG" || true
+    fi
     harden_sshd_config
 }
 
@@ -621,7 +628,8 @@ watchdog_loop() {
 spawn_watchdog() {
     if [ -f "$WATCHDOG_PIDFILE" ]; then
         watchdog_pid="$(cat "$WATCHDOG_PIDFILE" 2>/dev/null || true)"
-        if [ -n "${watchdog_pid:-}" ] && kill -0 "$watchdog_pid" 2>/dev/null; then
+        # /run outlives a container restart, where the recorded number can be another process's
+        if [ -n "${watchdog_pid:-}" ] && grep -qs -e --watchdog-loop "/proc/$watchdog_pid/cmdline"; then
             log "sshd watchdog already running with pid $watchdog_pid"
             return 0
         fi
@@ -646,7 +654,7 @@ spawn_watchdog() {
 spawn_extras_install() {
     [ -f "$EXTRAS_DONE" ] && return 0
     extras_pid="$(cat "$EXTRAS_PIDFILE" 2>/dev/null || true)"
-    if [ -n "${extras_pid:-}" ] && kill -0 "$extras_pid" 2>/dev/null; then
+    if [ -n "${extras_pid:-}" ] && grep -qs -e --install-extras "/proc/$extras_pid/cmdline"; then
         return 0
     fi
     if command -v nohup >/dev/null 2>&1; then

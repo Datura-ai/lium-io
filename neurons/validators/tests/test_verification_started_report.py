@@ -415,7 +415,7 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
         return (
             True,
             [SimpleNamespace(event="ok", model_dump=lambda: {})],
-            SimpleNamespace(success=True),
+            SimpleNamespace(success=True, ssh_reopens=[]),
         )
 
     factory = SimpleNamespace(
