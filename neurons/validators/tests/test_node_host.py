@@ -914,3 +914,20 @@ async def test_streamer_drains_stderr_while_stdout_is_open(monkeypatch):
             status, error = await service._stream_process_output(process, "build")
     assert not status and error == "warning\n" * 2048
     assert any(log["log_text"] == "finished" for log in service.logs_queue)
+
+
+@pytest.mark.asyncio
+async def test_streamer_keeps_only_the_end_of_a_long_stderr(monkeypatch):
+    from services import docker_service
+
+    monkeypatch.setattr(docker_service, "STDERR_KEPT_LINES", 3)
+
+    async def handle(process):
+        process.stderr.write(b"\n" * 2048 + b"BUILD_FAILED_RC=1\n")
+        process.exit(0)
+
+    async with _command_connection(monkeypatch, handle) as ssh:
+        result = await docker_service.DockerService(None, None, None).execute_and_stream_logs(
+            ssh, "noisy", "build", "Building", raise_exception=False
+        )
+    assert result == (False, "\n\nBUILD_FAILED_RC=1\n")

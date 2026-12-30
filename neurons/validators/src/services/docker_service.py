@@ -16,7 +16,7 @@ import secrets
 import shlex
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
@@ -372,6 +372,7 @@ LOG_STREAM_INTERVAL = 0.5  # 500ms — keeps build-log p95 emit→publish under 
 LOG_BATCH_MAX_BYTES = 512 * 1024
 LOG_LINE_MAX_CHARS = 16 * 1024
 LOG_QUEUE_MAX_LINES = 100_000  # not yet published; above it the newest line replaces the one before
+STDERR_KEPT_LINES = 10_000  # of one command, from the end; short lines cost far more memory than their text
 
 
 def log_batches(
@@ -7309,7 +7310,7 @@ class DockerService:
         return status, error
 
     async def _stream_process_output(self, process, log_tag, check_exit_status: bool = False):
-        errors = []
+        errors = deque(maxlen=STDERR_KEPT_LINES)
 
         async def drain(stream, log_status):
             async for line in stream:
