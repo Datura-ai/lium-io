@@ -561,15 +561,34 @@ class ResticStorageRunner:
             snapshots = json.loads(probe.stdout)
         except json.JSONDecodeError as error:
             raise ResticOperationError("backup repository probe returned invalid JSON") from error
-        if not isinstance(snapshots, list) or not any(
-            isinstance(snapshot, dict)
-            and isinstance(snapshot.get("id"), str)
-            and snapshot["id"].startswith(snapshot_id)
-            for snapshot in snapshots
-        ):
+        snapshot = next(
+            (
+                entry
+                for entry in (snapshots if isinstance(snapshots, list) else [])
+                if isinstance(entry, dict) and str(entry.get("id")).startswith(snapshot_id)
+            ),
+            None,
+        )
+        if snapshot is None:
             raise ResticOperationError(
                 f"backup snapshot {snapshot_id} does not exist",
                 error_code="RESTIC_SNAPSHOT_MISSING",
+            )
+        if self._operation.workspace.mode is WorkspaceMode.CONTAINER:
+            self._require_free_space((snapshot.get("summary") or {}).get("total_bytes_processed") or 0)
+
+    def _require_free_space(self, needed_bytes: int) -> None:
+        """DAH-8883: only here is the target's own filesystem known: under Sysbox the backend's disk reading adds the
+        pod's inner Docker mount to its main disk. Nothing is written yet, so the target stays usable after a refusal."""
+        path = self._workspace.path
+        target = Path("/proc", str(self._workspace.pid), "root", *path.parts[1:])
+        while not target.exists():  # restic creates the missing folders
+            target = target.parent
+        space = os.statvfs(target)
+        free_bytes = space.f_bavail * space.f_frsize
+        if needed_bytes > free_bytes:
+            raise ResticOperationError(
+                f"this backup needs {needed_bytes / 1024**3:.1f} GB, but {path} has only {free_bytes / 1024**3:.1f} GB free"
             )
 
     def _backup(self) -> ResticResult:
