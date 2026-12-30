@@ -445,7 +445,7 @@ class SettlementService:
             raw = await self.redis_service.get(UNLANDED_WINDOW_KEY)
         except Exception as exc:
             if allow_unavailable and isinstance(exc, (OSError, redis.exceptions.RedisError)):
-                self.log.warning("[settlement] saved window unavailable, continuing live weights in off mode", error=str(exc))
+                self.log.warning("[settlement] saved window unavailable, continuing live weights", error=str(exc))
                 self._live_sent_window_unread = True
                 return True
             self.log.error("[settlement] cannot read the saved window", error=str(exc))
@@ -503,9 +503,9 @@ class SettlementService:
         """Resolve any earlier landing before a live submission can replace LastUpdate.
         If it never landed, persist the window without a chain baseline until enforce retries it.
         """
-        # Default validators must keep submitting during Redis outages. An enforce rollback
+        # Live weights must keep going out during Redis outages. An enforce rollback
         # requires both settlement keys drained first. Never ignore a known or malformed window.
-        allow_unavailable = settings.SETTLEMENT_MODE == "off" and not self._unacknowledged_inclusions
+        allow_unavailable = settings.SETTLEMENT_MODE in ("off", "shadow") and not self._unacknowledged_inclusions
         if not await self._load_unlanded_window(allow_unavailable=allow_unavailable):
             return False
         if self._unlanded_window is None or self._unlanded_window[1] is None:
@@ -562,9 +562,9 @@ class SettlementService:
         index, tempo, _ = await self.current_tempo()
         if index == getattr(self, "_settled_tempo_done", None):
             return
-        if self._unlanded_window is not None:
+        if self._unlanded_window is not None or self._live_sent_window_unread:
             # a later window fetched now would take over the refunds this one still pays when enforce retries it
-            self.log.warning("[settlement] shadow: a settled window waits to land; not compared", tempo_index=index)
+            self.log.warning("[settlement] shadow: saved window pending or unread; not compared", tempo_index=index)
             return
         window = await self._fetch_settled_window(index, tempo)
         if window is None:

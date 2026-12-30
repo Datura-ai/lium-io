@@ -1024,13 +1024,20 @@ async def test_live_waits_if_newly_discovered_landing_cannot_be_saved(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
-async def test_window_read_outage_only_allows_default_live_mode(monkeypatch, mode):
+async def test_window_read_outage_allows_live_weights_but_no_window_fetch(monkeypatch, mode):
     monkeypatch.setattr("core.config.settings.DRY_RUN", False)
     monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", mode)
     validator = _restart_with_window({}, [])
-    validator.redis_service.get.side_effect = redis.exceptions.ConnectionError("redis down")
+
+    def read(key):
+        if key == UNLANDED_WINDOW_KEY:
+            raise redis.exceptions.ConnectionError("saved window unavailable")
+        return None
+
+    validator.redis_service.get.side_effect = read
     await validator.set_weights_if_due()
-    assert validator.subtensor_client.set_weights.await_count == int(mode == "off")
+    assert validator.subtensor_client.set_weights.await_count == int(mode in ("off", "shadow"))
+    validator.backend_client.get_settled_weights.assert_not_awaited()
     validator.redis_service.set.assert_not_awaited()
 
 
