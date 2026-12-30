@@ -4,6 +4,7 @@ import contextvars
 import dataclasses
 import enum
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -136,7 +137,7 @@ from services.container_cleanup import (
     rented_list_unknown_reason,
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
-from services.node_host import node_owner, node_ssh_connect
+from services.node_host import COMMAND_OUTPUT_LIMIT, node_owner, node_ssh_connect
 from services.default_docker_image_digest_service import OCI_OR_DOCKER_MANIFEST_ACCEPT, fetch_image_digest
 from services.gpu_power_limit import (
     NVIDIA_SMI_TIMEOUT_SECONDS,
@@ -372,6 +373,7 @@ LOG_STREAM_INTERVAL = 0.5  # 500ms — keeps build-log p95 emit→publish under 
 # at most 96 KiB once escaped.
 LOG_BATCH_MAX_BYTES = 512 * 1024
 LOG_LINE_MAX_CHARS = 16 * 1024
+LOG_QUEUE_MAX_LINES = 100_000  # not yet published; above it the newest line replaces the one before
 
 
 def log_batches(
@@ -7271,7 +7273,7 @@ class DockerService:
     ) -> tuple[bool, str]:
         """Run `command` over ssh, streaming its output to the pod log.
 
-        A step fails on stderr output or on the streamer's `timeout`. With
+        A step fails on stderr output, an output limit or the streamer's `timeout`. With
         `check_exit_status=True` it also fails on any non-zero exit status,
         or none at all (the process ended on a signal): a command killed
         silently (`timeout -k` sends SIGKILL, exit 137, nothing on stderr)
@@ -7327,17 +7329,25 @@ class DockerService:
         return status, error
 
     async def _stream_process_output(self, process, log_tag, check_exit_status: bool = False):
-        status = True
-        error = ''
+        errors = io.StringIO()  # one text, not a list: millions of short lines cost far more memory than their text
 
-        async for line in process.stdout:
-            await self.stream_log(line.strip(), "success", log_tag)
+        async def drain(stream, log_status):
+            async for line in stream:
+                if not line:  # asyncssh: the other stream has paused the channel; without a yield this spins forever
+                    await asyncio.sleep(0)
+                    continue
+                text = line.strip()
+                if log_status == "error":
+                    errors.write(text + "\n")
+                await self.stream_log(text, log_status, log_tag)
 
-        async for line in process.stderr:
-            status = False
-            error += line.strip() + "\n"
-            await self.stream_log(line.strip(), "error", log_tag)
+        await asyncio.gather(drain(process.stdout, "success"), drain(process.stderr, "error"))
+        if getattr(process, "output_limit_exceeded", False) is True:
+            await self.stream_log(COMMAND_OUTPUT_LIMIT, "error", log_tag)
+            return False, COMMAND_OUTPUT_LIMIT
 
+        error = errors.getvalue()
+        status = not error
         if check_exit_status:
             # Both streams are at EOF; the exit status arrives with the
             # channel close, so wait for it before reading.
@@ -11439,6 +11449,8 @@ class DockerService:
                 stdin_data=f"{jupyter_token}\n",
             )
 
+        if not status and error == COMMAND_OUTPUT_LIMIT:
+            raise Exception(error)
         # Only raise exception for actual errors, not warnings or info messages
         if not status and error and any(keyword.lower() in error.lower() for keyword in [
             "Error", "FATAL", "CRITICAL", "Traceback", "Exception",
@@ -12646,6 +12658,8 @@ class DockerService:
                 check_exit_status=True,
             )
             if not ok:
+                if err == COMMAND_OUTPUT_LIMIT:
+                    return CustomBuildOutcome(False, "build_egress_setup", err)
                 # Cannot guarantee egress filtering -> never run the build open.
                 logger.error(
                     _m(
@@ -12722,15 +12736,14 @@ class DockerService:
                     ),
                     exc_info=True,
                 )
-                # asyncssh reports output it cannot decode this way: the build did run
-                if isinstance(exc, asyncssh.ProtocolError) and "codec can't decode" in str(exc):
-                    return CustomBuildOutcome(False, "docker_build", "the build printed output that is not valid UTF-8")
                 # a TCP reset arrives as the socket's own error
                 if isinstance(exc, asyncssh.ConnectionLost | asyncssh.ProtocolError | ConnectionError):
                     return CustomBuildOutcome(False, "build_ssh_lost", CUSTOM_BUILD_SSH_LOST_REASON)
                 # the build never started, so the renter's Dockerfile is not the cause: docker_build would tell them so
                 return CustomBuildOutcome(False, "build_exec", "build command could not be run on the executor")
             if not ok:
+                if err == COMMAND_OUTPUT_LIMIT:
+                    return CustomBuildOutcome(False, "docker_build", err)
                 # A build that printed "process timed out" and failed carries BUILD_FAILED_RC= too;
                 # only the streamer's bare sentinel is a timeout.
                 if stream_timed_out(err):
@@ -12814,6 +12827,8 @@ class DockerService:
             finally:
                 export_reporter.cancel()
             if not ok:
+                if err == COMMAND_OUTPUT_LIMIT:
+                    return CustomBuildOutcome(False, "build_export", err)
                 if stream_timed_out(err):
                     return CustomBuildOutcome(False, "build_timeout", f"image export exceeded {export_timeout_s} s")
                 # The stderr here is the HOST daemon's `docker load` (paths, disk state), not the
@@ -16353,6 +16368,8 @@ class DockerService:
 
     async def stream_log(self, log_msg:str, log_status: str, log_tag: str):
         async with self.lock:
+            if len(self.logs_queue) >= LOG_QUEUE_MAX_LINES:
+                self.logs_queue.pop()
             self.logs_queue.append(
                 {
                     "log_text": log_msg,

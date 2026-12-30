@@ -10806,6 +10806,18 @@ async def test_create_container_filler_skips_encrypted_volume_setup(
 
 
 @pytest.mark.asyncio
+async def test_run_jupyter_fails_when_the_launch_exceeds_the_output_limit(docker_service):
+    docker_service.execute_and_stream_logs = AsyncMock(
+        side_effect=[(True, ""), (True, ""), (False, "Command output over the limit")]
+    )
+    with pytest.raises(Exception, match="Command output over the limit"):
+        await docker_service.run_jupyter(
+            ssh_client=AsyncMock(), container_name="pod_test", jupyter_token="token",
+            jupyter_port=8888, log_tag="test", log_extra={}, local_volume=None,
+        )
+
+
+@pytest.mark.asyncio
 async def test_run_jupyter_with_encrypted_volume_installs_into_plaintext_mount(
     docker_service,
 ):
