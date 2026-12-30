@@ -437,6 +437,8 @@ HOST_PID1_MOUNTINFO = "/proc/1/mountinfo"
 HOST_PROC_GPU_INFO_CMD = (
     f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
 )
+# every card of the server, also those of another executor on it
+SERVER_GPU_INFO_CMD = f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
 # The driver can number the cards differently at each boot, and Docker looks a device's path up again at every container
 # start. A link named by the card's UUID keeps a container on the cards it was created with. The links are in the
 # host's /dev, so a boot removes them: Docker refuses the start until link_gpus has made them for the new numbers.
@@ -718,6 +720,12 @@ async def query_gpu_minor_map_from_proc(
             f"exit_status={res.exit_status}, stdout={res.stdout!r}, stderr={res.stderr!r}"
         )
     return _parse_uuid_minor_csv(res.stdout)
+
+
+async def has_lowest_uuid_gpu_of_server(ssh: asyncssh.SSHClientConnection, gpu_uuids: Sequence[str]) -> bool:
+    """False also when the server's list is empty."""
+    res = await ssh.run(SERVER_GPU_INFO_CMD, timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS)
+    return min(_parse_uuid_minor_csv(res.stdout), default=None) in gpu_uuids
 
 
 async def _query_gpu_minor_map_from_nvidia_smi_xml(

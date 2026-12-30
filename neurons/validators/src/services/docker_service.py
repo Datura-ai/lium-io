@@ -220,6 +220,7 @@ from services.loopback_plugin_setup import (
 from services.nvidia_devices import (
     COUNTED_HOST_GPU_LIST_CMD,
     build_gpu_docker_config_for_executor,
+    has_lowest_uuid_gpu_of_server,
     is_missing_gpu_link_error,
     link_gpus,
     parse_complete_counted_gpu_list,
@@ -10383,10 +10384,20 @@ class DockerService:
             )
 
     async def install_nvenc_library_with_rental_docker(
-        self, docker_client: RentalDockerSdkClient, *, container_name: str, log_extra: dict
+        self,
+        docker_client: RentalDockerSdkClient,
+        ssh_client: asyncssh.SSHClientConnection,
+        *,
+        gpu_uuids: list[str],
+        container_name: str,
+        log_extra: dict,
     ) -> None:
-        """Lets NVENC and NVDEC work in a pod with a part of the server's GPUs (assets/nvenc_own_gpus.c). Best effort."""
+        """Lets NVENC and NVDEC work in a pod without the server's lowest-UUID GPU (assets/nvenc_own_gpus.c).
+
+        A pod that has that GPU works without the library. Best effort."""
         try:
+            if await has_lowest_uuid_gpu_of_server(ssh_client, gpu_uuids):
+                return
             await exec_logged_rental_docker_sdk_operation(
                 docker_client=docker_client,
                 operation="exec_install_nvenc_library",
@@ -15464,7 +15475,11 @@ class DockerService:
                     if partial_rental and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL:
                         nvenc_library = asyncio.create_task(
                             self.install_nvenc_library_with_rental_docker(
-                                docker_client, container_name=container_name, log_extra=default_extra
+                                docker_client,
+                                ssh_client,
+                                gpu_uuids=payload.gpu_uuids,
+                                container_name=container_name,
+                                log_extra=default_extra,
                             )
                         )
                     current_step = "ssh_bootstrap"

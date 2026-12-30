@@ -34,7 +34,7 @@ COPY --from=executor_setup src/ src/executor_payloads/
 COPY --from=executor_setup nvidia_docker_sysbox_setup.sh /app/executor_setup/
 # the pod's run_jupyter.sh, the apt-lock-aware one, whatever executor version the node runs (docker_service)
 COPY --from=executor_setup run_jupyter.sh /app/executor_setup/
-# loaded in pods with a part of a server's GPUs (docker_service); gnu11 keeps it loadable on Ubuntu 20.04's glibc
+# loaded in pods without the server's lowest-UUID GPU (docker_service); gnu11 keeps it loadable on Ubuntu 20.04's glibc
 RUN gcc -std=gnu11 -O2 -shared -fPIC -s -o /app/executor_setup/liblium-nvenc.so src/services/assets/nvenc_own_gpus.c
 
 RUN mv libdmcompverify.so /usr/lib/

@@ -5,6 +5,7 @@ from neurons.validators.src.services.nvidia_devices import (
     HOST_PID1_ROOT,
     HOST_PROC_GPU_INFO_CMD,
     LINK_GPUS_CMD,
+    SERVER_GPU_INFO_CMD,
     MissingRentedGpuError,
     _query_gpu_nodes_for_uuids,
     _query_shared_nodes,
@@ -218,7 +219,7 @@ def test_the_minor_lookup_reads_this_executors_cards_through_pid_1_and_the_conta
         (root / bus).mkdir(parents=True)
         (root / bus / "information").write_text(f"Model: X\nGPU UUID: {uuid}\nDevice Minor: {minor}\n")
 
-    def run():
+    def run(cmd=cmd):
         res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=False)
         return res.returncode, res.stdout
 
@@ -227,6 +228,9 @@ def test_the_minor_lookup_reads_this_executors_cards_through_pid_1_and_the_conta
     card(host, "0000:01:00.0", "GPU-aaa", 0)
     card(host, "0000:02:00.0", "GPU-bbb", 1)  # another executor's card on the same host
     assert run() == (0, "GPU-aaa, 0\n")
+    # the lowest UUID of the server is looked for among all its cards
+    server_cmd = SERVER_GPU_INFO_CMD.replace(HOST_PID1_ROOT, str(host_root)).replace(gpus, str(container))
+    assert run(server_cmd) == (0, "GPU-aaa, 0\nGPU-bbb, 1\n")
 
 
 @pytest.mark.parametrize("own_pid_namespace", [False, True])
