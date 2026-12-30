@@ -509,8 +509,16 @@ def test_without_a_driver_the_pci_id_picks_the_module(tmp_path, pci_id, package)
     assert f"sudo apt-get install -y {package}" in out
 
 
-def test_the_audio_function_of_a_card_does_not_pick_the_open_module(tmp_path):
-    files = _gpu("1DB6") | {"sys/bus/pci/devices/0000:17:00.1/uevent": "PCI_CLASS=40300\nPCI_ID=10DE:2F80\n"}
+@pytest.mark.parametrize(
+    "other",
+    [
+        "PCI_CLASS=40300\nPCI_ID=10DE:2F80\n",   # audio function of an older card
+        "DRIVER=vfio-pci\nPCI_CLASS=30200\nPCI_ID=10DE:2901\n",   # B200 handed to a virtual machine
+    ],
+)
+def test_a_device_this_host_does_not_drive_does_not_pick_the_open_module(tmp_path, other):
+    # one is read before the V100 and one after it
+    files = _gpu("1DB6") | {f"sys/bus/pci/devices/0000:{slot}:00.0/uevent": other for slot in ("16", "18")}
     _, out, _ = run_check(tmp_path, "check_nvidia_driver", files=files, without=("nvidia-smi",))
     assert "sudo apt-get install -y nvidia-driver-580-server &&" in out
 
@@ -572,7 +580,7 @@ def test_a_disk_ubuntus_installer_left_unused_is_named_as_the_fix(tmp_path, monk
     assert ("sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv" in out) == offered
 
 
-def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images="", classic_container=False, failing=""):
+def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_device="2", images="", classic_container=False, failing="", config="{}", flags=""):
     """data-root on a 200 GB disk, Docker 29's image store on the system disk with 46 GB free."""
     bin_dir = _bin_dir(tmp_path, with_jq=False)
     for name, body in {
@@ -583,13 +591,14 @@ def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_dev
             "images -q") echo -n "{images}" ;;
             "image inspect"*) exit 1 ;;
             esac""",
+        "systemctl": f'echo "{{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// {flags} ; }}"',
         "stat": f'case "$*" in "-f "*) echo {root_fs} ;; *containerd) echo 1 ;; *) echo {root_device} ;; esac',
         "df": 'echo header; case "$*" in *containerd) free=46 ;; *) free=190 ;; esac; echo "/dev/x 1 1 $((free * 1048576)) 1% /"',
     }.items():
         (bin_dir / name).unlink(missing_ok=True)  # may be a link to the real tool
         (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
         (bin_dir / name).chmod(0o755)
-    files = {"var/lib/containerd/.keep": "", "var/lib/docker/.keep": ""}
+    files = {"var/lib/containerd/.keep": "", "var/lib/docker/.keep": "", "etc/docker/daemon.json": config}
     if classic_container:
         files["var/lib/docker/containers/abc123/config.v2.json"] = "{}"
     return files
@@ -606,6 +615,8 @@ def _host_with_docker_on_its_own_disk(tmp_path, *, root_fs="ext2/ext3", root_dev
         ({"root_fs": "btrfs"}, True),
         ({"root_fs": "zfs"}, False),         # Ubuntu 22.04's ZFS can't carry overlay2
         ({"root_device": "1"}, False),       # one disk: nothing to win
+        ({"config": '{"storage-driver": "overlayfs"}'}, False),   # Docker would not start without its store
+        ({"flags": "--storage-driver=overlayfs"}, False),
     ],
 )
 def test_the_images_go_to_the_owners_docker_disk_only_while_docker_is_empty(tmp_path, monkeypatch, host, moves):

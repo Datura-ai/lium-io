@@ -1616,8 +1616,9 @@ nvidia_driver_package() {
     # the open module would otherwise be switched to the closed one by the FIX command. Its PCI ids start at 2900, here
     # without any driver; by name lspci misses them, the lists of Ubuntu 22.04 and 24.04 are older than Blackwell.
     # Display classes only (0300, 0302): an older card's audio function can have an id above 2900
+    # A card on vfio-pci belongs to a virtual machine, this host's driver never runs it
     if grep -q "Open Kernel Module" "$(host_path /proc/driver/nvidia/version)" 2>/dev/null \
-        || awk 'FNR == 1 {gpu = 0} /^PCI_CLASS=30[02]/ {gpu = 1} gpu && /^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])/ {found = 1} END {exit !found}' \
+        || awk 'FNR == 1 {gpu = 0; vm = /^DRIVER=vfio-pci$/} /^PCI_CLASS=30[02]/ {gpu = !vm} gpu && /^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])/ {found = 1} END {exit !found}' \
             "$(host_path /sys/bus/pci/devices)"/*/uevent 2>/dev/null; then
         echo nvidia-driver-580-server-open
     else
@@ -1831,6 +1832,9 @@ data_root_should_hold_the_images() {
     held=$(docker ps -aq 2>&1 && docker images -q 2>&1) || return 1   # a listing that failed says nothing about Docker
     [ -z "$held" ] || return 1
     ! compgen -G "$root/containers/*/config.v2.json" >/dev/null || return 1   # containers the other store hides
+    # a storage driver the owner pinned for this store (overlayfs) is unknown without it: Docker would not start again
+    ! grep -qE -- '"storage-driver"| (-s|--storage-driver)[= ]' <<<"$(cat "$(host_path /etc/docker/daemon.json)" 2>/dev/null
+        systemctl show -p ExecStart --value docker 2>/dev/null)" || return 1
     case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs | btrfs) ;; *) return 1 ;; esac
     [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
     [ "$(df -Pk "$root" | awk 'NR == 2 {print $4}')" -gt "$(df -Pk "$store" | awk 'NR == 2 {print $4}')" ]
