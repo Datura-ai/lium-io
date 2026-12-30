@@ -107,7 +107,7 @@ class IdleDiskWriteCheck:
     """DAH-5320: the disk a renter's container writes to, on idle and filler nodes. A renter's pod on a node crawled
     because the docker root disk wrote 12.8 MB/s with fsync; RentedThroughputCheck only reads rented nodes.
 
-    Once a day per node at a per-node phase (again an hour after a slow reading), last in the pipeline (after VerifyX,
+    Once a day per node at a per-node phase (again an hour later while the last reading is slow), last in the pipeline (after VerifyX,
     the matmul, rental verification and the rental probe, so it never takes their time): unless the disks under the docker root already move
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S, a throwaway container writes RentedThroughputCheck's DISK_PROBE_BYTES with
     fsync into its writable layer. Logs IDLE_DISK_WRITE with the MB/s, the card, the provider and a shadow verdict
@@ -158,7 +158,9 @@ class IdleDiskWriteCheck:
             # sent this cycle even if Redis then fails to keep it
             what["reading"] = (disk.mb_per_s, time.time())
             verdict = "fail" if disk.mb_per_s < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S else "pass"
-        if verdict != "fail":
+        # a write that measured nothing leaves the last reading standing: after a slow one it is tried again in an hour
+        reading = what.get("reading") or await _last_reading(ctx)
+        if reading is None or reading[0] >= settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S:
             await ctx.services.redis.set(key, str(started_at), ex=2 * INTERVAL_SECONDS)
         gpu_details = ctx.state.gpu_details or ctx.state.specs.get("gpu", {}).get("details", [])
         logger.info(
