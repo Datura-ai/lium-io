@@ -93,6 +93,7 @@ async def test_hostname_re_pointed_to_another_machine_is_refused(two_machines):
     assert not result.passed
     assert result.event.reason_code == "NODE_ACCOUNT_MISMATCH"
     assert result.updates == refused_idle(HOST_KEY_PART)
+    assert "records the new SSH host key and keeps the Node ID and history" in result.event.remediation
 
 
 async def test_ip_addressed_node_is_unchanged(two_machines):
