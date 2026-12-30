@@ -1524,7 +1524,7 @@ async def test_an_emptied_workspace_gets_the_images_files_before_the_second_crea
     first = client.run_container.await_args_list[0].args[0]
     workspace = first.volumes[0]
     (fill,) = [command for command in ssh_client.commands if "tar -xpf -" in command]
-    assert f"-w {workspace.target} {first.image} true" in fill and f'cp "$c":{workspace.target}/. -' in fill
+    assert f"-w {workspace.target} {first.image} true" in fill and f'cp -L "$c":{workspace.target} -' in fill
     assert f"-v {workspace.source}:/v " in fill and 'rm -fv "$c"' in fill
     assert client.run_container.await_count == 2 - fill_exit
     assert isinstance(result, FailedContainerRequest) is bool(fill_exit)
@@ -1610,13 +1610,13 @@ def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files
 def test_an_emptied_workspace_is_filled_with_all_of_the_images_files_or_none(tmp_path, stream, whole):
     packed = io.BytesIO()
     with tarfile.open(fileobj=packed, mode="w") as tar:
-        for name in ("./", "./.profile", "./a b/", "./a b/-x"):
+        for name in ("root/", "root/.profile", "root/a b/", "root/a b/-x"):
             member = tarfile.TarInfo(name)
             member.type, member.mode = (tarfile.DIRTYPE, 0o755) if name.endswith("/") else (tarfile.REGTYPE, 0o640)
             member.size = 0 if name.endswith("/") else 600
             tar.addfile(member, io.BytesIO(b"x" * member.size))
     archive = packed.getvalue()
-    # "./" is one block, a file a header and two blocks
+    # "root/" is one block, a file a header and two blocks
     end = {"all": None, "no mark": None, "cut after the first file": 2048, "cut in a file": 1300, "nothing": 0}[stream]
     sent = archive[:end] + (docker_service_module._IMAGE_FILES_MARK.encode() if stream == "all" else b"")
     (tmp_path / ".lium-image-volumes/%2Fd").mkdir(parents=True)
@@ -1627,6 +1627,40 @@ def test_an_emptied_workspace_is_filled_with_all_of_the_images_files_or_none(tmp
     left = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*"))
     files = [".profile", "a b", "a b/-x"] if whole else []
     assert left == sorted([".lium-image-volumes", ".lium-image-volumes/%2Fd", *files])
+
+
+@pytest.mark.parametrize("folder_is_a_file", [False, True])
+def test_an_emptied_workspace_is_filled_as_docker_fills_a_new_volume(tmp_path, folder_is_a_file):
+    # the image directory's own mode, and an image that has a .lium-image-volumes itself
+    image, workspace = tmp_path / "image", tmp_path / "workspace"
+    ours = image / ".lium-image-volumes"
+    for name in ("%2Fother/x", ".image-files/old", "%2Fd" if folder_is_a_file else "%2Fd/seed"):
+        (ours / name).parent.mkdir(parents=True, exist_ok=True)
+        (ours / name).write_text("image")
+    (image / "welcome").write_text("image")
+    image.chmod(0o750)
+    (workspace / ".lium-image-volumes/%2Fd").mkdir(parents=True)
+    (workspace / ".lium-image-volumes/%2Fe").mkdir()
+    workspace.chmod(0o755)
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w") as tar:
+        tar.add(image, arcname="my files")
+
+    done = subprocess.run(
+        ["sh", "-c", docker_service_module._FILL_WORKSPACE_SCRIPT],
+        cwd=workspace, input=packed.getvalue() + docker_service_module._IMAGE_FILES_MARK.encode(),
+    )
+
+    left = {str(path.relative_to(workspace)) for path in workspace.rglob("*")}
+    folders = {".lium-image-volumes", ".lium-image-volumes/%2Fd", ".lium-image-volumes/%2Fe"}
+    if folder_is_a_file:
+        assert (done.returncode, left) == (1, folders)
+        return
+    assert done.returncode == 0
+    assert left == folders | {
+        "welcome", ".lium-image-volumes/%2Fd/seed", ".lium-image-volumes/%2Fother", ".lium-image-volumes/%2Fother/x"
+    }
+    assert workspace.stat().st_mode & 0o7777 == 0o750
 
 
 @pytest.mark.asyncio
