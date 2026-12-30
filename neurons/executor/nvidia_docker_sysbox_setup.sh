@@ -1832,6 +1832,9 @@ data_root_should_hold_the_images() {
     held=$(docker ps -aq 2>&1 && docker images -q 2>&1) || return 1   # a listing that failed says nothing about Docker
     [ -z "$held" ] || return 1
     ! compgen -G "$root/containers/*/config.v2.json" >/dev/null || return 1   # containers the other store hides
+    # a storage driver the owner pinned for this store (overlayfs) is unknown without it: Docker would not start again
+    ! grep -qE -- '"storage-driver"| (-s|--storage-driver)[= ]' <<<"$(cat "$(host_path /etc/docker/daemon.json)" 2>/dev/null
+        systemctl show -p ExecStart --value docker 2>/dev/null)" || return 1
     case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs | btrfs) ;; *) return 1 ;; esac
     [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
     [ "$(df -Pk "$root" | awk 'NR == 2 {print $4}')" -gt "$(df -Pk "$store" | awk 'NR == 2 {print $4}')" ]
