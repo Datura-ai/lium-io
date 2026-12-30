@@ -62,6 +62,7 @@ from .task_time import task_seconds_left
 from .port_count import (
     port_count_below_listing_floor,
     port_floor_what,
+    port_shortfall_remediation,
     split_port_shortfall,
     split_ports_event,
     verdict_withheld_template,
@@ -698,6 +699,7 @@ class TenantEnforcementCheck:
                             ctx=ctx,
                             check_id=self.check_id,
                             what={**port_floor_what(ctx.state, port_count_below_floor), "stale_pod": stale_what},
+                            remediation=port_shortfall_remediation(ctx.state),
                             extra=extra,
                         )
                         return with_pod_states(
