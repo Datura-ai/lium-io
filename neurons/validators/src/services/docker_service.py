@@ -1462,6 +1462,7 @@ _RENTAL_PROBE_CONTAINER_START_STEP = "container_start"
 # create_container steps before the validator reached the host: a drop there is the validator's own route
 # (rental_probe._CREATE_STEPS_BEFORE_THE_HOST)
 _CREATE_STEPS_BEFORE_THE_HOST = frozenset({"ssh_connect", "docker_sdk_ssh_host_key"})
+_SECOND_SSH_CONNECT_SECONDS = 30
 
 
 class RentalEgressGuardRefused(RuntimeError):
@@ -13097,7 +13098,7 @@ class DockerService:
     @staticmethod
     async def _connect_ssh_and_docker(
         connections: AsyncExitStack,
-        ssh_connect: AbstractAsyncContextManager[asyncssh.SSHClientConnection],
+        ssh_connect: Callable[[], AbstractAsyncContextManager[asyncssh.SSHClientConnection]],
         docker_connect: AbstractAsyncContextManager[RentalDockerSdkClient],
         on_ssh_connected: Callable[[asyncssh.SSHClientConnection], None] | None = None,
         log_extra: dict | None = None,
@@ -13117,7 +13118,7 @@ class DockerService:
 
         async def enter_ssh() -> asyncssh.SSHClientConnection:
             try:
-                ssh_client = await connections.enter_async_context(ssh_connect)
+                ssh_client = await connections.enter_async_context(ssh_connect())
             finally:
                 leg_ms["ssh_connect_ms"] = now_ms() - started_ms
             if on_ssh_connected is not None:
@@ -13131,6 +13132,16 @@ class DockerService:
                 leg_ms["docker_connect_ms"] = now_ms() - started_ms
 
         ssh_outcome, docker_outcome = await asyncio.gather(enter_ssh(), enter_docker(), return_exceptions=True)
+        ssh_second_try = None
+        docker_is_up = not isinstance(docker_outcome, BaseException)
+        if docker_is_up and isinstance(ssh_outcome, (OSError, asyncssh.ConnectionLost)):
+            # DAH-9165: Docker's session to the same sshd is up, so the host answers and only this connect was cut
+            try:
+                async with asyncio.timeout(_SECOND_SSH_CONNECT_SECONDS):
+                    ssh_outcome = await enter_ssh()
+                ssh_second_try = "connected"
+            except Exception as exc:  # noqa: BLE001 - the first error is the one raised below
+                ssh_second_try = repr(exc)[:200]
         if log_extra is not None:
             logger.info(
                 _m(
@@ -13139,7 +13150,8 @@ class DockerService:
                         **log_extra,
                         **leg_ms,
                         "ssh_connected": not isinstance(ssh_outcome, BaseException),
-                        "docker_connected": not isinstance(docker_outcome, BaseException),
+                        "ssh_second_try": ssh_second_try,
+                        "docker_connected": docker_is_up,
                     }),
                 )
             )
@@ -13774,7 +13786,8 @@ class DockerService:
                     connections.callback(digest_lookup.cancel)
                 ssh_client, docker_client = await self._connect_ssh_and_docker(
                     connections,
-                    connect_with_phase_timing(
+                    partial(
+                        connect_with_phase_timing,
                         log_extra=default_extra,
                         host=executor_info.address,
                         port=executor_info.ssh_port,

@@ -76,10 +76,43 @@ async def test_each_leg_logs_its_own_connect_time_even_when_one_fails(monkeypatc
     with pytest.raises(ConnectionError):
         async with AsyncExitStack() as stack:
             await DockerService._connect_ssh_and_docker(
-                stack, _ssh_context(rec), _docker_context(rec, fail=True), log_extra={"executor_id": "e1"}
+                stack, lambda: _ssh_context(rec), _docker_context(rec, fail=True), log_extra={"executor_id": "e1"}
             )
 
     (line,) = [c.args[0] for c in info.call_args_list if str(c.args[0]) == "Create SSH legs timed"]
     assert line.extra["executor_id"] == "e1"
     assert line.extra["ssh_connect_ms"] >= 0 and line.extra["docker_connect_ms"] >= 0
     assert (line.extra["ssh_connected"], line.extra["docker_connected"]) == (True, False)
+
+
+async def _connect(ssh_attempts: list, *, docker_fails: bool = False):
+    rec = _Recorder()
+    dialled = []
+
+    def ssh_connect():
+        dialled.append(ssh_attempts[len(dialled)])
+        return _ssh_context(rec, fail=dialled[-1])
+
+    async with AsyncExitStack() as stack:
+        outcome = await DockerService._connect_ssh_and_docker(
+            stack, ssh_connect, _docker_context(rec, fail=docker_fails), on_ssh_connected=rec.events.append
+        )
+    return outcome, dialled, rec.events
+
+
+@pytest.mark.asyncio
+async def test_a_cut_ssh_connect_gets_one_more_while_the_docker_session_is_up():
+    outcome, dialled, events = await _connect([True, False])
+
+    assert outcome == ("ssh-client", "docker-client")
+    assert events.count("ssh-client") == 1  # the early probes start once
+    assert events[-2:] == ["ssh:exit", "docker:exit"]
+
+    with pytest.raises(ConnectionError, match="sshd refused"):
+        await _connect([True, True])
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_cuts_both_connects_is_not_dialled_again():
+    with pytest.raises(ConnectionError, match="sshd refused"):
+        await _connect([True], docker_fails=True)
