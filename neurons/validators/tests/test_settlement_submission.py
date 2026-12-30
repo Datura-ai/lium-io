@@ -62,6 +62,7 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
         # the real client runs the read in a thread, one at a time; here it runs inline
         run_chain_read=AsyncMock(side_effect=lambda chain_read, *args: chain_read(*args)),
         netuid=51,
+        get_time_from_block=AsyncMock(return_value="Unknown"),
     )
     validator.subtensor_client.subtensor.get_subnet_hyperparameters.return_value = MagicMock(
         activity_cutoff=12000

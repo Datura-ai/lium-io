@@ -32,11 +32,13 @@ from core.nvidia_driver import (
 )
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
+from services.node_check_locks import NodeOfMiner
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
 from services.redis_service import (
     RENTAL_PROBE_FAILED_PREFIX,
     RENTAL_PROBE_OK_PREFIX,
     RENTAL_PROBE_PODS_PREFIX,
+    create_started_at_key,
 )
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
@@ -328,6 +330,7 @@ class _ProbeOutcome:
     # A passed probe's teardown, left for RentalProbeCheck.run to start once the verdict is recorded
     teardown: Callable[[], Awaitable[None]] | None = None
     pod_id: str | None = None
+    started_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -497,7 +500,7 @@ class RentalProbeCheck:
         # A renter may have taken the node while the probe ran: their create sweeps our container
         # away and a real rental is proof the node works. Never punish that race, and never
         # punish when the race cannot be ruled out.
-        rented_meanwhile = await _rented_meanwhile(ctx, gate.fillers_beside)
+        rented_meanwhile = await _rented_meanwhile(ctx, gate.fillers_beside, outcome.started_at)
         if rented_meanwhile is None:
             return self._inconclusive(
                 ctx,
@@ -1097,17 +1100,17 @@ def _seconds_beyond(ctx: Context, check) -> float:
         MATRIX_VERIFY_TIMEOUT_SECONDS,
     )
 
-    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
+    from .verifyx import MIN_RUN_SECONDS, SCORING_MARGIN_SECONDS, VerifyXCheck  # these import this module
 
     if isinstance(check, VerifyXCheck):
-        needed = MIN_COLD_RETRY_SECONDS
+        needed = MIN_RUN_SECONDS
     else:
         cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
         waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
         all_cards = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
         # CapabilityCheck then runs the single-card matmul too, killed when it times out
         needed = all_cards + MATRIX_VERIFY_TIMEOUT_SECONDS + MATMUL_KILL_TIMEOUT_SECONDS
-    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
+    return task_seconds_left(ctx) - SCORING_MARGIN_SECONDS - needed
 
 
 async def _probe_container_removed(ctx: Context, first) -> bool:
@@ -1544,12 +1547,13 @@ async def _take_create_lock(ctx: Context) -> _CreateLock | None:
     return _CreateLock(lock, held)
 
 
-async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str]) -> str | None:
+async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str], started_at: float) -> str | None:
     """How the node was taken while the probe ran, "" when it was not, None when that could not be read.
 
     "rented": the backend lists a pod on it now, or this validator holds a pending-pod mark for it (a
     renter's create it is running at this moment; the probe's own mark is already cleared when this
-    runs). "given a filler": the backend lists a filler on it now; a filler's create sent meanwhile
+    runs), or a renter's create began since `started_at`: one that already failed may have removed the
+    probe's container. "given a filler": the backend lists a filler on it now; a filler's create sent meanwhile
     refuses beside `pod_<probe>` (not on its active_container_names) and removes nothing, and its
     pending mark is gone by the time this runs. A filler the probe ran beside (`fillers_beside`) was
     there before it and is not one given meanwhile.
@@ -1568,6 +1572,9 @@ async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str]) -> str
         return "given a filler"
     try:
         if await ctx.services.redis.renting_in_progress(ctx.miner_hotkey, ctx.executor.uuid):
+            return "rented"
+        create_stamp = await ctx.services.redis.get(create_started_at_key(ctx.miner_hotkey, ctx.executor.uuid))
+        if create_stamp is not None and float(create_stamp) >= started_at:
             return "rented"
     except Exception:
         _read_failed(ctx, "its pending-pod marks in Redis after the probe")
@@ -1940,6 +1947,16 @@ async def _step_teardown(
 # Passed probes' teardowns still running: the loop keeps only a weak reference to a task.
 _TEARDOWNS_AFTER_VERDICT: set[asyncio.Task] = set()
 _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
+
+
+def _teardown_task_name(node: NodeOfMiner) -> str:
+    return f"{_TEARDOWN_TASK_PREFIX}{node.miner_hotkey}:{node.executor_id}"
+
+
+def running_teardown_of_node(node: NodeOfMiner) -> asyncio.Task | None:
+    return next((task for task in _TEARDOWNS_AFTER_VERDICT if task.get_name() == _teardown_task_name(node)), None)
+
+
 # executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
 # removed); the deferred proofs wait on it (DAH-7730)
 _TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
@@ -1978,6 +1995,7 @@ async def remove_leftover_probe_containers(ctx: Context) -> list[str]:
                 )
             )
             continue
+        await ctx.services.redis.release_pending_pod_ports(ctx.executor.uuid, pod_id)
         await ctx.services.redis.hdel(key, pod_id)
         _PROBES_IN_FLIGHT.pop(pod_id, None)
         removed.append(container_name)
@@ -1991,7 +2009,8 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     A teardown that does not finish clears the pass stamp, so the next cycle probes the node again, as
     an inconclusive run would; the leftover goes to the by-name removal and the stale-container sweep.
     """
-    task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=f"{_TEARDOWN_TASK_PREFIX}{ctx.miner_hotkey}")
+    node = NodeOfMiner.of(ctx.miner_hotkey, ctx.executor.uuid)
+    task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=_teardown_task_name(node))
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
     _PROBES_IN_FLIGHT[outcome.pod_id] = task
@@ -2000,14 +2019,20 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
         _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
 
 
-async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float) -> None:
-    """Wait for the miner's background teardowns, so they end before the cycle removes the validator's SSH key.
+async def wait_for_teardowns_after_verdict(
+    miner_hotkey: str, max_seconds: float, executor_id: str | None = None
+) -> None:
+    """Wait for the miner's background teardowns (an express run: its one node's), so they end before the cycle removes the validator's SSH key.
 
     A teardown still running when the key goes fails with Permission denied and leaves its container to the
     stale-container sweep. The wait is capped at the teardown's deadline and at max_seconds, the time the miner's job
     has left; a teardown past either is left running.
     """
-    pending = [t for t in _TEARDOWNS_AFTER_VERDICT if t.get_name() == f"{_TEARDOWN_TASK_PREFIX}{miner_hotkey}"]
+    if executor_id is None:
+        pending = [t for t in _TEARDOWNS_AFTER_VERDICT if t.get_name().startswith(f"{_TEARDOWN_TASK_PREFIX}{miner_hotkey}:")]
+    else:
+        teardown = running_teardown_of_node(NodeOfMiner.of(miner_hotkey, executor_id))
+        pending = [teardown] if teardown else []
     if pending and max_seconds > 0:
         await asyncio.wait(pending, timeout=min(_teardown_deadline_seconds(), max_seconds))
 
@@ -2123,8 +2148,10 @@ async def _settle(
 
 
 async def _clear_probe_record(ctx: Context, pod_id: str) -> None:
-    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then
+    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then. The ports go first:
+    # without the record, a renter's create cannot tell that the claim is the probe's
     try:
+        await ctx.services.redis.release_pending_pod_ports(ctx.executor.uuid, pod_id)
         await ctx.services.redis.hdel(_probe_pods_key(ctx), pod_id)
     except Exception:
         logger.warning(

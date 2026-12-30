@@ -1,5 +1,6 @@
 """create_task marks the node's SSH host key verified only when the shell opened with known_hosts pinned to it."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
@@ -7,6 +8,7 @@ import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
 from services.attestation_service import AttestationService, HostPolicyResult
+from services.task.checks import rented_machine
 from services.task.checks.node_account import NodeAccountCheck
 from services.task.models import JobResult, build_msg
 from services.task.service import TaskService
@@ -106,7 +108,8 @@ async def test_pinned_key_keeps_the_account_verdict(rented, accepted, monkeypatc
 
     assert result.ssh_host_key_verified
     assert result.node_account_passed is accepted
-    assert "node_account_passed" not in result.model_dump()
+    assert result.node_account_mismatched is not accepted
+    assert not {"node_account_passed", "node_account_mismatched"} & result.model_dump().keys()
 
 
 @pytest.mark.asyncio
@@ -138,3 +141,28 @@ async def test_a_cycle_whose_reported_host_key_builds_no_policy_opens_no_shell(m
 
     assert _Shell.opened == []
     assert result.ssh_host_key_verified is False
+
+
+@pytest.mark.asyncio
+async def test_the_node_result_is_returned_before_ssh_recovery_runs_on_the_still_open_session() -> None:
+    order: list[str] = []
+    service = _service(None)
+    last_context = MagicMock(success=True, ssh_reopens=[("pod", "container-id")])
+    pipeline = service.pipeline_factory.build_pipeline.return_value
+    pipeline.run.return_value = (True, pipeline.run.return_value[1], last_context)
+
+    async def recover(*_: object) -> None:
+        order.append("recovery")
+
+    async def close(*_: object) -> None:
+        order.append("session closed")
+
+    with (
+        patch.object(rented_machine, "_reopen_closed_ssh", recover),
+        patch.object(_Shell, "__aexit__", close),
+    ):
+        await _run(None, service)
+        order.append("node result")
+        await asyncio.gather(*rented_machine._SSH_REOPENS)
+
+    assert order == ["node result", "recovery", "session closed"]

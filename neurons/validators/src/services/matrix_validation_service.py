@@ -30,14 +30,14 @@ _rng = secrets.SystemRandom()
 MATRIX_VERIFY_TIMEOUT_SECONDS = 120
 
 # DAH-2671 item 3: aggregate wall-clock (seconds) per wave of MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS cards for the
-# all-claimed-cards work-proof; a 9-14 card host runs in two waves (the gate below). Rationale: DAH-6576.
+# all-claimed-cards work-proof; a 9-16 card host runs in two waves (the gate below). Rationale: DAH-6576.
 # DAH-7388: a calibrated model's wave gets MARGIN x its slowest honest pass for the work it is sized to
 # (gpu_spec_table.MATMUL_PROOF_SECONDS_PER_GB), never more than the fixed bound; an uncalibrated model keeps the fixed
 # bound. The margin is under 2 (reasoning on the ticket).
 MATMUL_ALLCARDS_WALL_CLOCK_SECONDS = 90
 MATMUL_ALLCARDS_WALL_CLOCK_MARGIN = 1.5
 
-# Cards probed at once. Each card takes an SSH channel on one connection and MAX_GPU_COUNT is 14,
+# Cards probed at once. Each card takes an SSH channel on one connection and MAX_GPU_COUNT is 16,
 # while OpenSSH defaults to MaxSessions 10 — 8 keeps the concurrency signal (a count lie still
 # serialises) and stays clear of that ceiling on the widest honest hosts.
 MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8

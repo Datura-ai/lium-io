@@ -49,6 +49,7 @@ from datetime import UTC, datetime
 
 import asyncssh
 from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
+from services.check_requests import CheckRequestReason, CheckRequestRecorder
 from services.gpu_reset import container_gpu_uuids
 from services.redis_service import GPU_ANCHOR_KEY
 
@@ -61,7 +62,7 @@ from ..messages import GpuLossHoldMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .gpu_attestation_identity import new_cards_withheld
-from .gpu_fingerprint import full_set_changed, split_uuids
+from .gpu_fingerprint import cards_taken_out, full_set_changed, split_uuids
 from .post_rental_gpu_recheck import SOURCE_GPU_LOSS_HOLD, RecheckMarker, record_marker
 from .rented_gpu_drop import (
     FAULT_NVML_ERROR,
@@ -181,7 +182,7 @@ def rented_pods(ctx: Context) -> list:
     return list(rented.pods)
 
 
-def judge_scrape(ctx: Context, pods: list) -> GpuDrop | None:
+def judge_scrape(ctx: Context, pods: list, taken_out: bool = False) -> GpuDrop | None:
     """The GPU fault this cycle's scrape shows, judged as RentedGpuDropCheck judges a rented node."""
     specs = ctx.state.specs or {}
     gpu_details = list(ctx.state.gpu_details or [])
@@ -189,8 +190,8 @@ def judge_scrape(ctx: Context, pods: list) -> GpuDrop | None:
     if nvml_count is None:
         nvml_count = (specs.get("gpu") or {}).get("count", 0) or 0
     anchor = split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")
-    if full_set_changed(anchor, sorted(set(_listed_uuids(gpu_details)))):
-        anchor = []  # other cards, not lost ones: GpuFingerprintCheck re-anchors them
+    if taken_out or full_set_changed(anchor, sorted(set(_listed_uuids(gpu_details)))):
+        anchor = []  # other cards, or fewer on the provider's word, not lost ones: GpuFingerprintCheck re-anchors them
     return judge_rented_gpus(
         rented_gpu_count=_rented_gpu_count(pods),
         anchor_uuids=anchor,
@@ -231,9 +232,9 @@ class GpuLossHoldCheck:
                 what={"missing_uuids": sorted(anchored_missing)},
             )
             return CheckResult(passed=False, event=event)
-        drop = judge_scrape(ctx, pods)
         listed = sorted(set(_listed_uuids(gpu_details)))
         anchor = split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")
+        drop = judge_scrape(ctx, pods, await cards_taken_out(ctx, anchor, listed))
         set_changed = full_set_changed(anchor, listed)
         # a complete replacement (no anchored card left) ends a dropout hold; a partial swap still owes the load test
         replaced_all = set_changed and not set(anchor) & set(listed)
@@ -474,11 +475,16 @@ class GpuLossHoldCheck:
         if settings.DRY_RUN:
             return
         try:
-            await ctx.services.redis.request_executor_recheck_once(
+            is_queued = await ctx.services.redis.request_executor_recheck_once(
                 ctx.executor.uuid, POD_GPUS_GONE_RECHECK_SECONDS
             )
         except GPU_DROP_REDIS_ERRORS:
             self._log_redis_unavailable(ctx, "recheck request")
+            return
+        if is_queued:
+            CheckRequestRecorder(ctx.services.redis).open(
+                ctx.executor.uuid, CheckRequestReason.POD_GPUS_REPLACED, datetime.now(UTC)
+            )
 
     async def _save(self, ctx: Context, key: str, mark: DropMark, ttl: int | None) -> None:
         # A dry run shares Redis with the live validator, so it leaves the live hold alone.

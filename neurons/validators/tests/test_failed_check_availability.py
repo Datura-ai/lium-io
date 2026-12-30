@@ -45,6 +45,7 @@ HIDES_AT_ONCE = [
     ("executor.validate.rental_probe", "NVIDIA_DRIVER_BELOW_MINIMUM"),
     ("executor.validate.login_user", "LOGIN_USER_NOT_ROOT"),
     ("executor.validate.image_version", "EXECUTOR_IMAGE_UNOFFICIAL"),
+    ("executor.validate.reclaimable_secure", "RECLAIMABLE_SECURE_REJECTED"),
 ]
 
 
@@ -137,10 +138,10 @@ def test_the_next_pass_clears_it() -> None:
     assert _errors_the_service_sends(True, [_event("score", "OK", "info")]) == []
 
 
-def _result(errors):
+def _result(errors, executor_id="node"):
     return JobResult(
         executor_info=ExecutorSSHInfo(
-            uuid="node",
+            uuid=executor_id,
             address="10.0.0.5",
             port=8080,
             ssh_username="root",
@@ -426,11 +427,11 @@ def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() 
     failed = _errors_the_service_sends(False, [unreachable])
     reached = _result(None)
     reached.reached_the_node = True
-    results = [_result(list(failed)) for _ in range(4)] + [reached]
+    results = [_result(list(failed), f"node-{number}") for number in range(4)] + [reached]
 
     # the early tally leaves the kept result out: four readings are too few to trust, so nothing is published early
     tally = RunningOutageTally(results[0].job_batch_id)
-    assert tally.add([r.model_copy() for r in results]) == [] and tally.checked_count == 4
+    assert tally.add([r.model_copy() for r in results], "miner-hotkey") == [] and tally.checked_count == 4
 
     assert silence_availability_errors_on_our_own_outage(results) == 5
     assert all(r.availability_errors is None for r in results)
@@ -470,7 +471,7 @@ def test_a_refused_reanchor_keeps_stored_restrictions() -> None:
     assert run_availability_errors(False, [event]) is None
 
 
-def test_a_refused_reanchor_withholds_a_completion_finding() -> None:
+def test_a_refused_reanchor_sends_the_finding_it_confirmed() -> None:
     missing = build_availability_event(
         code=AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
         reach_source=ReachSource.VALIDATOR,
@@ -484,11 +485,11 @@ def test_a_refused_reanchor_withholds_a_completion_finding() -> None:
 
     errors = run_availability_errors(False, [missing, refused])
 
-    assert errors is None
+    assert [e["reason_code"] for e in errors] == ["RENTAL_EGRESS_RULES_MISSING"]
 
 
 @pytest.mark.asyncio
-async def test_a_refused_reanchor_withholds_the_gpu_loss_wait() -> None:
+async def test_a_refused_reanchor_sends_the_gpu_loss_wait() -> None:
     from services.task.messages import GpuLossHoldMessages
 
     events = [
@@ -498,16 +499,16 @@ async def test_a_refused_reanchor_withholds_the_gpu_loss_wait() -> None:
 
     result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
 
-    assert result.availability_errors is None
+    assert [e["reason_code"] for e in result.availability_errors] == ["GPU_LOST"]
     assert result.failure_reason_code == "GPU_REANCHOR_REFUSED"
     assert result.reached_the_node is True
 
 
-def test_the_backend_does_not_merge_a_refused_reanchor() -> None:
+def test_the_backend_merges_a_refused_reanchor() -> None:
     result = _result(None)
     result.validation_event = _event("gpu.validate.attestation_identity", "GPU_REANCHOR_REFUSED", "warning")
 
-    assert not is_partial_report(result)
+    assert is_partial_report(result)
 
 
 def test_a_run_stopped_on_an_unread_pod_with_no_errors_sends_none_so_stored_restrictions_stay() -> None:

@@ -50,6 +50,7 @@ from services.host_memory_guard import host_memory_guard_script
 from services.image_flatten import flatten_wait_command
 from services.nvidia_devices import (
     HOST_PROC_GPU_INFO_CMD,
+    LINK_GPUS_CMD,
     MissingRentedGpuError,
     build_gpu_docker_config_for_executor,
     shared_device_nodes_command,
@@ -181,13 +182,10 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
     whole = shared_device_nodes_command(is_whole_host_rental=True)
     tail = shared_device_nodes_command(is_whole_host_rental=True, whole_host_only=True)
     assert "/dev/infiniband" not in partial and "nvidia-caps" not in partial
-    assert (
-        "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
-        and "find /dev/nvidia-caps-imex-channels" in whole
-    )
+    assert "/dev/infiniband" in whole and "find /dev/nvidia-caps-imex-channels" in whole
     assert "nvswitch" not in partial and "/dev/nvidia-nvlink" not in partial
     assert "/dev/nvidia-nvswitchctl" in tail and "/dev/nvidia-nvlink" in tail
-    assert "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do" in tail
+    assert "$rdma_globs; do" in tail
     assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
@@ -315,22 +313,22 @@ async def test_a_slow_host_listing_is_ended_on_the_host_and_the_probe_falls_back
 @pytest.mark.asyncio
 async def test_gpu_config_with_probe_matches_live_partial_rental():
     proc = "GPU-1, 0\nGPU-2, 1\n"
-    live = _ssh(_ssh_result(stdout=proc), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
+    live = _ssh(_ssh_result(stdout=proc), _ssh_result(), _ssh_result(stdout="/dev/nvidiactl\n/dev/nvidia-uvm\n"))
     from_live = await build_gpu_docker_config_for_executor(live, ["GPU-2"])
     probe = _probe(
         gpu_minor_map_stdout=proc,
         shared_nodes=("/dev/nvidiactl", "/dev/nvidia-uvm"),
         shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
-    probed = _ssh()
+    probed = _ssh(_ssh_result())
     from_probe = await build_gpu_docker_config_for_executor(probed, ["GPU-2"], host_probe=probe)
     assert from_probe == from_live
     assert [d.path_on_host for d in from_probe.device_mounts] == [
-        "/dev/nvidia1",
+        "/dev/lium-gpu/GPU-2",
         "/dev/nvidiactl",
         "/dev/nvidia-uvm",
     ]
-    assert len(_cmds(live)) == 2 and _cmds(probed) == []
+    assert len(_cmds(live)) == 3 and _cmds(probed) == [LINK_GPUS_CMD]
 
 
 @pytest.mark.asyncio
@@ -353,6 +351,8 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
     ]
     assert [d.path_on_host for d in by_uuid.device_mounts] == expected
     assert [d.path_on_host for d in whole_node.device_mounts] == expected
+    default_job = await build_gpu_docker_config_for_executor(ssh, None, host_probe=probe, rdma=False)
+    assert [d.path_on_host for d in default_job.device_mounts] == [n for n in expected if "infiniband" not in n]
     assert _cmds(ssh) == []
 
 
@@ -389,6 +389,16 @@ async def test_create_container_without_an_encrypted_volume_probes_without_the_l
     svc.probe_prerun_host.assert_awaited_once()
     assert svc.probe_prerun_host.await_args.kwargs["with_label"] is False
     svc._image_has_encrypted_volume_label.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
+async def test_create_container_asks_for_rdma_devices_for_a_rental_only(svc_fixture, monkeypatch, kind):
+    from services import docker_service as ds
+
+    _wire(svc_fixture, monkeypatch, _deploy_ssh_client(), probe_result=_probe())
+    await _run_create_container(svc_fixture, _deploy_payload(workload_kind=kind))
+    assert ds.build_gpu_docker_config_for_executor.await_args.kwargs["rdma"] is (kind == WorkloadKind.CUSTOMER_RENTAL)
 
 
 def _wire(svc, monkeypatch, ssh_client, *, probe_result):
@@ -448,6 +458,10 @@ async def test_create_container_probes_once_and_hands_it_to_every_consumer(
 
     assert _probe_kwarg(ds.build_gpu_docker_config_for_executor) is probe
     assert _probe_kwarg(ds.restore_tracked_gpu_power_limits) is probe
+    # the restore beside the volume step: a closed session can still count when the next one opens, and the create's
+    # own command needs its two as well (OpenSSH's default MaxSessions is 10)
+    beside_the_volume_step = ds.restore_tracked_gpu_power_limits.await_args_list[0].kwargs["concurrency"]
+    assert 2 * (beside_the_volume_step + 1) <= 10
     port_check = svc.wait_for_port_check_containers.await_args.kwargs
     assert port_check["probed_container_names"] is probe.port_check_container_names
     # the last-resort raise runs minutes after the probe and never takes it
@@ -642,7 +656,7 @@ async def test_customer_create_keeps_the_listings_but_not_the_volume_facts_after
         "cat /proc/sys/kernel/pid_max",
         "cat /proc/meminfo",
         host_memory_guard_script(),
-        *([] if removal_lost_its_channel else [DOCKER_PS_ALL_NAMES_IDS_CMD, _FILLER_X_REMOVAL, DOCKER_PS_ALL_NAMES_IDS_CMD]),
+        *([] if removal_lost_its_channel else [DOCKER_PS_ALL_NAMES_IDS_CMD, _FILLER_X_REMOVAL, DOCKER_PS_ALL_NAMES_IDS_CMD, _VOLUME_X_REMOVAL]),
         # the sizing measures the disk under the node flatten lock
         next((c for c in _cmds(ssh_client) if c.startswith(flatten_wait_command()[:40])), "no flatten wait"),
     ]
@@ -655,6 +669,7 @@ async def test_customer_create_keeps_the_listings_but_not_the_volume_facts_after
 
 
 _FILLER_X_REMOVAL = _remove_and_list_containers_command(["filler_x"], [])
+_VOLUME_X_REMOVAL = "timeout -k 2 10 /usr/bin/docker volume rm volume_x"
 _POD_OLD_REMOVAL = _remove_and_list_containers_command(["pod_old"], ["volume_old"])
 
 
@@ -699,6 +714,25 @@ async def test_customer_create_relists_after_any_other_removal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pod_limit, created", [(5, True), (0.1, False)])
+async def test_an_ended_pod_gets_its_own_longer_removal_limit(svc_fixture, monkeypatch, pod_limit, created):
+    """DAH-9183: a Spot pod's processes can take over a minute to exit after a Secure renter took the node."""
+    monkeypatch.setattr(ds_module, "_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(ds_module, "_ENDED_POD_REMOVAL_TIMEOUT_SECONDS", pod_limit)
+    svc = svc_fixture
+    ssh_client = _wire_customer_create_over_the_host(
+        svc, monkeypatch, probe=_probe_with_containers("pod_x"), docker_rm_seconds=0.4
+    )
+
+    result = await _run_create_container(svc, _deploy_payload())
+
+    assert [cmd for cmd in _cmds(ssh_client) if "/usr/bin/docker rm -fv" in cmd]
+    assert (type(result).__name__ == "ContainerCreated") is created, getattr(result, "msg", "")
+    if not created:
+        assert result.failure_step == "container_cleanup"
+
+
+@pytest.mark.asyncio
 async def test_customer_create_whose_filler_removal_times_out_fails_at_its_own_step(
     svc_fixture, monkeypatch
 ):
@@ -721,6 +755,115 @@ async def test_customer_create_whose_filler_removal_times_out_fails_at_its_own_s
     removal, *resent = [call for call in ssh_client.run.await_args_list if call.args[0].startswith("/usr/bin/docker rm -fv")]
     assert removal.kwargs["timeout"] == ds_module._FILLER_ONLY_RM_TIMEOUT_SECONDS
     assert resent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("volume_rm", ["removed", "in_use", "hangs", "connection_lost"])
+async def test_a_killed_fillers_run_volume_is_removed_before_the_pod_volume_is_sized(svc_fixture, monkeypatch, volume_rm):
+    """DAH-6249 (pod 71831887, 23 Dec): 1122 GB ordered, 799 GB given, because the provider job's 1000 GB run volume
+    was removed only 25 s after the sizing. A volume that cannot be removed never fails or holds the create."""
+    svc = svc_fixture
+    monkeypatch.setattr(ds_module, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0.05 - ds_module._KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS)
+    ssh_client = _wire_customer_create_over_the_host(svc, monkeypatch, probe=_probe_with_containers("filler_x"))
+    host = ssh_client.run.side_effect
+    events: list[str] = []
+
+    async def run(cmd, *args, **kwargs):
+        if cmd.startswith("/usr/bin/docker rm -fv"):
+            events.append("filler removed")
+        if cmd == _VOLUME_X_REMOVAL:
+            events.append("volume removal")
+            if volume_rm == "hangs":
+                await asyncio.sleep(60)
+            if volume_rm == "connection_lost":
+                raise asyncssh.ConnectionLost("gone")
+            return _ssh_result(stdout="volume_x\n" if volume_rm == "removed" else "")
+        return await host(cmd, *args, **kwargs)
+
+    async def size(**_kwargs):
+        events.append("sized")
+        return ds_module.VolumeSizingResult(123, 61, "fresh")
+
+    ssh_client.run.side_effect = run
+    monkeypatch.setattr(svc, "resolve_volume_sizing", AsyncMock(side_effect=size))
+
+    result = await _run_create_container(
+        svc, _deploy_payload(volume_limit_gb=123, storage_limit_gb=61, active_volume_names=["volume_x"])
+    )
+
+    assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
+    assert events == ["filler removed", "volume removal", "sized"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("free_gb", "with_s3_volume", "volume_in_use_answers", "steps"),
+    [
+        (100, False, [True, False], ["volume rm", "filler gone", "volume rm"]),
+        # dockerd still holds the volume just after the container left the listing
+        (100, False, [True, True, False], ["volume rm", "filler gone", "volume rm", "volume rm"]),
+        (133, False, [True], ["volume rm"]),  # 123 GB ordered + 10 GB headroom fit: no wait
+        (133, True, [True, False], ["volume rm", "filler gone", "volume rm"]),  # its S3 cache disk does not
+        (100, False, [False], ["volume rm"]),  # removed, or already gone: nothing to wait for
+    ],
+)
+async def test_only_a_pod_short_of_disk_waits_for_a_filler_slow_to_exit(
+    svc_fixture, monkeypatch, free_gb, with_s3_volume, volume_in_use_answers, steps
+):
+    """DAH-6249: a killed filler still exiting mounts its run volume, so the first rm is refused."""
+    svc = svc_fixture
+    done: list[str] = []
+    answers = iter(volume_in_use_answers)
+
+    async def remove_volumes(*_args) -> bool:
+        done.append("volume rm")
+        return next(answers)
+
+    async def wait_for_filler(*_args) -> None:
+        done.append("filler gone")
+
+    monkeypatch.setattr(ds_module, "REMOVE_CONFIRM_VOLUME_RETRY_SECONDS", 0)
+    monkeypatch.setattr(svc, "_remove_run_volumes_and_check_in_use", remove_volumes)
+    monkeypatch.setattr(svc, "_wait_for_exiting_fillers_gone", wait_for_filler)
+    monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free_gb * ds_module._FRESH_SIZING_GB_BYTES))
+    payload = Mock(volume_limit_gb=123, external_volume_info=Mock() if with_s3_volume else None)
+
+    await svc._free_killed_filler_run_volumes(AsyncMock(), payload, {}, ["filler_x"])
+
+    assert done == steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stderr", "in_use"),
+    [
+        ("", False),
+        ("Error response from daemon: get volume_x: no such volume", False),
+        ("Error response from daemon: remove volume_x: volume is in use - [ab12]", True),
+    ],
+)
+async def test_only_a_mounted_run_volume_counts_as_in_use(svc_fixture, stderr, in_use):
+    ssh_client = AsyncMock()
+    ssh_client.run.return_value = Mock(stdout="", stderr=stderr, exit_status=1 if stderr else 0)
+
+    assert await svc_fixture._remove_run_volumes_and_check_in_use(ssh_client, {}, ["volume_x"]) is in_use
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("gone", "listings"), [(True, 1), (False, 2)])
+async def test_a_second_wait_for_fillers_already_gone_returns_at_once(svc_fixture, monkeypatch, gone, listings):
+    svc = svc_fixture
+    listing_once_gone = AsyncMock(return_value=((), {}) if gone else None)
+    monkeypatch.setattr(svc, "_listing_once_gone", listing_once_gone)
+    token = ds_module._exiting_fillers_of_create.set({"filler_x": 1.0})
+    try:
+        await svc._wait_for_exiting_fillers_gone(AsyncMock(), {})
+        await svc._wait_for_exiting_fillers_gone(AsyncMock(), {})
+    finally:
+        ds_module._exiting_fillers_of_create.reset(token)
+
+    assert listing_once_gone.await_count == listings
 
 
 def _removal_commands(ssh_client) -> list[str]:
@@ -867,7 +1010,7 @@ async def test_a_create_cancelled_at_ssh_connect_never_starts_the_filler_removal
         # volume sweep lists the filler-labelled volumes, which the probe's listing cannot tell apart
         ("filler_sibling", {"workload_kind": WorkloadKind.FILLER, "active_container_names": ["filler_sibling"], "active_volume_names": ["volume_sibling"]}, False, [DOCKER_FILLER_VOLUME_LS_NAME_DRIVER_CMD]),
         # a bootstrap restore removes the filler at the cleanup step
-        ("filler_x", {"active_volume_names": ["volume_x"]}, True, [_FILLER_X_REMOVAL]),
+        ("filler_x", {"active_volume_names": ["volume_x"]}, True, [_FILLER_X_REMOVAL, _VOLUME_X_REMOVAL]),
     ],
     ids=["customer_without_a_filler", "filler_create", "bootstrap_restore"],
 )
@@ -1161,6 +1304,53 @@ async def test_a_one_session_host_answers_the_host_reads_beside_the_early_probes
 
     assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
     assert svc._read_host_gpu_count.await_count == (1 if gpu_uuids else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_answers", [False, True])
+async def test_a_gpu_the_probe_could_not_read_is_asked_again_before_the_pull(svc_fixture, monkeypatch, gpu_answers):
+    svc = svc_fixture
+    _wire_early_probes(svc, monkeypatch, image_present=False)
+    svc.probe_prerun_host.return_value = _probe(power_state_stdout=None)
+    live_read = AsyncMock(side_effect=None if gpu_answers else RuntimeError("Unable to determine the device handle"))
+    monkeypatch.setattr(ds_module, "_query_power_state", live_read)
+
+    result = await _run_create_container(svc, _deploy_payload())
+
+    live_read.assert_awaited_once()
+    if gpu_answers:
+        assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
+    else:
+        assert result.failure_step == "gpu_power_restore"
+        svc.probe_prerun_host.assert_awaited_once()  # a pull runs the probe a second time
+
+
+@pytest.mark.asyncio
+async def test_a_filler_create_goes_on_when_the_probe_could_not_read_the_gpu(svc_fixture, monkeypatch):
+    svc = svc_fixture
+    _wire_early_probes(svc, monkeypatch, image_present=False)
+    svc.probe_prerun_host.return_value = _probe(power_state_stdout=None)
+    live_read = AsyncMock(side_effect=RuntimeError("Unable to determine the device handle"))
+    monkeypatch.setattr(ds_module, "_query_power_state", live_read)
+
+    result = await _run_create_container(svc, _deploy_payload(workload_kind=WorkloadKind.FILLER))
+
+    assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
+    live_read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_probe_that_keeps_the_session_before_a_pull_fails_at_the_probe_step(svc_fixture, monkeypatch):
+    svc = svc_fixture
+    _wire_early_probes(svc, monkeypatch, image_present=False)
+    svc.probe_prerun_host.side_effect = SshSessionMayStillBeTakenError("close not confirmed")
+    live_read = AsyncMock()
+    monkeypatch.setattr(ds_module, "_query_power_state", live_read)
+
+    result = await _run_create_container(svc, _deploy_payload())
+
+    assert result.failure_step == "prerun_host_probe"
+    live_read.assert_not_awaited()
 
 
 @pytest.mark.asyncio

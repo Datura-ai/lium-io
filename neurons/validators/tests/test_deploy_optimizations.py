@@ -27,6 +27,8 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import (
     ContainerCreated,
     ContainerCreateRequest,
+    CustomOptions,
+    FailedContainerRequest,
     PayloadPortMapping,
 )
 from services.docker_service import DockerService
@@ -115,6 +117,9 @@ class _FakeRentalDockerClient:
         if self.image_exists_error is not None:
             raise self.image_exists_error
         return self.image_exists_result
+
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
+        return True
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         return self.repo_digests if await self.image_exists(image=image) else None
@@ -266,6 +271,32 @@ def _created_run_spec(svc):
     return svc._run_rental_docker_create_with_port_retry.await_args.kwargs["run_spec"]
 
 
+@pytest.mark.parametrize(
+    ("image_default", "probes"),
+    [(((), ("/sbin/init",)), 0), ((("/lib/systemd/systemd",), ()), 0), (None, 0), (((), ("python", "app.py")), 1)],
+    ids=["init", "systemd", "image_not_read", "wrapped"],
+)
+@pytest.mark.parametrize("is_sysbox", [False, True])
+@pytest.mark.asyncio
+async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(
+    svc, monkeypatch, image_default, probes, is_sysbox
+):
+    # review lio#2768, #3081: the probe costs a container start in the create path, on Sysbox (every listed node) too
+    _patch_happy(svc, monkeypatch, _ssh_client())
+    client = _docker_client(svc)
+    client.image_default_command = AsyncMock(
+        return_value=image_default, side_effect=None if image_default else RuntimeError("inspect failed")
+    )
+    client.image_runs_shell = AsyncMock(return_value=True)
+
+    await _run(svc, _payload(is_sysbox=is_sysbox))
+
+    assert client.image_runs_shell.await_count == probes
+    if probes:
+        assert client.image_runs_shell.await_args.kwargs["runtime"] == ("sysbox-runc" if is_sysbox else None)
+    assert _created_run_spec(svc).init is bool(probes)
+
+
 # ------------------------------------------------------------------
 # #1 — pull-skip
 # ------------------------------------------------------------------
@@ -287,6 +318,16 @@ def test_the_host_reserve_is_max_8_gib_or_10_percent_of_host_ram():
     assert DockerService._rental_memory_gb(338, host_kib) == 338
     assert DockerService._rental_memory_gb(0, 64 * 1024 * 1024) == 64 - 8
     assert DockerService._rental_memory_gb(0, 16 * 1024 * 1024) == 16 - 8
+
+
+def test_the_host_reserve_is_at_most_128_gib():
+    # 10 % of a 4,012 GiB host would keep back 401 GiB
+    host_kib = 4012 * 1024 * 1024
+    assert DockerService._rental_memory_gb(0, host_kib) == 4012 - 128
+    assert DockerService._rental_memory_gb(0, host_kib, 0.5) == (4012 - 128) // 2
+    # the same limit on either side of the size where 10 % is 128 GiB
+    assert DockerService._rental_memory_gb(0, 1280 * 1024 * 1024) == 1280 - 128
+    assert DockerService._rental_memory_gb(0, 1290 * 1024 * 1024) == 1290 - 128
 
 
 def test_a_rental_with_a_memory_limit_keeps_the_backend_value():
@@ -715,3 +756,39 @@ async def test_an_engy_filler_keeps_the_keys_and_sshd_bootstrap_while_the_flag_i
     assert _wrote_authorized_keys(svc)
     svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
     svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keys, ssh_started, startup_commands, kept",
+    [
+        (["ssh-ed25519 test-key"], True, None, True),
+        (["ssh-ed25519 test-key"], False, None, False),
+        (["ssh-ed25519 test-key"], False, "vllm serve some/model", True),
+        ([], True, "vllm serve some/model", True),
+        ([], True, None, False),
+    ],
+    ids=["reached over SSH", "SSH failed too", "SSH failed, serves by itself", "serves by itself", "no key"],
+)
+async def test_a_failed_jupyter_install_ends_only_a_pod_nobody_can_reach(
+    svc, monkeypatch, keys, ssh_started, startup_commands, kept
+):
+    _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.return_value = ssh_started
+    monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
+    monkeypatch.setattr(
+        svc, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001), (8888, 20002, 20002)], (8888, 20002)))
+    )
+    svc.run_jupyter.side_effect = Exception("Could not install packages: pypi.org read timed out")
+
+    result = await _run(
+        svc,
+        _payload(
+            user_public_keys=keys, enable_jupyter=True, custom_options=CustomOptions(startup_commands=startup_commands)
+        ),
+    )
+
+    if kept:
+        assert isinstance(result, ContainerCreated) and result.jupyter_url is None
+    else:
+        assert isinstance(result, FailedContainerRequest) and result.failure_step == "jupyter_setup"

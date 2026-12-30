@@ -280,6 +280,54 @@ async def test_the_renter_ending_the_rental_mid_run_is_not_an_orphan(context_fac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_read", "second_read", "expected_state"),
+    [
+        (_closed(minutes_ago=1), None, PodRentalState.ENDED_DURING_RUN),
+        (_closed(minutes_ago=20), None, PodRentalState.ORPHAN),
+        (_closed(minutes_ago=1).model_copy(update={"executor_id": "another-node"}), None, PodRentalState.ORPHAN),
+        (_closed(minutes_ago=1).model_copy(update={"executor_id": None}), None, PodRentalState.ORPHAN),
+        (
+            PodRentalActiveResponse(active=True, status="STOPPED", executor_id=default_executor().uuid),
+            None, PodRentalState.ORPHAN,
+        ),
+        (
+            PodRentalActiveResponse(active=False, status="DELETING", executor_id=default_executor().uuid),
+            None, PodRentalState.ORPHAN,
+        ),
+        # a second answer always wins over the remembered one
+        (_closed(minutes_ago=1), _closed(minutes_ago=20), PodRentalState.ORPHAN),
+        (_closed(minutes_ago=1), PodRentalActiveResponse(active=False), PodRentalState.ORPHAN),
+    ],
+    ids=["within the grace", "past the grace", "another node", "no node named", "stopped", "deleting",
+         "later close wins", "no close wins"],
+)
+async def test_a_close_confirmed_earlier_this_cycle_is_remembered(
+    context_factory, first_read, second_read, expected_state
+):
+    ctx = _scored_ctx(context_factory, rented_data=_snapshot_with_pod(last_verifyx_download_speed=800.0))
+    ctx.services.backend.get_pod_rental_active.side_effect = [first_read, second_read]
+
+    ok, events, _, _ = await _run_the_renter_ending_mid_run(ctx)
+
+    assert events[-1].what_we_saw["pod_containers"][0].state is expected_state
+    assert ok is (expected_state is PodRentalState.ENDED_DURING_RUN)
+
+
+@pytest.mark.asyncio
+async def test_a_second_pods_confirmed_close_is_remembered(context_factory):
+    ctx = _scored_ctx(context_factory, rented_data=_snapshot_with_pod(last_verifyx_download_speed=800.0))
+    pods = ctx.state.rented_data.executors[ctx.executor.uuid].pods
+    pods.insert(0, RentedPod(pod_id="sibling", container_name="pod_sibling"))
+    ctx.services.backend.get_pod_rental_active.side_effect = [_closed(minutes_ago=20), _closed(minutes_ago=1), None]
+
+    ok, events, _, _ = await _run_the_renter_ending_mid_run(ctx)
+
+    assert events[-1].what_we_saw["pod_containers"][0].state is PodRentalState.ENDED_DURING_RUN
+    assert ok is True
+
+
+@pytest.mark.asyncio
 async def test_teardown_passes_and_the_pipeline_goes_on(context_factory):
     ctx = _unrented_ctx(context_factory, pod_rental=_closed(minutes_ago=1), rented_data=_snapshot_with_pod())
 
@@ -840,10 +888,11 @@ async def _after_the_cleanup_removed(ctx, removed: list[str], confirmed: bool = 
         cleanup_services.backend.get_pod_rental_active.return_value = PodRentalActiveResponse(
             active=False, rental_closed_at=datetime.now(timezone.utc), executor_id=owner
         )
-    services = ctx.services
-    ctx = ctx.model_copy(update={"services": cleanup_services})
+    services, ssh = ctx.services, ctx.ssh
+    reachable = AsyncMock(run=AsyncMock(return_value=MagicMock(exit_status=0, stdout="")))
+    ctx = ctx.model_copy(update={"services": cleanup_services, "ssh": reachable})
     result = await StaleContainerCleanupCheck().run(ctx)
-    return ctx.model_copy(update={**result.updates, "services": services})
+    return ctx.model_copy(update={**result.updates, "services": services, "ssh": ssh})
 
 
 @pytest.mark.asyncio

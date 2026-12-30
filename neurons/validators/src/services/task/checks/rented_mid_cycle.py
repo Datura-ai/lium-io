@@ -18,7 +18,7 @@ POD_UNKNOWN = "a renter's pod"
 async def renter_pod_created_since_cycle_start(ctx: Context, unread: str | None = None) -> str | None:
     """The pod of a renter's create on this node that the cycle-start rented list does not have, else None.
 
-    The same two marks the VerifyX cold retry stops on: a renter's pending-pod entry (a create running now), and the
+    Two marks: a renter's pending-pod entry (a create running now), and the
     node's create stamp written after this cycle started (a create that came and went between two reads). Neither is
     written for a filler, the validator's own rental probe or a GPU operation. `rented_data` is read once, at cycle
     start; a pod it already listed was judged by `TenantEnforcementCheck`, and the stamp is compared with that read's
@@ -57,9 +57,11 @@ def rented_since_cycle_start_event(ctx: Context, pod: str):
 
 
 class RentedMidCycleCheck:
-    """Right before the GPU and network tests: a renter's create since cycle start ends the run with no verdict.
+    """Right before the GPU and network tests: a renter's create since cycle start ends the run with no verdict of
+    its own.
 
-    The run is withheld and its kept result is dropped: the pod is still starting, so it is not judged here.
+    The pod is still starting, so it is not judged here: the run takes the node's idle pass of the cycle before, or
+    is withheld (`executor_rollout.kept_result_stands_in`).
     A test already running is not stopped: it is read again only before the next one starts.
     """
 

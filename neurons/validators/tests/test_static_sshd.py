@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -159,15 +160,151 @@ def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
     if static:
         (stamp_dir / "SHA256SUMS").write_text("sums\n")
     script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
-              .replace("/etc/environment", str(etc / "environment")).replace("/root/.ssh", str(root_ssh)))
+              .replace("/etc/", f"{etc}/").replace("/root/.ssh", str(root_ssh)))
+    path = "/opt/conda/bin:/usr/bin:/bin"  # the image's own, as docker exec hands it over
 
-    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30)
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": path})
 
     assert result.returncode == 0, result.stderr
-    assert (etc / "environment").read_text() == "HF_TOKEN=x\n"
+    # a login shell runs the image's own profile.d files too, and what they put first stays first
+    (etc / "profile.d" / "app.sh").write_text("export PATH=/opt/venv/bin:$PATH\n")
+    login = subprocess.run(["sh", "-c", f'PATH=/bin; for f in {etc}/profile.d/*.sh; do . "$f"; done; echo "$PATH"'],
+                           capture_output=True, text=True, timeout=30)
+    assert login.stdout.strip() == f"/opt/venv/bin:{path}"
+    assert (etc / "environment").read_text() == f"PATH={path}\nHF_TOKEN=x\n"
     assert (root_ssh / "environment").exists() is static
     if static:
-        assert (root_ssh / "environment").read_text() == "HF_TOKEN=x\n"
+        assert (root_ssh / "environment").read_text() == f"PATH={path}\nHF_TOKEN=x\n"
+
+
+def test_the_image_path_keeps_what_a_session_already_finds(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
+              .replace("/etc/", f"{etc}/"))
+    path = "/opt/a\\cb:/opt/it's/bin:/usr/bin:/bin"
+    image_line = 'PATH="/tmp/venv/bin:/usr/bin:/bin:/opt/tool/bin"\n'  # an image with its own sshd, read by pam_env
+    (etc / "environment").write_text(image_line)
+    merged = f"/tmp/venv/bin:{path}:/opt/tool/bin"
+
+    for _ in range(2):  # a second run changes nothing
+        result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                                env={"PATH": path})
+        assert (result.returncode, result.stderr) == (0, b"")
+    assert (etc / "environment").read_text() == image_line + f"PATH={merged}\nHF_TOKEN=x\n" * 2
+
+    # a renter's own variables with the names the login file works with keep their values
+    names = [f"lium_{name}" for name in ("path", "lead", "tail", "shared", "rest", "dir")]
+    renter = {"PATH": path} | {name: f"r{i}" for i, name in enumerate(names, 1)}
+    shown = " ".join(f"${name}" for name in names)
+    for before, after in (("/tmp/venv/bin:/usr/bin:/bin:/opt/tool/bin", merged), ("/usr/bin:/bin", path), ("", path)):
+        login_script = f'PATH="{before}"; . {etc}/profile.d/00-lium-path.sh; echo "{shown}"; printf "%s" "$PATH"'
+        login = subprocess.run(["sh", "-c", login_script], capture_output=True, text=True, timeout=30, env=renter)
+        assert (login.returncode, login.stdout, login.stderr) == (0, f"r1 r2 r3 r4 r5 r6\n{after}", "")
+
+
+SYSTEM_FOLDERS = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+@pytest.mark.parametrize("lines, image, merged", [
+    # pam_env takes the last line, indented or not, without its quotes and its comment
+    ("PATH=/stale/bin:/bin\n \t PATH=/usr/bin:/bin:/opt/tool/bin\n", "/opt/conda/bin:/usr/bin:/bin",
+     "/opt/conda/bin:/usr/bin:/bin:/opt/tool/bin"),
+    ('  export PATH="/bin:/opt/tool/bin"  # tools\n', "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    # the working directory never comes ahead of the image's folders
+    ("PATH=:/usr/bin:/bin\n", "/opt/conda/bin:/usr/bin:/bin", "/opt/conda/bin:/usr/bin:/bin:"),
+    ("PATH=.:/mine/bin:/bin\n", "/opt/conda/bin:/bin", "/mine/bin:/opt/conda/bin:/bin:."),
+    ("PATH=.:/mine/bin:.:/tmp/venv/bin:/bin\n", "/opt/conda/bin:/bin", "/mine/bin:/tmp/venv/bin:/opt/conda/bin:/bin:."),
+    # a backslash goes on in the next line that is neither empty nor a comment; # ends the value anywhere
+    ("PATH=/bin:\\\n\n# more\n/opt/tool/bin\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    ("PATH=/bin:/opt/tool/bin#:/no\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    # a newline in a folder or a line too long for pam_env: the login shell keeps it, a plain command gets a whole line
+    ("PATH=/bin\n", "/bin:/opt/nl/bin\n", "/bin:/opt/nl/bin"),
+    ("PATH=/bin:/opt/tool/bin\n", "/opt/nl\n:/bin", "/bin:/opt/tool/bin"),
+    ("", "/opt/nl\n:/bin", SYSTEM_FOLDERS),
+    ("", f"/opt/{'l' * 1000}:/bin", SYSTEM_FOLDERS),
+    # the image's own line, or the two together, too long: the image's PATH, which fits
+    (f"PATH=/opt/{'l' * 1000}:/bin\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin"),
+    (f"PATH=/opt/{'l' * 600}:/bin\n", f"/opt/{'m' * 600}:/bin", f"/opt/{'m' * 600}:/bin"),
+    (f"PATH=/opt/{'l' * 1000}:/bin\n", f"/opt/{'m' * 1000}:/bin", SYSTEM_FOLDERS),
+    # the "/" behind a backslash counts too: 1,000 characters with it fit, 1,001 do not
+    ("", f"/bin:/opt/{'l' * 988}\\", f"/bin:/opt/{'l' * 988}\\/"),
+    ("", f"/bin:/opt/{'l' * 989}\\", SYSTEM_FOLDERS),
+    # an open last line is ended first, so it does not swallow the PATH; behind the "|": what the script adds for that
+    ("PATH=/bin:/opt/tool/bin\nFOO=bar|\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    # pam_env joins the x to the open line; the whole one after it wins
+    ("PATH=/bin:/opt/tool/bin\nFOO=bar\\\n|x\nFOO=bar\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+    ("PATH=/bin:/opt/tool/bin\nFOO=bar\\|\nx\nFOO=bar\n", "/opt/conda/bin:/bin", "/opt/conda/bin:/bin:/opt/tool/bin"),
+])
+def test_the_image_path_follows_pam_env_and_odd_entries(tmp_path, lines, image, merged):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "environment").write_text(lines.split("|")[0])
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
+              .replace("/etc/", f"{etc}/"))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": image})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert (etc / "environment").read_text() == f"{lines.replace('|', '')}PATH={merged}\nHF_TOKEN=x\n"
+    login = subprocess.run(["sh", "-c", f'PATH=":/bin"; . {etc}/profile.d/00-lium-path.sh; printf "%s" "$PATH"'],
+                           capture_output=True, text=True, timeout=30)
+    assert (login.stdout, login.stderr) == (f"{image}:", "")
+
+
+@pytest.mark.parametrize("image, path", [("/opt/new/bin:/bin", "/opt/new/bin:/bin"),
+                                         ("/opt/new\n:/bin", SYSTEM_FOLDERS), ("/bin:/opt/nl\n", "/bin:/opt/nl")])
+@pytest.mark.parametrize("lines, last, path_line", [(2, "V=x", True), (998, "V=x\n", True), (998, "V=x", True),
+                                                    (999, "V=x\n", False), (999, "V=x", False)])
+def test_the_volume_gets_our_path_last_and_never_over_sshds_1000_lines(tmp_path, lines, last, path_line, image, path):
+    stamp_dir, etc, root_ssh = tmp_path / "opt", tmp_path / "etc", tmp_path / "root" / ".ssh"
+    for folder in (stamp_dir, etc, root_ssh):
+        folder.mkdir(parents=True)
+    (stamp_dir / "SHA256SUMS").write_text("sums\n")
+    earlier = "PATH=/opt/old/bin:/bin\n" + "V=x\n" * (lines - 2)  # an earlier image's PATH: sshd takes the last one
+    (root_ssh / "environment").write_text(f"{earlier}{last}")
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
+              .replace("/etc/", f"{etc}/").replace("/root/.ssh", str(root_ssh)))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": image})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    path = f"PATH={path}\n"
+    assert (root_ssh / "environment").read_text() == f"{earlier}V=x\n{path if path_line else ''}HF_TOKEN=x\n"
+    assert (etc / "environment").read_text() == f"{path}HF_TOKEN=x\n"
+
+
+@pytest.mark.parametrize("broken", ["sed fails", "profile.d is a file", "the old login file stays"])
+def test_the_image_path_arrives_without_sed_or_a_login_file(tmp_path, broken):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    login_file = etc / "profile.d" / "00-lium-path.sh"
+    tools = tmp_path / "image-tools"
+    tools.mkdir()
+    if broken == "sed fails":
+        (tools / "sed").write_text("#!/bin/sh\nexit 1\n")
+        (tools / "sed").chmod(0o755)
+    elif broken == "profile.d is a file":
+        (etc / "profile.d").write_text("")
+    else:
+        login_file.mkdir(parents=True)  # root cannot write or remove it either
+    (etc / "environment").write_text("PATH=/usr/bin:/bin:/opt/tool/bin\n")
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
+              .replace("/etc/", f"{etc}/"))
+    path = f"{tools}:/usr/bin:/bin"
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": path})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert (etc / "environment").read_text().splitlines()[1:] == [f"PATH={path}:/opt/tool/bin", "HF_TOKEN=x"]
+    if broken == "sed fails":
+        login = subprocess.run(["sh", "-c", f'PATH=/bin; . {login_file}; printf "%s" "$PATH"'],
+                               capture_output=True, text=True, timeout=30)
+        assert login.stdout == path
 
 
 # --- create: an image without sshd gets the build
@@ -288,6 +425,24 @@ async def test_n_creates_on_one_host_send_the_build_over_the_link_at_most_once(t
         # each pod runs the whole build and carries its stamp, as with the streamed copy
         assert (tmp_path / "pods" / f"pod_{n}" / "SHA256SUMS").read_text() == build.sums
         assert _live_build_is_whole(tmp_path / "pods" / f"pod_{n}")
+
+
+@pytest.mark.asyncio
+async def test_the_copy_in_the_executor_image_saves_the_first_create_its_upload(tmp_path):
+    # a wrong directory or file in the image would show only as the upload it is there to save
+    assets = _assets(tmp_path / "assets")
+    build = static_sshd.load_build.__wrapped__("x86_64", assets)
+    dockerfile = (Path(__file__).parents[2] / "executor" / "Dockerfile").read_text()
+    step = re.search(r"target=/tmp/static_sshd \\\n(.+?)\n\n", dockerfile, re.S)[1]
+    step = step.replace("/tmp/static_sshd", str(assets)).replace(static_sshd.HOST_CACHE_DIR, str(tmp_path / "host"))
+    subprocess.run(["sh", "-ec", step], check=True, capture_output=True, env={"PATH": os.environ["PATH"]})
+    host = _Host(tmp_path / "pods")
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_0"))[0]
+
+    assert host.bytes_sent == 0
+    assert _live_build_is_whole(tmp_path / "pods" / "pod_0")
 
 
 @pytest.mark.asyncio

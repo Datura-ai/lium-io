@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -19,6 +20,7 @@ from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationService
+from services.node_check_locks import NodeOfMiner
 from services.redis_service import ReadChanged, RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
@@ -30,6 +32,7 @@ from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .checks.rental_probe import with_the_hold_when_free, with_the_unproven_hold
+from .checks.rented_machine import reopen_closed_ssh_after_result
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
     REASONS_THAT_KEEP_STORED,
@@ -44,7 +47,6 @@ from .messages import (
     CYCLE_END_READ_REASONS,
     REASON_CODE_DOCS_URL,
     ZEROED_BEFORE_THE_BUDGET_STOP,
-    GpuAttestationIdentityMessages,
     GpuLossHoldMessages,
     NodeAccountMessages,
     PostRentalGpuRecheckMessages,
@@ -245,6 +247,9 @@ async def finish_pipeline_result(
         event.reason_code in (NodeAccountMessages.MATCH.reason, NodeAccountMessages.SKIPPED.reason)
         for event in events
     )
+    result.node_account_mismatched = any(
+        event.reason_code == NodeAccountMessages.MISMATCH.reason for event in events
+    )
     await settle_availability_errors(result, ok, events, last_context, checks, executor_info.uuid)
     last_event = events[-1]
     success = False if not ok else last_context.success
@@ -324,7 +329,6 @@ def with_gpu_loss_wait(
     # failed already reported the GPU loss with its result
     if not (
         GpuLossHoldMessages.CLEAN_AGAIN.reason in reasons
-        and events[-1].reason_code != GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason
         and PostRentalGpuRecheckMessages.PASSED.reason not in reasons
         and not any(error.get("reason_code") == AvailabilityErrorCode.GPU_LOST for error in errors or [])
     ):
@@ -416,6 +420,13 @@ class TaskService:
             self.open_hold_batch = None
         return self.held_resets.pop(job_batch_id, [])
 
+    def drop_held_resets_of_node(self, job_batch_id: str, node: NodeOfMiner) -> None:
+        # the node passed a later check this cycle: the failure its reset was held for no longer stands
+        held_resets = self.held_resets.get(job_batch_id, [])
+        held_resets[:] = [
+            held for held in held_resets if NodeOfMiner.of(held.reset["miner_hotkey"], held.executor_id) != node
+        ]
+
     async def create_task(
         self,
         miner_info: MinerJobRequestPayload,
@@ -452,13 +463,14 @@ class TaskService:
             progress.host_policy = await self.attestate(miner_info, executor_info, attestation_nonce)
 
             progress.is_opening_ssh_connection = True
-            async with InteractiveShellService(
-                host=executor_info.address,
-                username=executor_info.ssh_username,
-                private_key=private_key,
-                port=executor_info.ssh_port,
-                known_hosts=progress.host_policy.known_hosts,
-            ) as shell:
+            async with contextlib.AsyncExitStack() as connection:
+                shell = await connection.enter_async_context(InteractiveShellService(
+                    host=executor_info.address,
+                    username=executor_info.ssh_username,
+                    private_key=private_key,
+                    port=executor_info.ssh_port,
+                    known_hosts=progress.host_policy.known_hosts,
+                ))
                 progress.is_opening_ssh_connection = False
                 progress.has_reached_the_node = True
 
@@ -489,6 +501,9 @@ class TaskService:
                     ok, events, last_context, base_ctx, miner_info, executor_info, hold_rollout_resets, progress
                 )
                 await finish_pipeline_result(result, ok, events, last_context, checks, progress.host_policy, executor_info)
+                if last_context.ssh_reopens:
+                    # the session goes with it, so the node's result does not wait for a renter's closed SSH
+                    reopen_closed_ssh_after_result(last_context, connection.pop_all())
                 return result
 
         except Exception as e:

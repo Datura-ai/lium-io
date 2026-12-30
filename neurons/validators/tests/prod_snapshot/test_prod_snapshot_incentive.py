@@ -558,7 +558,7 @@ async def test_saved_cycle_replays_the_same_node_rewards_without_live_clients(
     replay = calculate_incentive(ScoringInputs.model_validate_json(saved))
 
     if algorithm == "rental_price":
-        prices.get_miner_pool_ratio.assert_awaited_once_with()
+        prices.get_miner_pool_ratio.assert_awaited_once_with(validator.redis_service)
     else:
         prices.get_miner_pool_ratio.assert_not_awaited()
     assert first == replay

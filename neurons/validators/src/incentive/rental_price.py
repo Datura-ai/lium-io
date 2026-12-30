@@ -980,6 +980,16 @@ class RentalPriceIncentive(DefaultIncentive):
             )
             job_result.record_incentive_log(reason)
 
+        # DAH-7683 kernel gate (off by default): on an older kernel a large write stops Docker on the node.
+        old_kernel: str | None = (
+            rental_limits.kernel_below_minimum(self.policy, job_result) if idle_pool_candidate else None
+        )
+        if old_kernel is not None:
+            eligible_for_rental_share = False
+            job_result.record_incentive_log(
+                MinerLogLine.no_payout_because_kernel_below_minimum(job_result, old_kernel)
+            )
+
         # DAH-2546 full 8x capability gate
         missing_capability = (
             rental_limits.missing_full_8x_capability(job_result, base_model)

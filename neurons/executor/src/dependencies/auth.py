@@ -99,9 +99,8 @@ def require_fresh_timestamp(timestamp: int) -> None:
         raise HTTPException(status_code=401, detail=detail)
 
 
-# DAH-6430: the fixed-string signature is still accepted while the backend sends both forms.
-# Set False, then remove the legacy path and the `signature` field, once the fleet runs this version.
-ACCEPT_UNBOUND_SIGNATURES = True
+# DAH-6430: only the bound form is accepted. Next: remove the legacy path and the `signature` field.
+ACCEPT_UNBOUND_SIGNATURES = False
 
 
 def bound_signing_message(purpose: str, miner_hotkey: str, timestamp: int) -> str:

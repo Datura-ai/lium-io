@@ -24,7 +24,7 @@ import logging
 import os
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Container, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -33,13 +33,24 @@ import bittensor
 from clients.validator_portal_api import PortalExecutor, ValidatorPortalAPI, start_owner_hotkeys_read
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.validator_requests import PodSshObservation
+from services.check_requests import (
+    UNANSWERED_AFTER,
+    CheckRequestReason,
+    ExpressRun,
+    ExpressRunOutcome,
+)
 from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
-from services.executor_rollout import RolloutWindow, rollout_grace_reason
-from services.miner_service import EXPRESS_LANE, MinerService
-from services.redis_service import EXPRESS_REDIS_SLOT
+from services.executor_rollout import RENTAL_CHANGE_REASONS, RolloutWindow, rollout_grace_reason
+from services.machine_spec_publisher import MINER_ANSWER_REASON_CODES
+from services.miner_service import MinerService
+from services.node_check_locks import CheckOwner, NodeCheckLease, NodeOfMiner
+from services.pod_ssh_probe import probe_rented_pods
+from services.redis_service import EXPRESS_REDIS_SLOT, GPU_HOLDER_RELEASE_SECONDS
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from services.task_service import JobResult
+from services.wave_node_results import has_verdict, rental_of_node
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -76,6 +87,7 @@ SESSION_LOST_IN_PORT_CHECK = "the validator's SSH session closed during the port
 SESSION_LOST_MAX_RUNS = 10
 NO_TASK_TIME_FOR_THE_RENTAL_PROBE = "the task had no time left for the rental probe or VerifyX"
 RENTED_DURING_THE_CHECK = "the backend found the node rented during the check"
+CHECK_WITHOUT_A_VERDICT = "the check could not tell the node's state"
 # Self-hosted miners' executor lists: how often, how many miners at once, and the longest a miner
 # that keeps not answering is skipped (one miss skips one interval, doubling per further miss).
 # Each ask is bounded by REST_EXECUTOR_LIST_TIMEOUT (miner_service).
@@ -84,15 +96,24 @@ SELF_HOSTED_LIST_CONCURRENCY = 8
 SELF_HOSTED_LIST_FAILURE_BACKOFF_SECONDS = 600
 # job_batch_id format the backend parses into the prod_executors row's time.
 JOB_BATCH_ID_FORMAT = "%Y-%m-%d %H:%M:%S"
-# DAH-5716: a requested recheck of an already-validated executor must end before the next wave
-# lists its miner (the wave leaves out what this lane is running). The next cycle starts no
-# earlier than BLOCKS_FOR_JOB blocks after this one; a recheck starts only with at least
+# DAH-5716: a requested recheck of a RoCE/EFA host runs only between two waves. The next
+# cycle starts no earlier than BLOCKS_FOR_JOB blocks after this one; such a recheck starts only with at least
 # RECHECK_MIN_SECONDS left, and is cut off RECHECK_MARGIN_SECONDS before that start.
 SECONDS_PER_BLOCK = 12
 RECHECK_MIN_SECONDS = 300
 RECHECK_MARGIN_SECONDS = 60
 # A request stays queued until its run publishes, for at most this many runs.
 RECHECK_MAX_RUNS = 2
+# Checks of returned hosts at once: a mass return must leave slots to new nodes and to requested rechecks.
+RETURNED_HOST_MAX_IN_FLIGHT = 4
+
+
+def _run_outcome(result: JobResult) -> ExpressRunOutcome:
+    if result.failure_reason_code in MINER_ANSWER_REASON_CODES:
+        return ExpressRunOutcome.UNREACHABLE
+    if not has_verdict(result):
+        return ExpressRunOutcome.NO_VERDICT
+    return ExpressRunOutcome.PASSED if result.score > 0 or result.job_score > 0 else ExpressRunOutcome.FAILED
 
 
 def _cycle_batch_id_or_clock(cycle_batch_id: str) -> str:
@@ -149,12 +170,22 @@ class _Pending:
     failed_runs: int = 0
     # Runs whose validator session closed during the port check (no verdict).
     lost_sessions: int = 0
-    # DAH-5716: set for a recheck of an already-validated executor; monotonic end of its run.
+    # DAH-5716: set for a recheck of a RoCE/EFA host; monotonic end of its run.
     recheck_deadline: float | None = None
+    # DAH-8886: the cycle that started with another rental of the node; its recheck runs once that cycle is recorded
+    waits_for_cycle: str | None = None
+    # neither a cycle nor this wave has checked the executor: its run is right-sized and never counts for the wave
+    is_first_pass: bool = True
+    # the lock its running check holds
+    lease: NodeCheckLease | None = None
     # Taken only because it was requested: never queued in _pending, so the wave never leaves it out.
     recheck_only: bool = False
     # Picked this tick because a recheck was requested; its run spends the request's budget.
     requested: bool = False
+    # Picked only because the host's reports resumed: nobody else requested the check.
+    is_returned_host: bool = False
+    # its host had already returned when this run was chosen; a return during the run is not answered by it
+    answers_host_return: bool = False
     # The request generation this run started from; ending it leaves a newer request queued (review 4510532999).
     recheck_generation: int | None = None
 
@@ -171,7 +202,9 @@ class _LaneOwnedNodes:
 
     def _is_lane_owned(self, executor_id: str, now: float) -> bool:
         pending = self._pending.get(executor_id)
-        return pending is not None and not (pending.failed_runs and pending.not_before <= now)
+        return pending is not None and (
+            pending.lease is not None or not (pending.failed_runs and pending.not_before <= now)
+        )
 
     def __contains__(self, executor_id: object) -> bool:
         return isinstance(executor_id, str) and self._is_lane_owned(executor_id, time.monotonic())
@@ -194,6 +227,7 @@ class ExpressLane:
         registry_digest: Callable[[], Awaitable[str | None]] | None = None,
     ):
         self.miner_service = miner_service
+        self.check_requests = miner_service.spec_publisher.check_requests
         self.redis_service = redis_service
         self.backend_client = backend_client
         self.subtensor_client = subtensor_client
@@ -229,13 +263,31 @@ class ExpressLane:
         self._recheck_runs: Counter[str] = Counter()
         # DAH-6013: (executor id, window end) already queued for a recheck, so a window is queued once.
         self._maintenance_end_rechecks: set[tuple[str, datetime]] = set()
-        self._rechecks_in_flight: dict[str, str] = {}  # executor id -> miner hotkey
+        # recently registered nodes whose check request is recorded, so one answered early is not recorded again
+        self._recorded_new_nodes: set[str] = set()
         # Recheck-only runs kept between ticks, so a deferral and the lost-session count outlive one tick.
         self._recheck_pending: dict[str, _Pending] = {}
+        # (miner hotkey, executor id) of the last snapshot, central miner only (None before the first tick), and since
+        # when a node of an earlier one is missing (monotonic).
+        self._listed: set[tuple[str, str]] | None = None
+        self._missing_since: dict[tuple[str, str], float] = {}
+        # this validator's nodes of the last tick's snapshot, self-hosted miners' ones included; an executor id two
+        # miners list is left out, because the id alone does not tell whose node it is
+        self._listed_nodes: dict[str, NodeOfMiner] = {}
+        # executor id of a host whose reports resumed -> job_batch_id of the wave its check was requested in
+        self._returned_hosts: dict[str, str | None] = {}
 
     def directories_in_use(self) -> set[str]:
         """Job-files directories a running express verification still reads."""
         return {path for path, count in self._directories_in_use.items() if count > 0}
+
+    def find_listed_node(self, executor_id: str) -> NodeOfMiner | None:
+        return self._listed_nodes.get(executor_id)
+
+    def request_returned_host_check(self, executor_id: str) -> None:
+        # in memory, apart from the requests in Redis: ending this check never removes somebody else's request
+        self._returned_hosts[executor_id] = self.miner_service.wave_results.job_batch_id
+        self.check_requests.open(executor_id, CheckRequestReason.HOST_RETURNED, datetime.now(UTC))
 
     async def run(self, should_exit: Callable[[], bool]) -> None:
         logger.info(
@@ -272,6 +324,7 @@ class ExpressLane:
         # background, so a slow portal never holds discovery
         if self._owner_refresh is None or self._owner_refresh.done():
             self._owner_refresh = start_owner_hotkeys_read()  # the same read the upload gate waits on
+        self.check_requests.refresh()
         inputs = self.cycle_inputs()
         if inputs is None:
             return 0
@@ -280,33 +333,71 @@ class ExpressLane:
         snapshot = await self.portal_api.get_all_executors()
         if snapshot is None:
             return 0
+        await self._release_removed_nodes(snapshot)
         snapshot = self._with_self_hosted(snapshot)
+        nodes = [
+            NodeOfMiner.of(miner_hotkey, executor.id)
+            for miner_hotkey, executors in snapshot.items()
+            for executor in executors
+            if executor.validator_hotkey == self._hotkey()
+        ]
+        miners_per_executor = Counter(node.executor_id for node in nodes)
+        self._listed_nodes = {node.executor_id: node for node in nodes if miners_per_executor[node.executor_id] == 1}
 
         validated = await self.redis_service.get_validated_executors()
+        self._record_new_nodes(snapshot, validated)
         await self._request_rechecks_at_maintenance_end(inputs.maintenance_ends, snapshot)
         rechecks = await self.redis_service.get_executor_recheck_requests()
-        recheck_deadline = (
-            inputs.started_at
-            + settings.BLOCKS_FOR_JOB * SECONDS_PER_BLOCK
-            - RECHECK_MARGIN_SECONDS
-        )
-        if recheck_deadline - time.monotonic() < RECHECK_MIN_SECONDS:
-            rechecks = set()  # left in Redis: they run once the next wave has listed their miners
-        chosen = self._select(snapshot, validated, inputs.fleet_known_since, rechecks)
+        chosen = self._select(snapshot, validated, inputs, rechecks)
         await self._restore_first_seen()
         for pending in chosen:
-            pending.requested = pending.executor.id in rechecks
-            if pending.requested:
+            pending.answers_host_return = pending.executor.id in self._returned_hosts
+            pending.requested = pending.executor.id in rechecks or pending.answers_host_return
+            if pending.requested and not pending.is_returned_host:
                 pending.recheck_generation = await self.redis_service.get_executor_recheck_generation(
                     pending.executor.id
                 )
-            pending.recheck_deadline = (
-                recheck_deadline if pending.requested and pending.executor.id in validated else None
-            )
+            pending.is_first_pass = pending.executor.id not in validated and not self._is_checked_by_wave(pending)
         if not chosen:
             return 0
         # after a restart each run's upload waits for the first owner read (first_owner_hotkeys_read), in every lane
         return await self._launch(chosen)
+
+    async def _registered_nodes(self) -> Container[str] | None:
+        """Every registered node's id; empty or None without an answer or from an older backend that sends no list."""
+        rented_data = await self.backend_client.get_rented_executors_now()
+        return rented_data.executor_owner_hotkeys if rented_data else None
+
+    async def _release_removed_nodes(self, snapshot: dict[str, list[PortalExecutor]]) -> None:
+        """A node its provider removed lets its GPUs go. The snapshot also leaves out nodes that are still registered, so
+        the backend's list of every registered node decides. Repeated for as long as a hold could last: a check that was
+        running at the removal can take the GPUs again. Only for miners routed through the central miner: of the others
+        the portal lists new nodes only, and each of theirs would cost a backend read an hour after its registration."""
+        now = time.monotonic()
+        listed = {(hotkey, e.id) for hotkey, executors in snapshot.items() for e in executors}
+        if self._listed is None:  # a node removed before this process started is in no snapshot it reads
+            holding = await self.redis_service.nodes_holding_gpus() - listed
+            registered = await self._registered_nodes() if holding else None
+            if holding and not registered:
+                return  # asked again at the next tick
+            self._listed = {node for node in holding if node[1] not in registered}
+        self._missing_since = {
+            node: since
+            for node, since in {**dict.fromkeys(self._listed - listed, now), **self._missing_since}.items()
+            if node not in listed and now - since <= GPU_HOLDER_RELEASE_SECONDS
+        }
+        # as it was last seen: with its only node removed, the hotkey leaves the central list too
+        central = self.subtensor_client.hotkeys_routed_via_central_miner
+        self._listed = {node for node in listed if node[0] in central}
+        holding = [node for node in self._missing_since if await self.redis_service.node_holds_its_gpus(*node)]
+        if not holding:
+            return
+        registered = await self._registered_nodes()
+        if not registered:
+            return
+        for miner_hotkey, executor_id in holding:
+            if executor_id not in registered:
+                await self.redis_service.release_gpus_of_removed_node(miner_hotkey, executor_id)
 
     async def _restore_first_seen(self) -> None:
         """Newly queued executors take their first sighting from Redis (written now when there is none),
@@ -322,6 +413,22 @@ class ExpressLane:
             if pending.executor.id in stored:
                 pending.first_seen_at = datetime.fromtimestamp(stored[pending.executor.id], UTC)
 
+    def _record_new_nodes(self, snapshot: dict[str, list[PortalExecutor]], validated: set[str]) -> None:
+        # whoever checks them first, this lane or the wave
+        registered_since = datetime.now(UTC) - UNANSWERED_AFTER
+        registered_at = {
+            executor.id: executor.created_at
+            for executors in snapshot.values()
+            for executor in executors
+            if executor.validator_hotkey == self._hotkey()
+            and executor.id not in validated
+            and executor.created_at is not None
+            and executor.created_at > registered_since
+        }
+        for executor_id in registered_at.keys() - self._recorded_new_nodes:
+            self.check_requests.open(executor_id, CheckRequestReason.NEW_NODE, registered_at[executor_id])
+        self._recorded_new_nodes = set(registered_at)
+
     async def _request_rechecks_at_maintenance_end(
         self, maintenance_ends: dict[str, datetime], snapshot: dict[str, list[PortalExecutor]]
     ) -> None:
@@ -336,6 +443,7 @@ class ExpressLane:
         self._maintenance_end_rechecks &= current
         for executor_id, ends_at in current - self._maintenance_end_rechecks:
             if ends_at <= now:
+                self.check_requests.open(executor_id, CheckRequestReason.MAINTENANCE_ENDED, now)
                 await self.redis_service.request_executor_recheck(executor_id)
                 self._maintenance_end_rechecks.add((executor_id, ends_at))
 
@@ -410,20 +518,32 @@ class ExpressLane:
             ]
         return merged
 
+    def _is_checked_by_wave(self, pending: _Pending) -> bool:
+        return self.miner_service.wave_results.has_check(NodeOfMiner.of(pending.miner_hotkey, pending.executor.id))
+
+    def _recheck_must_wait(self, executor_id: str, inputs: CycleInputs) -> bool:
+        # a RoCE/EFA host, outside the gap between a recorded cycle and the next wave
+        wave_results = self.miner_service.wave_results
+        return wave_results.is_fabric_host(executor_id) and (
+            not wave_results.is_cycle_recorded or _recheck_deadline(inputs) - time.monotonic() < RECHECK_MIN_SECONDS
+        )
+
     def _select(
         self,
         snapshot: dict[str, list[PortalExecutor]],
         validated: set[str],
-        fleet_known_since: datetime,
+        inputs: CycleInputs,
         rechecks: set[str] = frozenset(),
     ) -> list[_Pending]:
         """Track this validator's never-validated executors; return the ones to launch now.
 
         An executor in rechecks (DAH-5716: its provider asked for a check) is taken even when
-        validated before. Oldest registration first, under the global in-flight cap and, for a
-        self-hosted miner, the per-miner cap.
+        validated before, and so is a returned host, after everybody else and under a cap of its own.
+        Oldest registration first, under the global in-flight cap and, for a self-hosted miner, the
+        per-miner cap.
         """
-        in_flight = self.miner_service.in_flight
+        node_locks = self.miner_service.node_locks
+        wave_results = self.miner_service.wave_results
         my_hotkey = self._hotkey()
         now = time.monotonic()
         now_wall = datetime.now(UTC)
@@ -437,16 +557,34 @@ class ExpressLane:
                 new_to_lane = not (
                     executor.id in validated
                     or executor.id in self._left_to_cycle
+                    # the wave has checked it and its cycle has not recorded it as validated yet
+                    or wave_results.has_check(NodeOfMiner.of(miner_hotkey, executor.id))
                     # Registered well before the first cycle since start (or with no registration
                     # time to go by; RESTART_LOOKBACK covers what a restart cut off): long-known to this validator even if never published since
                     # the flag went on — its miner failed or was offline. The cycle owns it.
                     or executor.created_at is None
-                    or executor.created_at < fleet_known_since - RESTART_LOOKBACK
+                    or executor.created_at < inputs.fleet_known_since - RESTART_LOOKBACK
                 )
-                if not new_to_lane and executor.id not in rechecks:
+                # a request does not outlive its wave: the next one checks the host itself
+                is_returned_host = (
+                    executor.id in self._returned_hosts
+                    and self._returned_hosts[executor.id] == wave_results.job_batch_id
+                )
+                if not new_to_lane and executor.id not in rechecks and not is_returned_host:
                     continue
                 present.add(executor.id)
                 pending = self._pending.get(executor.id) or self._recheck_pending.get(executor.id)
+                if (
+                    pending is not None
+                    and pending.is_returned_host
+                    and executor.id in rechecks
+                    and not node_locks.is_held(executor.id)
+                ):
+                    # somebody asked for the check too: the request gets its whole budget and no inherited wait
+                    self._pending.pop(executor.id, None)
+                    self._recheck_pending.pop(executor.id, None)
+                    self._recheck_runs.pop(executor.id, None)
+                    pending = None
                 if pending is None:
                     pending = _Pending(
                         executor=executor,
@@ -458,7 +596,12 @@ class ExpressLane:
                         self._pending[executor.id] = pending
                     else:
                         self._recheck_pending[executor.id] = pending
-                if executor.id in in_flight or pending.not_before > now:
+                if node_locks.is_held(executor.id) or pending.not_before > now:
+                    continue
+                pending.is_returned_host = not new_to_lane and executor.id not in rechecks
+                if executor.id in validated and self._recheck_must_wait(executor.id, inputs):
+                    continue
+                if wave_results.is_unrecorded_cycle(pending.waits_for_cycle):
                     continue
                 # The wave has not received this miner's list yet (a cycle started seconds ago):
                 # wait a tick, no attempt spent. See MinerService.miners_awaiting_wave_list.
@@ -467,26 +610,29 @@ class ExpressLane:
                 candidates.append(pending)
 
         # Removed from the portal (or validated by the cycle) before this lane got to it.
-        for executor_id in [e for e in self._pending if e not in present and e not in in_flight]:
+        for executor_id in [e for e in self._pending if e not in present and not node_locks.is_held(e)]:
             del self._pending[executor_id]
-        for executor_id in [e for e in self._recheck_pending if e not in present and e not in in_flight]:
-            del self._recheck_pending[executor_id]
+        for executor_id in [e for e in self._recheck_pending if e not in present and not node_locks.is_held(e)]:
+            if self._recheck_pending.pop(executor_id).is_returned_host:
+                self._recheck_runs.pop(executor_id, None)
+        for executor_id in [e for e in self._returned_hosts if e not in present and not node_locks.is_held(e)]:
+            del self._returned_hosts[executor_id]
 
         # Oldest registration first; then the two caps that bound a registration flood.
-        candidates.sort(key=lambda p: p.executor.created_at or p.first_seen_at)
-        express_in_flight = [e for e, lane in in_flight.items() if lane == EXPRESS_LANE]
-        room = settings.EXPRESS_LANE_MAX_IN_FLIGHT - len(express_in_flight)
-        per_miner: Counter[str] = Counter(
-            self._pending[e].miner_hotkey for e in express_in_flight if e in self._pending
-        )
-        per_miner.update(self._rechecks_in_flight.values())
+        candidates.sort(key=lambda p: (p.is_returned_host, p.executor.created_at or p.first_seen_at))
+        express_leases = node_locks.express_leases()
+        room = settings.EXPRESS_LANE_MAX_IN_FLIGHT - len(express_leases)
+        per_miner: Counter[str] = Counter(lease.node.miner_hotkey for lease in express_leases)
         # The per-miner cap guards a self-hosted miner's one process. A hotkey routed through the
         # central miner can carry many providers' nodes on a shared service; only the global cap
         # bounds it (5 of the 10 longest first-pass waits on 5 Nov sat behind its 2 slots).
         central = self.subtensor_client.hotkeys_routed_via_central_miner
+        returned_host_room = RETURNED_HOST_MAX_IN_FLIGHT - sum(
+            pending.is_returned_host and pending.lease is not None for pending in self._recheck_pending.values()
+        )
         chosen: list[_Pending] = []
         for pending in candidates:
-            if room <= 0:
+            if room <= 0 or (pending.is_returned_host and returned_host_room <= 0):
                 break
             if (
                 pending.miner_hotkey not in central
@@ -496,14 +642,32 @@ class ExpressLane:
             chosen.append(pending)
             per_miner[pending.miner_hotkey] += 1
             room -= 1
+            returned_host_room -= pending.is_returned_host
         return chosen
+
+    def _is_returned_host_check_void(self, pending: _Pending, rented_data: RentedExecutorsResponse) -> bool:
+        # a returned host that no longer needs its check: what the rule saw at the request has changed since
+        executor_id = pending.executor.id
+        node = NodeOfMiner.of(pending.miner_hotkey, executor_id)
+        wave_results = self.miner_service.wave_results
+        if self._returned_hosts.get(executor_id) != wave_results.job_batch_id:
+            return True
+        if self.find_listed_node(executor_id) != node:
+            return True  # another miner lists the id too by now
+        if rental_of_node(executor_id, rented_data) is not None:
+            return False
+        return (
+            node.executor_id in (self.miner_service.spec_publisher.passing_executor_ids or ())
+            # the failed first run of this check is recorded for the wave too, and must not end the second one
+            or (wave_results.has_check(node) and wave_results.express_result(node) is None)
+        )
 
     async def _launch(self, chosen: list[_Pending]) -> int:
         """Start one verification per chosen executor on the cycle's current job files.
 
         Returns how many were started.
         """
-        in_flight = self.miner_service.in_flight
+        node_locks = self.miner_service.node_locks
         miners = {miner.hotkey: miner for miner in await self.subtensor_client.get_miners()}
         rented_data = await self.backend_client.get_all_rented_executors()
         if rented_data is None:
@@ -536,9 +700,21 @@ class ExpressLane:
             return 0
 
         launched = 0
+        wave_results = self.miner_service.wave_results
         for pending in chosen:
-            if pending.executor.id in in_flight:
-                # The wave accepted it during the awaits above; it publishes it at the wave's end.
+            if node_locks.is_held(pending.executor.id):
+                # The wave took it during the awaits above; asked again once the wave's check of it ends.
+                continue
+            if pending.is_returned_host and (
+                pending.miner_hotkey not in miners or self._is_returned_host_check_void(pending, rented_data)
+            ):
+                await self._end_recheck(pending)  # no Redis for a returned host, so nothing runs in between
+                continue
+            is_validated_recheck = pending.requested and not pending.is_first_pass
+            if is_validated_recheck and self._recheck_must_wait(pending.executor.id, inputs):
+                continue
+            if is_validated_recheck and wave_results.has_rental_changed_since_start(pending.executor.id, rented_data):
+                pending.waits_for_cycle = wave_results.job_batch_id
                 continue
             if pending.miner_hotkey in self.miner_service.miners_awaiting_wave_list:
                 # A cycle started during the awaits above and its wave has not listed this miner.
@@ -548,13 +724,18 @@ class ExpressLane:
                 pending.attempts += 1
                 self._defer(pending, "miner is not among the serving opted-in miners")
                 continue
-            in_flight[pending.executor.id] = EXPRESS_LANE
-            if pending.recheck_only:
-                self._rechecks_in_flight[pending.executor.id] = pending.miner_hotkey
+            pending.recheck_deadline = (
+                _recheck_deadline(inputs)
+                if is_validated_recheck and wave_results.is_fabric_host(pending.executor.id)
+                else None
+            )
+            pending.lease = node_locks.take(
+                NodeOfMiner.of(pending.miner_hotkey, pending.executor.id), CheckOwner.EXPRESS
+            )
             if pending.requested:
                 self._recheck_runs[pending.executor.id] += 1
             self._directories_in_use[directory] += 1
-            task = asyncio.create_task(self._verify(pending, miner, inputs, rented_data))
+            task = asyncio.create_task(self._verify(pending, pending.lease, miner, inputs, rented_data))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
             launched += 1
@@ -563,6 +744,7 @@ class ExpressLane:
     async def _verify(
         self,
         pending: _Pending,
+        lease: NodeCheckLease,
         miner: bittensor.NeuronInfo,
         inputs: CycleInputs,
         rented_data: RentedExecutorsResponse,
@@ -581,6 +763,16 @@ class ExpressLane:
             "miner_hotkey": miner.hotkey,
             "attempt": attempt,
         }
+
+        def record_run(outcome: ExpressRunOutcome, failure_reason: str | None = None) -> None:
+            run = ExpressRun(
+                started_at=check_started_at,
+                finished_at=datetime.now(UTC),
+                outcome=outcome,
+                failure_reason=failure_reason,
+            )
+            self.check_requests.add_express_run(executor_id, run)
+
         try:
             payload = MinerJobRequestPayload(
                 # The cycle whose job files this run uses, even when the next cycle starts
@@ -604,8 +796,8 @@ class ExpressLane:
                     default_docker_image_digests=inputs.default_image_digests,
                     executor_image_snapshot=inputs.executor_image_snapshot,
                     executor_id=executor_id,
-                    # Never scored, so the pipeline right-sizes its probes (DAH-3011).
-                    first_pass=True,
+                    # Never scored, so the pipeline right-sizes its probes (DAH-3011); a recheck is a full check.
+                    first_pass=pending.is_first_pass,
                     job_timeout=job_timeout,
                 ),
                 timeout=job_timeout,
@@ -620,6 +812,7 @@ class ExpressLane:
                         extra=get_extra_info({**extra, "directory": directory}),
                     )
                 )
+                record_run(ExpressRunOutcome.ERROR, "job files removed")
                 pending.not_before = time.monotonic() + RETRY_SECONDS
                 return
             pending.attempts = attempt
@@ -631,14 +824,19 @@ class ExpressLane:
                 if result.executor_info.uuid == executor_id
             ]
             if not results:
+                record_run(ExpressRunOutcome.UNREACHABLE)
                 self._defer(pending, MINER_DID_NOT_RETURN_EXECUTOR)
                 return
             for result in results:
                 # published under the cycle's id; the backend reads this against a maintenance window's end
                 result.check_started_at = check_started_at
-            await self._publish(pending, miner, results, extra, started, payload.job_batch_id)
+                result.run_id = lease.run_id
+                result.pod_ssh = await self._probe_pod_ssh(executor_id, rented_data, payload.job_batch_id)
+            record_run(_run_outcome(results[0]), results[0].failure_reason_code)
+            await self._publish(pending, miner, results, rented_data, extra, started)
         except Exception as exc:
             pending.attempts = attempt
+            record_run(ExpressRunOutcome.ERROR, type(exc).__name__)
             logger.error(
                 _m(
                     "[express] Verification failed before a result could be published",
@@ -649,13 +847,12 @@ class ExpressLane:
             self._defer(pending, str(exc))
         finally:
             # The budget's last run ended, whatever its outcome: so does the request. Before the
-            # in-flight entry goes, so no tick starts a further run in between.
+            # lock goes, so no tick starts a further run in between.
             if pending.requested and self._recheck_runs.get(executor_id, 0) >= RECHECK_MAX_RUNS:
                 with suppress(Exception):
                     await self._end_recheck(pending)
-            if self.miner_service.in_flight.get(executor_id) == EXPRESS_LANE:
-                del self.miner_service.in_flight[executor_id]
-            self._rechecks_in_flight.pop(executor_id, None)
+            pending.lease = None
+            self.miner_service.release_node_check(lease)
             self._directories_in_use[directory] -= 1
             if self._directories_in_use[directory] <= 0:
                 del self._directories_in_use[directory]
@@ -665,9 +862,9 @@ class ExpressLane:
         pending: _Pending,
         miner: bittensor.NeuronInfo,
         results: list[JobResult],
+        rented_data: RentedExecutorsResponse,
         extra: dict[str, object],
         started: float,
-        job_batch_id: str,
     ) -> None:
         """Publish the executor's own result spec-only, record it as validated, log the metric.
 
@@ -700,15 +897,6 @@ class ExpressLane:
                         await self._end_recheck(pending)
             self._defer(pending, SESSION_LOST_IN_PORT_CHECK)
             return
-        if result.failure_reason_code in CYCLE_END_READ_REASONS:
-            # DAH-5933: a result the scored cycle holds for its cycle-end rented read (a budget stop, a rental the
-            # backend found during the check, a renter's create since cycle start) has no verdict: no failed first
-            # pass goes out; asked again within MAX_ATTEMPTS, then the cycle carries or withholds it
-            rented = result.failure_reason_code in RENTED_AFTER_START_REASONS
-            # DAH-7816: no verdict, but what it observed of the node's pods still goes out
-            await self.miner_service.spec_publisher.publish_pod_states(result, miner.hotkey)
-            self._defer(pending, RENTED_DURING_THE_CHECK if rented else NO_TASK_TIME_FOR_THE_RENTAL_PROBE)
-            return
         if result.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE:
             # DAH-5805: the validator's own Redis ended the run, so it has no verdict; the cycle withholds such a run
             # (withhold_renter_gpu_reset_verdicts), and published here it would be a zero the node never earned
@@ -720,6 +908,20 @@ class ExpressLane:
                     extra=get_extra_info({"executor_uuid": executor_id, "attempt": pending.attempts}),
                 )
             )
+            return
+        if not has_verdict(result):
+            # DAH-5933: a result the scored cycle holds or withholds (a budget stop, a rental the backend found during
+            # the check, a renter's create since cycle start, a check that could not finish) has no verdict: no failed
+            # check goes out; asked again within MAX_ATTEMPTS, then the cycle carries or withholds it
+            # DAH-7816: what it observed of the node's pods still goes out
+            await self.miner_service.spec_publisher.publish_pod_states(result, miner.hotkey)
+            if result.failure_reason_code in RENTED_AFTER_START_REASONS:
+                reason = RENTED_DURING_THE_CHECK
+            elif result.failure_reason_code in CYCLE_END_READ_REASONS:
+                reason = NO_TASK_TIME_FOR_THE_RENTAL_PROBE
+            else:
+                reason = CHECK_WITHOUT_A_VERDICT
+            self._defer(pending, reason)
             return
         passed = result.score > 0 or result.job_score > 0
         if not passed and await self._rollout_explains(result):
@@ -736,6 +938,27 @@ class ExpressLane:
                 )
             )
             return
+        node = NodeOfMiner.of(miner.hotkey, executor_id)
+        wave_results = self.miner_service.wave_results
+        counts_for_open_wave = False
+        waits_for_cycle_end = False
+        if not pending.is_first_pass:
+            if wave_results.has_rental_changed_since_start(
+                executor_id, rented_data
+            ) or wave_results.was_checked_under_another_rental(executor_id, result):
+                await self._keep_recheck_until_cycle_is_recorded(pending, result, miner.hotkey)
+                return
+            if wave_results.must_be_judged_by_wave(node, miner.coldkey, result):
+                await self._leave_to_wave(pending, result, miner.hotkey)
+                return
+            if wave_results.is_open:
+                counts_for_open_wave = True
+                result = self._count_for_open_wave(node, miner.coldkey, result)
+                if not passed and pending.answers_host_return and executor_id in self._returned_hosts:
+                    # this wave took the failure and will not check the host itself, so the repeat runs in this wave
+                    self._returned_hosts[executor_id] = wave_results.job_batch_id
+                waits_for_cycle_end = not passed and not await self._may_publish_failure_early(node, result)
+                result = result.model_copy(update={"job_batch_id": _cycle_batch_id_or_clock(result.job_batch_id)})
         should_run_first_pass_again = (
             not passed
             and settings.EXPRESS_LANE_FAILED_FIRST_PASS_RETRY_ENABLED
@@ -743,16 +966,23 @@ class ExpressLane:
         )
         # One node under the cycle's id: never the miner's batch for that id, the wave's is. Its list is whole, so
         # the outage restore starts from it (review 4510532986: a recheck that cleared a hold).
-        await self.miner_service.spec_publisher.publish_machine_specs(
-            results, miner.hotkey, miner.coldkey, is_whole_miner_batch=False, remember_availability=True
-        )
-        if passed:
-            # Only a pass has the pod check billing needs; a failed or lost run leaves the cycle's
-            # result-missing fallback in place (review 4558671509).
-            self.miner_service.spec_publisher.express_published[executor_id.lower()] = job_batch_id
-            self.miner_service.spec_publisher.express_published_miner[executor_id.lower()] = miner.hotkey
-            self.miner_service.spec_publisher.express_passed_at[executor_id.lower()] = time.monotonic()
-        pending.recheck_deadline = None
+        # A failure counted for the open wave is an early report, which the outage restore must be able to undo.
+        is_early_failure = counts_for_open_wave and not passed
+        if not waits_for_cycle_end:
+            await self.miner_service.spec_publisher.publish_machine_specs(
+                [result],
+                miner.hotkey,
+                miner.coldkey,
+                is_whole_miner_batch=False,
+                remember_availability=not is_early_failure,
+                published_early=is_early_failure,
+                is_express_run=True,
+            )
+            self._log_published(pending, result, passed, extra, started)
+        tally = self.miner_service.outage_tally
+        is_delivered = self.miner_service.spec_publisher.newest_published_run_id.get(node) == result.run_id
+        if counts_for_open_wave and passed and tally is not None and is_delivered:
+            tally.published_early.discard(node)
         if not should_run_first_pass_again:
             # A failed first pass that runs again keeps the request: the next tick selects it.
             with suppress(Exception):
@@ -762,7 +992,6 @@ class ExpressLane:
             # once the retry is due takes it instead (_LaneOwnedNodes) and its publish records it.
             pending.failed_runs += 1
             pending.not_before = time.monotonic() + FIRST_PASS_FAILED_RETRY_SECONDS
-            self._log_published(pending, result, passed, extra, started)
             logger.info(
                 _m(
                     "[express] Executor not verified yet, will retry",
@@ -783,7 +1012,6 @@ class ExpressLane:
             # cycle's end (6-7 min); the cycle's publish records it.
             self._left_to_cycle.add(executor_id)
             self._pending.pop(executor_id, None)
-            self._log_published(pending, result, passed, extra, started)
             return
         try:
             await self.redis_service.mark_executors_validated([executor_id])
@@ -799,14 +1027,99 @@ class ExpressLane:
                 ),
             )
         self._pending.pop(executor_id, None)
-        self._log_published(pending, result, passed, extra, started)
+
+    def _count_for_open_wave(self, node: NodeOfMiner, miner_coldkey: str, result: JobResult) -> JobResult:
+        # a full check that ended while the wave is open: the cycle settles and pays the returned row
+        counted = self.miner_service.wave_results.record_express_check(node, miner_coldkey, result)
+        if counted.is_successful:
+            self.miner_service.task_service.drop_held_resets_of_node(counted.job_batch_id, node)
+            if self.miner_service.outage_tally is not None:
+                self.miner_service.outage_tally.add([counted], node.miner_hotkey)
+        return counted
+
+    async def _may_publish_failure_early(self, node: NodeOfMiner, failed: JobResult) -> bool:
+        # one held here is in the wave's results, for the cycle's report
+        tally = self.miner_service.outage_tally
+        is_trusted = tally is not None and bool(tally.add([failed], node.miner_hotkey, include_rented=True))
+        if not failed.availability_errors:
+            if tally is not None and failed.failure_reason_code in RENTAL_CHANGE_REASONS:
+                # it replaces the wave's early report of the node, and the cycle end may still withhold its score
+                tally.published_early.discard(node)
+            elif tally is not None:
+                tally.published_early.add(node)
+            return True
+        # by the rule of the wave's own early failures
+        may_publish = (
+            is_trusted
+            and not await self.miner_service.rollout_window_may_open(tally)
+            and self.miner_service.wave_results.is_open
+        )
+        if may_publish:
+            tally.published_early.add(node)
+        return may_publish
+
+    async def _probe_pod_ssh(
+        self, executor_id: str, rented_data: RentedExecutorsResponse, job_batch_id: str
+    ) -> list[PodSshObservation] | None:
+        # the node's own pods; billing reads a rented node's report together with their answers
+        rental = rental_of_node(executor_id, rented_data)
+        if rental is None or not settings.RENTED_POD_SSH_PROBE_ENABLED:
+            return None
+        try:
+            observations = await probe_rented_pods(
+                rented_data.model_copy(update={"executors": {executor_id: rental}}),
+                timeout=settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS,
+                concurrency=settings.RENTED_POD_SSH_PROBE_CONCURRENCY,
+                job_batch_id=job_batch_id,
+                fleet_ok=self.miner_service.is_rented_fleet_reachable,
+            )
+        except Exception as exc:
+            logger.error(
+                _m(
+                    "[express] Pod SSH probe failed; the report carries no observations",
+                    extra=get_extra_info({"executor_uuid": executor_id, "error": repr(exc)}),
+                ),
+                exc_info=True,
+            )
+            return None
+        return observations.get(executor_id.lower())
+
+    async def _keep_recheck_until_cycle_is_recorded(
+        self, pending: _Pending, result: JobResult, miner_hotkey: str
+    ) -> None:
+        # the cycle started with another rental of the node, so this verdict cannot stand for the cycle's own
+        pending.waits_for_cycle = self.miner_service.wave_results.job_batch_id
+        self._recheck_runs[pending.executor.id] -= 1  # the run gave no answer, so it spends none of the request's
+        await self.miner_service.spec_publisher.publish_pod_states(result, miner_hotkey)
+        logger.info(
+            _m(
+                "[express] Recheck runs again once the cycle is recorded: the node's rental changed",
+                extra=get_extra_info({"executor_uuid": pending.executor.id, "miner_hotkey": miner_hotkey}),
+            )
+        )
+
+    async def _leave_to_wave(self, pending: _Pending, result: JobResult, miner_hotkey: str) -> None:
+        # the wave that is open now or the next one judges the node; only its pods' states go out
+        await self.miner_service.spec_publisher.publish_pod_states(result, miner_hotkey)
+        with suppress(Exception):
+            await self._end_recheck(pending)
+        self._pending.pop(pending.executor.id, None)
+        logger.info(
+            _m(
+                "[express] Recheck result left to the wave",
+                extra=get_extra_info({"executor_uuid": pending.executor.id, "miner_hotkey": miner_hotkey}),
+            )
+        )
 
     async def _end_recheck(self, pending: _Pending) -> None:
         if not pending.requested:
             return  # review 4523252174: this run selected no request, so one that arrived during it stays
         executor_id = pending.executor.id
         # Redis first: local state goes only once the request is gone or a newer one is confirmed (review 4523252183)
-        await self.redis_service.pop_executor_recheck_request(executor_id, pending.recheck_generation)
+        if not pending.is_returned_host:
+            await self.redis_service.pop_executor_recheck_request(executor_id, pending.recheck_generation)
+        if pending.answers_host_return:
+            self._returned_hosts.pop(executor_id, None)
         self._recheck_runs.pop(executor_id, None)
         self._recheck_pending.pop(executor_id, None)
 
@@ -897,6 +1210,10 @@ class ExpressLane:
                 extra=get_extra_info({**extra, "retry_seconds": retry_seconds}),
             )
         )
+
+
+def _recheck_deadline(inputs: CycleInputs) -> float:
+    return inputs.started_at + settings.BLOCKS_FOR_JOB * SECONDS_PER_BLOCK - RECHECK_MARGIN_SECONDS
 
 
 def retry_seconds_for(reason: str) -> int:

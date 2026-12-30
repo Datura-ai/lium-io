@@ -816,7 +816,8 @@ class SpecChangeMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Keep GPU configuration stable between checks.",
+        remediation="Keep GPU configuration stable between checks. If you added GPUs or took some out, wait: the node is "
+        "verified with them in its next checks.",
     )
     SPEC_MODEL_CHANGED = MessageTemplate(
         event="Other GPUs of another model",
@@ -849,7 +850,8 @@ class GpuFingerprintMessages:
         category="env",
         impact="Verification reset; score set to 0",
         remediation="Ensure every GPU of the node stays attached and visible. A node that comes back with the same "
-        "number of GPUs, all of them other cards, is verified again on its own.",
+        "number of GPUs, all of them other cards, is verified again on its own. So is a node with no rental that has "
+        "all its GPUs and more of the same model.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
     # scores again on the first cycle that shows the full set.
@@ -1041,8 +1043,8 @@ class SysboxRequiredMessages:
             "toolkit; the sysbox check runs again on the next cycle."
         ),
     )
-    # The hook refused before nvidia-container-cli ran: it could not read the container's config.json. The
-    # GPUs themselves work and the error is not sysbox-only, so this names the runtime and toolkit setup.
+    # Only nvidia-cdi-hook prints this error: Docker routes --gpus through CDI (a driver, toolkit or Docker
+    # update turns it on), and that hook cannot read config.json from inside a sysbox container.
     NVIDIA_HOOK_SPEC_UNREADABLE = MessageTemplate(
         event="NVIDIA container hook cannot read the container spec",
         reason="NVIDIA_HOOK_SPEC_UNREADABLE",
@@ -1050,10 +1052,10 @@ class SysboxRequiredMessages:
         category="runtime",
         impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
         remediation=(
-            "The GPUs work, but the NVIDIA hook cannot read the container's spec, usually a container runtime "
-            "or NVIDIA toolkit setup or permission problem after a Docker root change. With no rented pods on "
-            "the host, check AppArmor denials in `dmesg` and re-run the NVIDIA container toolkit setup for the "
-            "runtime Docker uses; the sysbox check runs again on the next cycle."
+            "The GPUs work, but Docker starts them in NVIDIA's CDI mode, which does not work with sysbox. An NVIDIA "
+            "or Docker update often turns it on. With no rented pods on the host, run `curl -fsSL "
+            "https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/nvidia_docker_sysbox_setup.sh "
+            "| sudo bash`: it turns CDI off and restarts Docker. The sysbox check runs again on the next cycle."
         ),
     )
     NVIDIA_TOOLKIT_CDI_MODE = MessageTemplate(
@@ -1080,6 +1082,15 @@ class SysboxRequiredMessages:
             "Sysbox was not measured. Check that the node's mapped ports accept SSH from outside and that the "
             "host is not overloaded; the sysbox check runs again on the next cycle."
         ),
+    )
+    # The probe's `docker run` ended while the node still downloaded the test image (dind_probe names the image).
+    DIND_IMAGE_PULL_UNFINISHED = MessageTemplate(
+        event="Sysbox test image not downloaded in time",
+        reason="DIND_IMAGE_PULL_UNFINISHED",
+        severity="warning",
+        category="runtime",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation="Sysbox was not measured; the sysbox check runs again on the next cycle.",
     )
     # Same reason code as SYSBOX_MISSING: the backend, the provider portal and the docs already treat it as
     # "up but not listed"; the event and the remediation say what is wrong.
@@ -1507,6 +1518,35 @@ class HostIpForwardMessages:
     )
 
 
+class SystemDiskMessages:
+    FAILED = MessageTemplate(
+        event="The host's system disk failed",
+        reason="SYSTEM_DISK_FAILED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; score 0, node inactive, no new rentals (a running pod is kept)",
+        remediation=(
+            "Reading the host's own files gave an I/O error, or the kernel turned the system disk read-only. A reboot "
+            "does not repair it. Check `dmesg` for the disk and replace it. The node comes back by itself once this "
+            "check passes."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host system disk not read this cycle",
+        reason="SYSTEM_DISK_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the disk",
+    )
+    OK = MessageTemplate(
+        event="Host system disk answers",
+        reason="SYSTEM_DISK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",
@@ -1920,6 +1960,13 @@ class TenantEnforcementMessages:
         category="runtime",
         impact="Proceed",
     )
+    MISSING_GPU_LINKS_CHECKED = MessageTemplate(
+        event="Containers refused for a missing GPU link started",
+        reason="MISSING_GPU_LINKS_CHECKED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
     NOT_RENTED = MessageTemplate(
         event="Executor not rented",
         reason="EXECUTOR_NOT_RENTED",
@@ -1988,11 +2035,12 @@ class TenantEnforcementMessages:
         reason="EXECUTOR_TRANSPORT_UNREACHABLE",
         severity="warning",
         category="transport",
-        impact="No verdict for this cycle - pod state unknown",
+        impact="The node could not be checked, so this cycle scores 0",
         remediation=(
-            "The validator's SSH session to the node dropped mid-check (`transport_error` names how), so this "
-            "cycle has no verdict and the next one retries. If it repeats, check that the node's SSH port answers "
-            "from outside and that the executor container is running."
+            "The validator's SSH session to the node dropped mid-check (`transport_error` names how). The next cycle "
+            "checks again. A drop in the port check or during an executor release is left out instead of scored 0. "
+            "If it repeats, check that the node's SSH port answers from outside and that the executor container is "
+            "running."
         ),
     )
     GPU_OUTSIDE_TENANT = MessageTemplate(
@@ -2010,13 +2058,13 @@ class TenantEnforcementMessages:
         category="policy",
         impact="Proceed",
     )
-    # the run gives no verdict and its kept result is dropped: the cycle saw the rental state change
+    # the run gives no verdict of its own: the idle pass of the cycle before stands in, else the run is withheld
     RENTED_SINCE_CYCLE_START = MessageTemplate(
         event="Executor rented since the cycle started",
         reason="RENTED_SINCE_CYCLE_START",
         severity="info",
         category="policy",
-        impact="Validation halted — no verdict this cycle",
+        impact="Validation halted — the last idle result stands, or no verdict this cycle",
     )
 
 
@@ -2304,25 +2352,27 @@ class OutboundInternetMessages:
 
 
 REGISTRY_PULL_REMEDIATION = (
-    "this node's Docker daemon could not pull a small Docker Hub image, so a renter's template that is not "
-    "cached fails to start; check the registry mirrors in /etc/docker/daemon.json (`docker info`, Registry "
-    "Mirrors) resolve and answer from the host, or remove the broken mirror and restart docker, then "
-    "`docker pull hello-world` on the host must finish"
+    "this node's Docker daemon could not pull a small public image (the registry is in the pull's image), so a "
+    "renter's image that is not cached fails to start; check the registry mirrors in /etc/docker/daemon.json "
+    "(`docker info`, Registry Mirrors) resolve and answer from the host, or remove the broken mirror and restart "
+    "docker; on a TLS error (x509), the host's DNS or a proxy answers for the registry with another certificate: "
+    "fix the resolver or the daemon's proxy settings; then `docker pull hello-world` and "
+    "`docker pull ghcr.io/containerd/busybox:1.36` on the host must finish"
 )
 
 
 class RegistryPullMessages:
     REGISTRY_PULL_FAILED = MessageTemplate(
-        event="Docker Hub image pull fails through this node's registry path",
+        event="Public registry image pull fails through this node's registry path",
         reason="REGISTRY_PULL_FAILED",
         severity="warning",
         category="runtime",
         impact="Score set to 0",
         remediation=REGISTRY_PULL_REMEDIATION,
     )
-    # one failed pull: a finding only once the next pull fails too
+    # a failed pull: a finding only once a later pull confirms it
     REGISTRY_PULL_FAILED_ONCE = MessageTemplate(
-        event="Docker Hub image pull failed once; the next pull decides",
+        event="Public registry image pull failed once; not confirmed yet",
         reason="REGISTRY_PULL_FAILED_ONCE",
         severity="info",
         category="runtime",
@@ -2330,7 +2380,7 @@ class RegistryPullMessages:
         remediation=REGISTRY_PULL_REMEDIATION,
     )
     REGISTRY_PULL_OK = MessageTemplate(
-        event="Docker Hub image pull verified",
+        event="Public registry image pulls verified",
         reason="REGISTRY_PULL_OK",
         severity="info",
         category="runtime",
@@ -2338,7 +2388,7 @@ class RegistryPullMessages:
     )
     # the pull failed, but the validator's own GET of Docker Hub failed too: an outage, not this node
     REGISTRY_PULL_NO_VERDICT_HUB_DOWN = MessageTemplate(
-        event="Docker Hub image pull failed while Docker Hub was unreachable from the validator; no verdict",
+        event="Public registry image pull failed while that registry was unreachable from the validator; no verdict",
         reason="REGISTRY_PULL_NO_VERDICT_HUB_DOWN",
         severity="info",
         category="runtime",
@@ -2347,7 +2397,7 @@ class RegistryPullMessages:
     # the pull ran but says nothing about the path: Docker Hub's 429, an auth or unclassified error, or
     # the probe itself did not run
     REGISTRY_PULL_UNMEASURED = MessageTemplate(
-        event="Docker Hub image pull reached no verdict",
+        event="Public registry image pull reached no verdict",
         reason="REGISTRY_PULL_UNMEASURED",
         severity="info",
         category="runtime",
@@ -2363,6 +2413,8 @@ class RegistryPullMessages:
 
 
 _CONTAINER_NETWORK_FIX = (
+    "if the error is `bad address`, set a DNS server that works from your network under \"dns\" in "
+    "/etc/docker/daemon.json and restart docker; "
     "remove any traffic shaping or extra firewall rules added on docker "
     "traffic (keep docker's own NAT rules); "
     "if the uplink MTU (`ip link`) is below 1500, recreate the rentals network with it while no pod container exists, running or stopped: "
@@ -2404,7 +2456,7 @@ class ContainerDownloadSpeedMessages:
         impact="Score set to 0",
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
-    # the same finding when a failing reading in the streak was not on the rentals network: logged, score unchanged
+    # a failing reading not taken on the rentals network: logged, score unchanged
     SLOW_OBSERVED = MessageTemplate(
         event="Downloads from inside a container on this node are too slow (not enforced)",
         reason="CONTAINER_DOWNLOAD_SLOW_OBSERVED",
@@ -2414,7 +2466,7 @@ class ContainerDownloadSpeedMessages:
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
     SLOW_ONCE = MessageTemplate(
-        event="A container download was slow once; the next reading decides",
+        event="A container download was slow once; not confirmed yet",
         reason="CONTAINER_DOWNLOAD_SLOW_ONCE",
         severity="info",
         category="runtime",
@@ -2554,6 +2606,25 @@ class ContainerOutboundMessages:
         category="runtime",
         impact="Proceed",
     )
+    # the stored readings could not be read: no hold is known, so the run keeps the backend's stored one
+    STATE_UNREAD = MessageTemplate(
+        event="Container outbound internet check skipped: its stored readings could not be read",
+        reason="CONTAINER_OUTBOUND_STATE_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
+class GpuProofMessages:
+    # log only; the figures are the GPU_PROOF_SHADOW log line
+    LOGGED = MessageTemplate(
+        event="GPU work proof logged (not enforced)",
+        reason="GPU_PROOF_LOGGED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
 
 
 class IdleDiskWriteMessages:
@@ -2628,13 +2699,6 @@ class VerifyXMessages:
     VERIFY_SUCCESS = MessageTemplate(
         event="VerifyX validation passed",
         reason="VERIFYX_OK",
-        severity="info",
-        category="env",
-        impact="Proceed",
-    )
-    COLD_RETRY = MessageTemplate(
-        event="VerifyX second download sample",
-        reason="VERIFYX_COLD_RETRY",
         severity="info",
         category="env",
         impact="Proceed",
@@ -3178,6 +3242,21 @@ class RentalVerificationMessages:
             "repeats, run `docker compose restart executor-runner` in neurons/executor."
         ),
     )
+    # Same verdict as FAILED; the test container could not reach the package index: DNS or TLS fails in containers.
+    CONTAINER_DNS_OR_TLS_FAULT = MessageTemplate(
+        event="Rental verification failed",
+        reason="RENTAL_NOT_VERIFIED",
+        severity="error",
+        category="policy",
+        impact="Validation halted",
+        remediation=(
+            "A container on this node could not download from the internet; `error` in this event says whether DNS or "
+            "TLS failed. Test it several times with `docker run --rm alpine:3.19 wget -O /dev/null "
+            "https://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86_64/APKINDEX.tar.gz`. On `bad address`, set a DNS "
+            'server that works from your network under "dns" in /etc/docker/daemon.json; on a TLS error, fix the '
+            "proxy or firewall that answers for the site. Then restart docker."
+        ),
+    )
     # Same verdict as FAILED; the kernel GPU list read from inside the executor container came back empty.
     GPU_LIST_EMPTY = MessageTemplate(
         event="Rental verification failed",
@@ -3455,6 +3534,30 @@ class SpecFloorMessages:
         remediation=(
             "Report the machine's real specs: at least one CPU core, 4 GB of RAM per GPU, one card per "
             "counted GPU, and each card's own GPU UUID."
+        ),
+    )
+
+
+class ReclaimableSecureMessages:
+    """A Secure node on a machine its cloud can take back at any time. REJECTED fails the validation of a free node."""
+
+    OK = MessageTemplate(
+        event="Machine type check passed",
+        reason="RECLAIMABLE_SECURE_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    REJECTED = MessageTemplate(
+        event="Secure node on a Spot or preemptible cloud machine",
+        reason="RECLAIMABLE_SECURE_REJECTED",
+        severity="error",
+        category="env",
+        impact="Validation fails while the node is Secure and not rented. A running rental is not touched",
+        remediation=(
+            "The cloud can take this machine back at any time, so it can't be Secure. Open the node in the Provider "
+            "Portal, click Change Tier and pick Spot or FLEX. A node can change tier once every 24 hours. Or run it on a "
+            "machine that is not Spot or preemptible."
         ),
     )
 
@@ -3795,8 +3898,8 @@ class RentedPodResourcesMessages:
         impact="Score set to 0",
         remediation=(
             "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
-            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
-            "Set memory.swap.max back to 0 and remove whatever raised it."
+            "pod's cgroup and all its parents is above 0 or max, so it was raised after create. On a rental made with "
+            "runc before 1.6 a `systemctl daemon-reload` does this. Set memory.swap.max back to 0."
         ),
     )
     SWAP_ALLOWED_RECORDED = MessageTemplate(
@@ -4197,7 +4300,8 @@ NO_TASK_TIME_REASONS = (
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create
-# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it
+# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it,
+# but for an idle pass before a create stop (DAH-7343, executor_rollout.kept_result_stands_in)
 RENTED_AFTER_START_REASONS = (
     RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason,
     TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,

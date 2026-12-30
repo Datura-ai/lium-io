@@ -51,6 +51,10 @@ VERIFYX_COMMAND_TIMEOUT_SECONDS = 600
 # AsyncSSH applies run(timeout=) only once the channel is open, so the cleanup is bounded from outside too
 VERIFYX_KILL_TIMEOUT_SECONDS = 10
 
+# The library sizes the speed-test wait from this speed; at this one the size is below the minimum, so every wait is
+# VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS. checks/verifyx.py full_speedtest_config sends a lower one for a full reading.
+SPEEDTEST_WAIT_MBPS = 1000.0
+
 # LIB_PATH is the Cloudflare capacity build (celium-gpu-verifier#25).
 LIB_PATH = "/usr/lib/libverifyx.so"
 # Cloudflare's own 429 on either direction, in the verifier's words (celium-gpu-verifier network.rs
@@ -201,8 +205,8 @@ class VerifyXChallenge:
 @dataclass
 class NetworkGateTally:
     """DAH-2774: the download-EMA floor (checks/verifyx.py) counted per node since the last
-    summary. `probe_fallback` is a Cloudflare failure that used the package download instead of
-    feeding the EMA a zero."""
+    summary. `probe_fallback` is a probe without a full Cloudflare reading that used the package
+    download."""
 
     capacity_pass: int = 0
     capacity_fail: int = 0
@@ -318,11 +322,9 @@ class VerifyXValidationService:
             "storage_min_available_gb": settings.verifyx.STORAGE_MIN_AVAILABLE_GB,
             "storage_throughput_test_gb": settings.verifyx.STORAGE_THROUGHPUT_TEST_GB,
             "network_timeout_seconds": settings.verifyx.NETWORK_TIMEOUT_SECONDS,
-            # every run, not only the first pass: without the floor each speed-test direction waits the whole
-            # timeout and one slow leg stretches the test far past it (package tries keep the full timeout)
-            "network_floor_mbps": min(
-                settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
-            ),
+            # every run, not only the first pass: without it each speed-test direction waits the whole timeout
+            # and one slow leg stretches the test far past it (all package tries share one full timeout)
+            "network_floor_mbps": SPEEDTEST_WAIT_MBPS,
             "network_min_timeout_seconds": settings.VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS,
             "enable_xet_challenge": True,
         }
@@ -558,7 +560,7 @@ class VerifyXValidationService:
                 # (review r4656251199)
                 cut = remaining if remaining < VERIFYX_COMMAND_TIMEOUT_SECONDS + VERIFYX_KILL_TIMEOUT_SECONDS else None
             command = self._verifyx_command(
-                executor_info, challenge, lib_name, run_dir, deadline_monotonic is not None, seconds
+                executor_info, challenge, lib_name, run_dir, seconds
             )
 
             logger.info(_m("VerifyX Python Script Command", extra=get_extra_info(challenge.log_extra)))
@@ -712,7 +714,6 @@ class VerifyXValidationService:
         challenge: "VerifyXChallenge",
         lib_name: str,
         run_dir: str | None = None,
-        python_watchdog: bool = False,
         seconds: int = VERIFYX_COMMAND_TIMEOUT_SECONDS,
     ) -> str:
         # the script and interpreter are the validator's (services.executor_payload), not the executor's reported paths
@@ -729,24 +730,17 @@ class VerifyXValidationService:
         d = shlex.quote(run_dir)
         # inside the run's dir, so the removal below and kill_remote_verifyx's take the script with it
         install = executor_payload.install("verifyx", executor_payload.VERIFYX, parent=".")
-        if python_watchdog:
-            # DAH-5933 review F-29/F-32: the bounded first sample runs under the executor's own Python watchdog, the
-            # backstop that stops it after the validator's own cut if that cut's kill never landed. Its marker,
-            # written right before its kill, is a diagnostic in the stderr tail only: nothing decides on it.
-            # the watchdog runs under the validator's interpreter, never the executor's reported python_path (DAH-6681).
-            # -I: a `-c` program puts its working dir first on sys.path, so a look-alike stdlib module there would run
-            start = (
-                f"mkdir {d} && cd {d} || exit 1; "
-                f"{install}; "
-                f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -c {shlex.quote(_PYTHON_WATCHDOG)} "
-                f"{int(seconds)} {command} & "
-            )
-        else:
-            # a host whose `timeout` lacks -k (busybox) skips the retry, so the first sample stands
-            start = (
-                f"timeout -k 1 1 true 2>/dev/null || {{ echo 'no timeout -k' >&2; exit 1; }}; "
-                f"mkdir {d} && cd {d} || exit 1; {install}; timeout -k 10 {int(seconds)} {command} & "
-            )
+        # DAH-5933 review F-29/F-32: the run is under the executor's own Python watchdog, the
+        # backstop that stops it after the validator's own cut if that cut's kill never landed. Its marker,
+        # written right before its kill, is a diagnostic in the stderr tail only: nothing decides on it.
+        # the watchdog runs under the validator's interpreter, never the executor's reported python_path (DAH-6681).
+        # -I: a `-c` program puts its working dir first on sys.path, so a look-alike stdlib module there would run
+        start = (
+            f"mkdir {d} && cd {d} || exit 1; "
+            f"{install}; "
+            f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -c {shlex.quote(_PYTHON_WATCHDOG)} "
+            f"{int(seconds)} {command} & "
+        )
         # a remote deadline of its own: the run cannot outlive its budget even if the kill never lands
         # the pid appears whole (mv), then the run reads the cleanup's `gone` mark: a cleanup writes that mark before
         # it reads the pid, so either it reads this pid and kills the run, or the run reads its mark and stops itself.
@@ -959,6 +953,12 @@ def _cloudflare_upload_mark(network_execution: dict) -> dict:
     return {}
 
 
+def _partial_download_reading(network_execution: dict) -> float | None:
+    """The speed of a Cloudflare download that was still running when the library read it, else None."""
+    partial = (network_execution.get("speedtest") or {}).get("partial_download_mbps")
+    return partial if _is_positive_number(partial) else None
+
+
 def _package_fallback_stats(
     network_execution: dict,
     *,
@@ -968,13 +968,16 @@ def _package_fallback_stats(
     errors: list[str],
     record_tally: bool = True,
 ) -> Tuple[dict, List[str]]:
-    """Use the package download as the gated number when Cloudflare failed. Never feed 0.
+    """Without a full Cloudflare reading the gated number is the larger of the package download and
+    the partial Cloudflare reading. Never feed 0. `cloudflare_fallback` marks the package's.
     `record_tally=False` (an evaluation-only judgement) leaves NETWORK_GATE_TALLY untouched and
     logs nothing: this warning carries no transport marker, so it would read as a live fallback."""
-    if record_tally:
+    partial_speed = _partial_download_reading(network_execution)
+    package_gated = partial_speed is None or package_speed > partial_speed
+    if record_tally and package_gated:
         NETWORK_GATE_TALLY.probe_fallback += 1
         logger.warning(
-            "VerifyX Cloudflare probe failed; using the package download reading "
+            "VerifyX has no full Cloudflare reading; using the package download reading "
             f"package_mbps={_format_mbps(package_speed)} "
             f"error={network_execution.get('error', 'Unknown error')}"
         )
@@ -986,16 +989,14 @@ def _package_fallback_stats(
         )
         success = False
     stats = {
-        "download_speed": package_speed,
+        "download_speed": package_speed if package_gated else partial_speed,
         "upload_speed": upload_speed if _is_speed_reading(upload_speed) else None,
         "package_download_speed": package_speed,
         "capacity_download_speed": capacity_speed if _is_positive_number(capacity_speed) else None,
         "success": success,
-        "cloudflare_fallback": True,
+        "cloudflare_fallback": package_gated,
         "execution_time_ms": network_execution.get("execution_time_ms"),
-        # the download fell back on a Cloudflare fault, so the verifier never ran the upload: its 0.0
-        # is no measurement (review 5695182456); verifyx.py caps the kept probes at MAX_KEPT_UPLOAD_PROBES
-        **({} if _is_positive_number(upload_speed) else {"cloudflare_upload_fallback": True}),
+        **_cloudflare_upload_mark(network_execution),
     }
     return stats, errors
 
@@ -1014,24 +1015,30 @@ def _verify_network_capacity_test(
         # leaves real download readings from the same run. Keep the capacity reading so the fatal
         # download EMA (checks/verifyx.py) is fed the measured value, not a 0; success and
         # upload_speed carry the failure. A Cloudflare outage/429/timeout with a package
-        # reading uses that package number instead of feeding the EMA a zero.
+        # reading uses that package number or the partial one instead of feeding the EMA a zero.
         speedtest = network_execution.get("speedtest") or {}
         capacity_speed = speedtest.get("download_mbps")
         package_speed = (network_execution.get("download") or {}).get("speed_mbps")
         upload_speed = speedtest.get("upload_mbps")
         if _is_cloudflare_probe_failure(network_execution) and _is_positive_number(package_speed):
+            error = str(network_execution["error"])
+            # a download that gave a partial reading did not fail, it was only not waited for
+            if _partial_download_reading(network_execution) is not None:
+                error = ". ".join(
+                    part for part in error.split(". ") if part.startswith(("Cloudflare up", "Upload "))
+                )
             return _package_fallback_stats(
                 network_execution,
                 capacity_speed=capacity_speed,
                 package_speed=package_speed,
                 upload_speed=upload_speed,
+                errors=[f"Network execution failed: {error}"] if error else [],
                 record_tally=record_tally,
-                errors=[
-                    f"Network execution failed: {network_execution.get('error', 'Unknown error')}"
-                ],
             )
         stats = {
-            "download_speed": capacity_speed if _is_positive_number(capacity_speed) else None,
+            "download_speed": (
+                capacity_speed if _is_positive_number(capacity_speed) else _partial_download_reading(network_execution)
+            ),
             # 0.0 is how the probe reports the failed direction; anything that is not a number is
             # a malformed payload and reads as "no upload measurement" like the download above.
             "upload_speed": upload_speed if _is_speed_reading(upload_speed) else None,
@@ -1241,6 +1248,7 @@ def _log_verifyx_network_speeds(network: dict, response_data: dict, default_extr
                     **default_extra,
                     "package_download_mbps": package_download_mbps,
                     "cloudflare_download_mbps": cloudflare_download_mbps,
+                    "partial_download_mbps": network.get("partial_download_speed"),
                     "cloudflare_upload_mbps": cloudflare_upload_mbps,
                     "network_success": network.get("success"),
                     **test_times_ms,
@@ -1257,6 +1265,9 @@ def _perform_verification_checks(payload: dict, *, record_tally: bool = True) ->
     network_stats, network_errors = _verify_network_test(
         challenge_data, response_data, record_tally=record_tally
     )
+    speedtest = response_data["network_execution"].get("speedtest") or {}
+    if "partial_download_mbps" in speedtest:
+        network_stats["partial_download_speed"] = speedtest["partial_download_mbps"]
     memory_stats, memory_errors = _verify_memory_test(challenge_data, response_data)
     storage_stats, storage_errors = _verify_storage_test(challenge_data, response_data)
     all_errors = network_errors + memory_errors + storage_errors

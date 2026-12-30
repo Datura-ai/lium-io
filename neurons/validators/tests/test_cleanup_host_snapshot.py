@@ -39,13 +39,15 @@ def _created_at(age_min: float) -> str:
 class Host:
     """The executor: answers the snapshot from its sections and records every other command."""
 
-    def __init__(self, rental=(), dangling=(), created=(), vol=(), filler=(), rc=None, free_gb=500):
+    def __init__(self, rental=(), dangling=(), created=(), vol=(), filler=(), helper=(), rc=None, free_gb=500):
         self.sections = {
-            "RENTAL": [json.dumps(row) for row in rental],
+            "RENTAL": [json.dumps([*row, row[0]]) for row in rental],
             "DANGLING": list(dangling),
             "CREATED": list(created),
             "VOL": list(vol),
             "FILLER": list(filler),
+            "SWAP": [],
+            "HELPER": list(helper),
         }
         self.rc = rc or {}
         self.free_gb = free_gb
@@ -79,6 +81,7 @@ def _ctx(host: Host):
     redis = AsyncMock()
     redis.sadd.return_value = 0  # seen before: no first-sight grace
     redis.hgetall.return_value = {}
+    redis.backend_create_inflight.return_value = False
     rented = RentedExecutorsResponse(
         executors={
             "another-node": RentedExecutor(
@@ -147,7 +150,7 @@ async def test_a_cache_with_no_running_filler_adds_only_the_one_disk_measurement
     [
         ("RENTAL", {"rental": [[f"pod_{STRAY}", STRAY, _created_at(600)]]}),
         ("DANGLING", {"dangling": ["a" * 64]}),
-        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef"]}),
+        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef 2 days ago"]}),
         ("VOL", {"vol": [CACHE]}),
         ("FILLER", {"vol": [CACHE]}),  # a failed filler read counts as a running filler: no reclaim
     ],
@@ -224,5 +227,5 @@ def test_the_snapshot_runs_under_sh_and_reports_each_section_with_its_status(tmp
     rental = next(a for a in answers.values() if a.stdout.startswith(tuple("0123456789")))
     assert rental.stdout.splitlines()[1] == "row"
     assert int(rental.stdout.splitlines()[0]) > 0  # the host clock
-    assert len(answers) == 5
+    assert len(answers) == 7
     assert "\\t" in (tmp_path / "docker.log").read_text()  # docker gets the tab escape, not a raw tab

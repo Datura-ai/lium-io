@@ -30,8 +30,9 @@ _SYNC_UNAVAILABLE_RC = 127
 # loop's backing file (sysfs lists no slaves for a loop, so IO the host writes past the image would go unseen),
 # four levels deep. `docker info` is bounded: on the hosts this reading is for, dockerd itself may be stuck in
 # `sync_inodes_sb`.
-DOCKER_ROOT_DEVICES = (
-    "r=$(timeout 5 /usr/bin/docker info -f '{{.DockerRootDir}}' 2>/dev/null); r=${r:-/var/lib/docker}; "
+_DOCKER_ROOT = "r=$(timeout 5 /usr/bin/docker info -f '{{.DockerRootDir}}' 2>/dev/null); r=${r:-/var/lib/docker}; "
+# the devices under the path in $r, also left in $dv
+_DEVICES_UNDER_R = (
     # the device (major:minor) of the mount holding path $1
     'mdev() { awk -v r="$1" \'r==$5 || $5=="/" || index(r, $5 "/")==1 '
     "{ if (length($5) >= n) { n=length($5); m=$3 } } END{print m}' /proc/1/mountinfo 2>/dev/null; }; "
@@ -43,6 +44,8 @@ DOCKER_ROOT_DEVICES = (
     '&& b=$(readlink -f /sys/dev/block/$b 2>/dev/null) && n="$n ${b##*/}"; '
     'n="$n $(ls /sys/class/block/$d/slaves 2>/dev/null)"; done; ds=$n; done; '
 )
+DOCKER_ROOT_DEVICES = _DOCKER_ROOT + _DEVICES_UNDER_R
+SYSTEM_DISK_DEVICES = "r=/; " + _DEVICES_UNDER_R
 
 # `sync -f` on the Docker root through the host's root (`/proc/1/root`: the executor shares the host PID
 # namespace), detached with its descriptors closed so this command returns at the poll cap while a sync in D

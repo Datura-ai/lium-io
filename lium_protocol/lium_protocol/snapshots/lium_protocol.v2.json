@@ -143,6 +143,18 @@
           "default": null,
           "title": "Forwarded At"
         },
+        "keeps_container_layer": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keeps Container Layer"
+        },
         "message_type": {
           "$ref": "#/$defs/ValidatorMessageType",
           "default": "AuthenticateRequest"
@@ -517,6 +529,25 @@
       "title": "CacheVolume",
       "type": "object"
     },
+    "CachedModel": {
+      "description": "A public Hugging Face model the node's DPHN weights cache holds, for a rental that starts this model.",
+      "properties": {
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "volume": {
+          "title": "Volume",
+          "type": "string"
+        }
+      },
+      "required": [
+        "volume",
+        "repo"
+      ],
+      "title": "CachedModel",
+      "type": "object"
+    },
     "CancelStorageOperationRequest": {
       "properties": {
         "command_id": {
@@ -721,6 +752,17 @@
           "default": null,
           "title": "Cache Volumes"
         },
+        "cached_model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CachedModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "cluster_membership": {
           "anyOf": [
             {
@@ -896,6 +938,18 @@
           ],
           "default": null,
           "title": "Is Sysbox"
+        },
+        "keep_container_layer": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keep Container Layer"
         },
         "local_volume": {
           "anyOf": [
@@ -1101,6 +1155,18 @@
           ],
           "default": null,
           "title": "Backup Log Id"
+        },
+        "cached_model_mounted": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cached Model Mounted"
         },
         "command_id": {
           "default": "",
@@ -1898,10 +1964,70 @@
         "HungGpuNotResetMig",
         "HungGpuNotResetNvlinkShared",
         "HungGpuNotResetInUse",
-        "HungGpuNotResetUnsupported"
+        "HungGpuNotResetUnsupported",
+        "ContainerLayerGone"
       ],
       "title": "ContainerWarningCode",
       "type": "string"
+    },
+    "CreateDriverHeartbeat": {
+      "description": "Sent on this socket while this connector still drives the create `command_id` for `pod_id`, every command\nheartbeat, including during the drain after it hands back the lead. The backend keeps the create's resend held\nwhile the beats come from the socket that sent it and resends it only once they stop. An older backend does not\nknow the type and drops it.",
+      "properties": {
+        "command_id": {
+          "title": "Command Id",
+          "type": "string"
+        },
+        "forwarded_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Forwarded At"
+        },
+        "message_type": {
+          "$ref": "#/$defs/ValidatorMessageType",
+          "default": "CreateDriverHeartbeat"
+        },
+        "pod_id": {
+          "title": "Pod Id",
+          "type": "string"
+        },
+        "queue_depth": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Queue Depth"
+        },
+        "sent_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sent At"
+        }
+      },
+      "required": [
+        "pod_id",
+        "command_id"
+      ],
+      "title": "CreateDriverHeartbeat",
+      "type": "object"
     },
     "CustomOptions": {
       "properties": {
@@ -3193,6 +3319,18 @@
           "default": "",
           "title": "Command Id",
           "type": "string"
+        },
+        "container_output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Output"
         },
         "detail": {
           "anyOf": [
@@ -4827,6 +4965,31 @@
           "default": null,
           "title": "Cleanup Rental Id"
         },
+        "container_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Id"
+        },
+        "container_started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Started At"
+        },
         "container_state": {
           "$ref": "#/$defs/ContainerState"
         },
@@ -4838,6 +5001,18 @@
         "pod_id": {
           "title": "Pod Id",
           "type": "string"
+        },
+        "start_command_exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start Command Exit Code"
         }
       },
       "required": [
@@ -5554,9 +5729,26 @@
           "title": "Executor Id",
           "type": "string"
         },
+        "keep_current_gpus": {
+          "default": false,
+          "title": "Keep Current Gpus",
+          "type": "boolean"
+        },
         "message_type": {
           "$ref": "#/$defs/BackendMessageType",
           "default": "RecheckExecutorRequest"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
         }
       },
       "required": [
@@ -7073,7 +7265,8 @@
         "JupyterInstallationFailed",
         "PodGpuResetResult",
         "PodGpuClocksResult",
-        "ResumedCreatesReport"
+        "ResumedCreatesReport",
+        "CreateDriverHeartbeat"
       ],
       "title": "ValidatorMessageType",
       "type": "string"
@@ -7198,7 +7391,7 @@
       "$ref": "#/$defs/RentedExecutorsResponse"
     }
   },
-  "protocol_version": "2.24.0",
+  "protocol_version": "2.25.0",
   "socket_replies": {
     "RentedMachineResponse": {
       "$ref": "#/$defs/RentedMachineResponse"
@@ -7225,6 +7418,9 @@
     },
     "ContainerStopped": {
       "$ref": "#/$defs/ContainerStopped"
+    },
+    "CreateDriverHeartbeat": {
+      "$ref": "#/$defs/CreateDriverHeartbeat"
     },
     "DebugSshKeyAdded": {
       "$ref": "#/$defs/DebugSshKeyAdded"

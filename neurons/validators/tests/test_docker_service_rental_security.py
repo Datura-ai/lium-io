@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 from ssh_channel_double import create_process_answering_through
 from uuid import uuid4
 
+import asyncssh
 import pytest
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -88,7 +90,7 @@ class RecordingSSHClient:
 
     async def create_process(self, command, *args, **kwargs):
         # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
-        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
+        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
@@ -122,6 +124,9 @@ class RecordingRentalDockerClient:
         self.inspected_images.append(image)
         return image in self.existing_images
 
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
+        return True
+
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         if self.inspect_error is not None:
             raise self.inspect_error
@@ -153,7 +158,9 @@ class RecordingRentalDockerClient:
             oom_killed=False,
         )
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
+    async def start(
+        self, *, container_name: str, network: str | None = None, network_id: str | None = None, timeout: int | None = None
+    ) -> None:
         self.started_containers.append(container_name)
 
     async def stop(self, *, container_name: str, stop_grace_seconds: int | None = None) -> None:
@@ -574,6 +581,34 @@ async def test_a_registry_answer_picks_the_renter_sentence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("login", [None, "renter"])
+async def test_the_connectors_answer_is_enough_when_the_nodes_docker_gets_none(docker_service, executor_info, keypair, monkeypatch, login):
+    image = "ghcr.io/team/app:prod"
+    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
+    lookup = AsyncMock(return_value="sha256:current")
+    monkeypatch.setattr("services.docker_service.fetch_image_digest", lookup)
+    payload = _base_create_payload(docker_image=image, docker_username=login, docker_password=login)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    docker_client.registry_check_error = TimeoutError()
+
+    await docker_service.create_container(
+        payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+    )
+
+    assert len(docker_client.run_specs) == 1
+    assert lookup.await_args.args[2] == ((login, login) if login else None)
+
+
+@pytest.mark.parametrize(
+    ("reason", "blames_the_node"), [("open failed", False), ("SSH connection closed", True)], ids=["refused", "lost"]
+)
+def test_an_ssh_session_refused_at_the_volume_step_is_not_the_nodes_fault(reason, blames_the_node):
+    error = asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, reason)
+    assert is_host_fault_create_failure("volume_creation", error) is blames_the_node
+
+
+@pytest.mark.asyncio
 async def test_a_docker_session_drop_at_the_registry_check_is_the_hosts_failure_not_the_registrys(
     docker_service,
     executor_info,
@@ -841,6 +876,64 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
         assert any(command in c for c in ssh_client.commands) is volume_removed
 
 
+class MountedVolumeSSHClient(RecordingSSHClient):
+    async def run(self, command, *args, **kwargs):
+        if command.startswith("cat /proc/"):
+            await asyncio.sleep(0.01)  # a host read still runs when both connections are up
+        result = await super().run(command, *args, **kwargs)
+        if "println .Driver .Name" in command:
+            mounts = "local volume_existing\ns3fs-celium-volume-safe:latest celium-volume-safe\n\n"
+            return SimpleNamespace(stdout=mounts, stderr="", exit_status=0)
+        return result
+
+    async def create_process(self, command, *args, **kwargs):
+        if "println .Driver .Name" in command:
+            return await create_process_answering_through(self.run)(command)
+        return await super().create_process(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "still_attached, run_fails, removed",
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["detached", "still_attached", "failed_reboot"],
+)
+async def test_a_reboot_without_its_volume_takes_the_volume_and_its_plugin_off_the_node(
+    docker_service, executor_info, keypair, monkeypatch, still_attached, run_fails, removed
+):
+    ssh_client = MountedVolumeSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
+    if run_fails:
+        docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("no")
+    payload = _base_create_payload(
+        local_volume="volume_existing", external_volume_info=_s3fs_volume_info() if still_attached else None
+    )
+
+    await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+    await docker_service_module.create_steps_after_reply.wait_until_done(
+        payload.pod_id, docker_service_module.executor_key(payload), timeout=10
+    )
+
+    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
+        assert any(command in c for c in ssh_client.commands) is removed
+    if not still_attached:
+        # an sshd with MaxSessions=1 refuses one of two overlapping channels
+        reads = [i for i, c in enumerate(ssh_client.commands) if c.startswith(("cat /proc/", "ls -1d /dev/nvidia"))]
+        [attached_read] = [i for i, c in enumerate(ssh_client.commands) if "println .Driver .Name" in c]
+        assert attached_read > max(reads)
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_stops_when_the_attached_volume_read_may_still_hold_the_session(docker_service, monkeypatch):
+    taken = docker_service_module.SshSessionMayStillBeTakenError("channel close not confirmed")
+    monkeypatch.setattr("services.docker_service._run_with_host_timeout", AsyncMock(side_effect=taken))
+
+    with pytest.raises(docker_service_module.SshSessionMayStillBeTakenError):
+        await docker_service._attached_s3fs_volume(RecordingSSHClient(), "container_x")
+
+
 @pytest.mark.asyncio
 async def test_edit_create_still_starts_with_a_warning_when_the_volume_does_not_mount(
     docker_service,
@@ -1009,7 +1102,51 @@ class InstalledPluginSSHClient(RecordingSSHClient):
     ],
 )
 def test_only_our_plugin_build_counts_as_current(reference, current):
-    assert docker_service_module._s3fs_plugin_is_current(reference) is current
+    plugin_image = docker_service_module.S3FS_PLUGIN_IMAGE
+    assert docker_service_module._s3fs_plugin_is_current(reference, plugin_image) is current
+
+
+@pytest.mark.asyncio
+async def test_a_cpu_read_that_times_out_still_mounts_the_x86_plugin(docker_service, monkeypatch):
+    ssh_client = InstalledPluginSSHClient("")
+    monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    installs = [command for command in ssh_client.commands if "plugin install" in command]
+    assert len(installs) == 1
+    assert f"plugin install {docker_service_module.S3FS_PLUGIN_IMAGE} " in installs[0]
+
+
+@pytest.mark.asyncio
+async def test_an_arm_node_gets_the_arm_plugin_and_loses_the_x86_one(docker_service, monkeypatch):
+    # prod 18-22 Dec 2026: the x86 plugin installed on GB10 nodes but never started, so no Volume could be mounted
+    ssh_client = InstalledPluginSSHClient(f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", stdout="aarch64\n")
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    # the host ends the CPU read itself, so a stalled one cannot hold the rent
+    assert ssh_client.commands[0] == "timeout -k 5 10 sh -c 'uname -m'"
+    removal = ssh_client.commands.index("/usr/bin/docker plugin rm s3fs-celium-volume-safe")
+    installs = [i for i, command in enumerate(ssh_client.commands) if "plugin install" in command]
+    assert len(installs) == 1 and installs[0] > removal
+    assert f"plugin install {docker_service_module.S3FS_PLUGIN_IMAGE}-arm64 " in ssh_client.commands[installs[0]]
 
 
 @pytest.mark.asyncio
@@ -1032,7 +1169,7 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
     )
 
     # no container references the volume; its handle goes first, then the instance it held in use
-    assert ssh_client.commands[1:6] == [
+    assert ssh_client.commands[2:7] == [
         "/usr/bin/docker ps -aq --filter volume=celium-volume-safe",
         "/usr/bin/docker plugin enable s3fs-celium-volume-safe",
         "/usr/bin/docker volume rm celium-volume-safe",
@@ -1193,10 +1330,12 @@ def test_only_v2_is_installed_or_enabled_and_only_s3fs_instances_are_disabled_re
     assert set(targets) == {"{plugin_alias}"}
     installed_or_enabled = re.findall(r"""docker plugin (?:install|enable) ([^\s"']+)""", source)
     assert set(installed_or_enabled) == {
-        "{S3FS_PLUGIN_IMAGE}",
+        "{plugin_image}",
         "{plugin_alias}",
         "{LEGACY_S3FS_PLUGIN_ALIAS}",
     }
+    images = re.findall(r"\bplugin_image = (.+)", source)
+    assert images == ["S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE"]
     assert set(re.findall(r"\bplugin_alias(?:: str)? = (\w+)", source)) == {"_s3fs_plugin_alias"}
 
 
@@ -1220,18 +1359,26 @@ async def test_remove_s3fs_volume_plugin_ignores_unsafe_volume_name(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "sysbox_subuid_base,expected_options",
+    "sysbox_subuid_base,store,expected_options",
     [
         # Sysbox cannot ID-shift a FUSE mount, so s3fs must report the objects as
         # owned by the host uid sysbox maps container root to.
-        (231072, "allow_other,umask=0000,uid=231072,gid=231072"),
-        (None, "allow_other,umask=0000"),
+        (231072, {}, "allow_other,umask=0000,uid=231072,gid=231072"),
+        (None, {}, "allow_other,umask=0000"),
+        # a store other than AWS: without url= s3fs would look for the bucket on AWS
+        (
+            231072,
+            {"endpoint": "https://s3.hippius.com", "region": "decentralized"},
+            "allow_other,umask=0000,uid=231072,gid=231072,url=https://s3.hippius.com,use_path_request_style,sigv4,"
+            "endpoint=decentralized,parallel_count=32,multipart_size=64",
+        ),
     ],
 )
 async def test_create_s3fs_volume_mount_options(
     docker_service,
     monkeypatch,
     sysbox_subuid_base,
+    store,
     expected_options,
 ):
     ssh_client = RecordingSSHClient()
@@ -1243,6 +1390,7 @@ async def test_create_s3fs_volume_mount_options(
         plugin="s3fs",
         iam_user_access_key="access-key",
         iam_user_secret_key="secret-key",
+        **store,
     )
 
     await docker_service.create_s3fs_volume(

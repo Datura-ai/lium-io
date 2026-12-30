@@ -3,6 +3,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,11 +14,13 @@ import pytest
 from helpers import FakeRedis, build_context_config, build_services, build_state
 import neurons.validators.src.services.task.checks.rented_machine as rented_machine_module
 from neurons.validators.src.core.docker_utils import DockerCommand, _collect_host_context
+from neurons.validators.src.services.task.checks import MachineSpecScrapeCheck, UploadFilesCheck
 from neurons.validators.src.services.task.checks.rented_machine import (
     FOREIGN_POD_KEY_BODIES,
     RENTAL_STATE_UNKNOWN_MAX_HELD,
     RENTAL_STATE_UNKNOWN_PREFIX,
     HalfStartedStopRetryCheck,
+    MissingGpuLinkCheck,
     TenantEnforcementCheck,
     _collect_pod_diagnostics,
     _penalty_evidence_from_diagnostics,
@@ -25,7 +28,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
 from neurons.validators.src.services.const import POD_CONTAINER_NAME_GRACE_MINUTES
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages as Msg
 from neurons.validators.src.services.docker_service import DockerService
-from neurons.validators.src.services.task.pipeline import Context
+from neurons.validators.src.services.task.pipeline import Context, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from protocol.vc_protocol.compute_requests import MaintenanceWindow, RentedExecutor, RentedExecutorsResponse, RentedPod
@@ -1556,6 +1559,112 @@ def test_pending_half_started_stops_are_retried_before_any_check_that_can_halt_t
     assert not any(isinstance(check, HalfStartedStopRetryCheck) for check in PipelineFactory.build_dry_run_checks())
 
 
+NO_LINK = "error gathering device information while adding custom device \"/dev/lium-gpu/GPU-a\": no such file or directory"
+
+
+class _RebootedNodeSSH:
+    """A node after a reboot: every container Docker refused for its missing GPU link, by name."""
+
+    def __init__(self, errors: dict[str, str]):
+        self.errors, self.commands = errors, []
+
+    async def run(self, command: str, **_):
+        self.commands.append(command)
+        rows = [f"/{name} 2026-12-28T21:00:00Z {json.dumps(error)}" for name, error in self.errors.items()]
+        return SimpleNamespace(exit_status=0, stdout="\n".join(rows) if " inspect " in command else "", stderr="")
+
+
+def _rebooted_node(context_factory, ssh, docker):
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    backend = DummyBackendClient(active=True, local_volume_path="/root")
+    ctx = build_recovery_context(context_factory, ssh, docker, backend=backend, redis=_recovery_redis(lock, {}))
+    ctx.state.rented_data.executors = build_rented_data(
+        "executor-123", {"containers": [{"name": f"pod_pod-{n}", "pod_id": f"pod-{n}"} for n in (1, 2)]}
+    ).executors
+    ctx.state.rented_data.all_filler_containers_by_executor = {"executor-123": ["filler_job-1"]}
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_maintenance", [False, True])
+@pytest.mark.parametrize("first", ["fails", "hangs", "raises"])
+async def test_a_pod_that_does_not_start_keeps_no_other_container_without_its_gpu_link_down(
+    context_factory, monkeypatch, first, in_maintenance
+):
+    # DAH-8897 review: the pod loop ends at the first pod it cannot recover, recovers none in a maintenance window and
+    # never starts a Default Job
+    monkeypatch.setattr(rented_machine_module, "_RECOVERY_DEADLINE_SEC", 0.05)
+    ssh = _RebootedNodeSSH({"pod_pod-1": NO_LINK, "pod_pod-2": NO_LINK, "filler_job-1": NO_LINK})
+    docker = AsyncMock()
+
+    async def recover(*, pod_id, **_):
+        if pod_id == "pod-1":
+            if first == "hangs":
+                await asyncio.sleep(60)
+            if first == "raises":
+                raise RuntimeError("no space left on device")
+        return pod_id == "pod-2"
+
+    docker.recover_pod_after_stale_vloopback_mount.side_effect = recover
+    ctx = _rebooted_node(context_factory, ssh, docker)
+    if in_maintenance:
+        start = datetime.now(UTC) - timedelta(hours=1)
+        ctx.state.rented_data.maintenance_windows_by_executor = {
+            "executor-123": MaintenanceWindow(starting_at=start, expiring_at=start + timedelta(hours=6))
+        }
+        ctx.state.rented_data.maintenance_executor_ids = ["executor-123"]
+
+    result = await MissingGpuLinkCheck().run(ctx)
+
+    assert result.passed and not result.halt
+    assert result.event.what_we_saw["started_containers"] == ["pod_pod-2", "filler_job-1"]
+    recovered = docker.recover_pod_after_stale_vloopback_mount.await_args_list[1].kwargs
+    assert (recovered["container_error"], recovered["local_volume_path"]) == (json.dumps(NO_LINK), "/root")
+    assert ctx.services.backend.host_reboot_recoveries == [("pod-2", "2026-12-28T21:00:00Z")]
+    # the links first, then the starts
+    assert "/dev/lium-gpu" in ssh.commands[1] and ssh.commands[2] == "/usr/bin/docker start filler_job-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["another_error", "rental_ended", "create_in_flight"])
+async def test_only_a_live_rental_without_its_gpu_link_is_started(context_factory, case):
+    # a renter's own stop has an empty error; an ended rental or one a create is running for is not ours to start
+    ssh = _RebootedNodeSSH({"pod_pod-1": "" if case == "another_error" else NO_LINK})
+    docker = AsyncMock()
+    ctx = _rebooted_node(context_factory, ssh, docker)
+    ctx.services.backend.active = case != "rental_ended"
+    ctx.services.redis.backend_create_inflight = AsyncMock(return_value=case == "create_in_flight")
+
+    result = await MissingGpuLinkCheck().run(ctx)
+
+    assert result.passed and result.event.what_we_saw["started_containers"] == []
+    docker.recover_pod_after_stale_vloopback_mount.assert_not_awaited()
+
+
+@pytest.mark.parametrize("build", [PipelineFactory.build_checks, PipelineFactory.build_fast_path_checks])
+@pytest.mark.parametrize("fatal_check", [UploadFilesCheck, MachineSpecScrapeCheck])
+@pytest.mark.asyncio
+async def test_reboot_recovery_runs_even_when_upload_or_scrape_fails(context_factory, build, fatal_check):
+    ssh = _RebootedNodeSSH({"pod_pod-1": NO_LINK, "filler_job-1": NO_LINK})
+    docker = AsyncMock()
+    docker.recover_pod_after_stale_vloopback_mount.return_value = True
+    ctx = _rebooted_node(context_factory, ssh, docker)
+    # Keep the factory order. The context has no upload directory and no validator key for the scrape.
+    checks = [check for check in build() if isinstance(check, (MissingGpuLinkCheck, fatal_check))]
+
+    ok, events, _ = await Pipeline(checks, AsyncMock()).run(ctx)
+
+    assert not ok and events[-1].check_id == fatal_check.check_id
+    assert events[0].what_we_saw["started_containers"] == ["pod_pod-1", "filler_job-1"]
+
+
+@pytest.mark.parametrize("build", [PipelineFactory.build_checks, PipelineFactory.build_fast_path_checks])
+def test_missing_gpu_links_are_made_before_a_pod_is_judged_and_never_in_a_dry_run(build):
+    names = [type(check).__name__ for check in build()]
+    assert names.index("MissingGpuLinkCheck") < names.index("RentedGpuDropCheck")
+    assert "MissingGpuLinkCheck" not in [type(check).__name__ for check in PipelineFactory.build_dry_run_checks()]
+
+
 @pytest.mark.parametrize("stop_outcome", ["failed", "unknown"])
 @pytest.mark.asyncio
 async def test_tenant_enforcement_defers_only_a_confirmed_stop_of_an_unmounted_pod(context_factory, stop_outcome):
@@ -1626,6 +1735,124 @@ async def test_tenant_enforcement_takes_no_lock_for_a_running_pod_without_a_reco
 
     lock.acquire.assert_not_awaited()
     docker.forget_recovery_stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("connect_errno", "status", "seconds_left", "reruns", "result"),
+    [
+        (111, "RUNNING", None, 1, "refused"),
+        (None, "RUNNING", None, 1, "no_banner"),  # docker-proxy accepts, nothing listens in the pod
+        (None, "RUNNING", None, 0, "banner"),
+        (None, "RUNNING", None, 0, "timeout"),
+        (113, "RUNNING", None, 0, "refused"),
+        (111, "REBOOTING", None, 0, "refused"),
+        (111, "RUNNING", 20, 0, "refused"),  # inside the reserve kept for the node's result
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_running_pod_whose_ssh_port_is_closed_gets_its_bootstrap_again(
+    monkeypatch, connect_errno, status, seconds_left, reruns, result
+):
+    async def connect(*_args):
+        await asyncio.sleep(0)
+        return SimpleNamespace(errno=connect_errno, result=result)
+
+    monkeypatch.setattr(rented_machine_module.pod_ssh_probe, "tcp_connect_fault", connect)
+    ssh = AsyncMock()
+    ctx = SimpleNamespace(
+        executor=SimpleNamespace(address="203.0.113.1"),
+        ssh=ssh,
+        state=SimpleNamespace(rented_data=None),
+        default_extra={},
+        started_at_monotonic=time.monotonic(),
+        deadline_monotonic=None if seconds_left is None else time.monotonic() + seconds_left,
+    )
+    pod = RentedPod(pod_id="pod-1", container_name="pod_pod-1", ssh_port=2222, status=status)
+
+    await rented_machine_module._reopen_closed_ssh(ctx, pod, "pod_pod-1")
+
+    assert ssh.run.await_count == reruns
+    if reruns:
+        command = ssh.run.await_args.args[0]
+        assert command.startswith("/usr/bin/docker exec -d -u 0 pod_pod-1 sh -c ")
+        assert "exec sh /tmp/lium-ssh-bootstrap.sh" in command
+
+
+@pytest.mark.parametrize(
+    ("mounts", "runs"),
+    [
+        ("overlay / overlay rw 0 0\n", True),
+        ("/dev/sda1 /lium-cipher ext4 rw 0 0\n", False),
+        ("/dev/sda1 /lium-cipher ext4 rw 0 0\n/lium-cipher /root fuse.gocryptfs rw 0 0\n", True),
+    ],
+)
+def test_ssh_stays_closed_until_an_encrypted_volume_is_mounted(tmp_path, mounts, runs):
+    (tmp_path / "mounts").write_text(mounts)
+    (tmp_path / "bootstrap.sh").write_text("echo started\n")
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", str(tmp_path / "mounts"))
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+
+    env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": "/dev/null"}
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env)
+
+    assert (result.returncode, result.stdout) == (0, "started\n" if runs else "")
+
+
+def test_reopening_ssh_leaves_a_listening_sshd_alone(tmp_path):
+    (tmp_path / "bootstrap.sh").write_text("echo started\n")
+    (tmp_path / "tcp6").write_text(f"  0: {'0' * 32}:0016 {'0' * 32}:0000 0A 00000000:00000000\n")
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": str(tmp_path / "tcp6"),
+           "LIUM_SSHD_CONFIG": str(tmp_path / "sshd_config"), "LIUM_SSHD_BIN": "/bin/true", "LIUM_PROC_DIR": str(tmp_path)}
+
+    result = subprocess.run(["sh", "-c", script], check=True, capture_output=True, text=True, env=env)
+
+    assert (result.stdout, (tmp_path / "sshd_config").exists()) == ("", False)
+
+
+@pytest.mark.parametrize("process, starts", [("sleep", True), ("dpkg", False)])
+def test_reopening_ssh_restores_a_lost_config_for_an_older_bootstrap(tmp_path, process, starts):
+    (tmp_path / "1").mkdir()
+    (tmp_path / "1" / "comm").write_text(process + "\n")
+    (tmp_path / "bootstrap.sh").write_text('grep -qx "AuthenticationMethods publickey" "$LIUM_SSHD_CONFIG"\n')
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_SSHD_CONFIG": str(tmp_path / "sshd_config"),
+           "LIUM_PROC_TCP_FILES": "/dev/null",
+           "LIUM_SSHD_BIN": "/bin/true", "LIUM_PROC_DIR": str(tmp_path), "LIUM_PAM_SSHD": str(tmp_path / "bootstrap.sh")}
+    result = subprocess.run(["sh", "-c", script], capture_output=True, env=env)
+    assert (result.returncode == 0, (tmp_path / "sshd_config").exists()) == (starts, starts)
+    if starts:  # any existing file stands in for /etc/pam.d/sshd
+        assert "UsePAM yes\n" in (tmp_path / "sshd_config").read_text()
+
+
+@pytest.mark.parametrize("args, kept", [([], False), (["--watchdog-loop"], True)])
+def test_reopening_ssh_forgets_a_watchdog_pid_another_process_took(tmp_path, args, kept):
+    (tmp_path / "bootstrap.sh").write_text("true\n")
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    with subprocess.Popen(["sh", "-c", "read x", "sh", *args], stdin=subprocess.PIPE) as process:
+        (tmp_path / "sshd-watchdog.pid").write_text(f"{process.pid}\n")
+        env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": "/dev/null"}
+        subprocess.run(["sh", "-c", script], check=True, env=env)
+
+    assert (tmp_path / "sshd-watchdog.pid").exists() is kept
+
+
+@pytest.mark.parametrize("name, kept", [("renter-app", False), ("sshd", True)])
+def test_reopening_ssh_forgets_an_sshd_pid_another_process_took(tmp_path, name, kept):
+    (tmp_path / "bootstrap.sh").write_text("true\n")
+    (tmp_path / name).write_text("#!/bin/sh\nread x\n")
+    (tmp_path / name).chmod(0o755)
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    with subprocess.Popen([tmp_path / name], stdin=subprocess.PIPE) as process:
+        (tmp_path / "sshd.pid").write_text(f"{process.pid}\n")
+        env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": "/dev/null"}
+        subprocess.run(["sh", "-c", script], check=True, env=env)
+
+    assert (tmp_path / "sshd.pid").exists() is kept
 
 
 def _recovery_redis(lock, marks: dict[str, str]) -> Mock:
@@ -3191,6 +3418,28 @@ async def test_egress_guard_runs_only_in_the_rented_halt(context_factory, contai
     assert [e.reason_code for e in result.extra_events] == (["RENTAL_EGRESS_GUARD_APPLIED"] if guarded else [])
 
 
+@pytest.mark.asyncio
+async def test_the_rented_check_only_queues_ssh_recovery_for_after_the_result(context_factory, monkeypatch):
+    guard, ssh = _GuardStub(), AsyncMock()
+    pods = [{"name": name, "pod_id": name, "status": "RUNNING"} for name in ("first", "second")]
+    ctx = _tenant_ctx(context_factory, ssh, {"containers": pods})
+    ctx.state.rented_data.executors["executor-123"].pods[0].ssh_port = 2222
+
+    async def read(_ssh, name, *_args, **_kwargs):
+        return rented_machine_module.PodRunningAndAuthorizedKeys(True, [], container_id=f"{name}-id")
+
+    monkeypatch.setattr(rented_machine_module, "_check_pod_running_and_read_authorized_keys", read)
+
+    result = await TenantEnforcementCheck(egress_guard=guard).run(ctx)
+
+    assert result.event.reason_code == Msg.ALREADY_RENTED.reason
+    assert _pod_states(result) == {"first": "running", "second": "running"}
+    assert guard.calls == 1
+    # the only commands in the check are its reads of the start command's exit code
+    assert all("lium_start_command_exit_code" in call.args[0] for call in ssh.run.await_args_list)
+    assert [container_id for _, container_id in ctx.ssh_reopens] == ["first-id", "second-id"]
+
+
 def test_a_sysbox_refused_registration_is_flagged_from_the_whole_error():
     # DAH-7436: the refusal sits past the 256-char cut of container_error (shaped like pod 4dae8e63's, 25 Nov)
     error = (
@@ -3246,6 +3495,40 @@ async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_dele
     assert result.event.reason_code == Msg.ALREADY_RENTED.reason
     assert result.halt is True
     assert _pod_states(result) == {"pod-1": "running", "pod-gone": "absent"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other, recorded_id, deleting, passed",
+    [
+        ("pod_gone", "c-gone", True, True),
+        ("pod_someone_else", "c-gone", True, False),
+        ("pod_gone", "c-before", True, False),
+        ("pod_gone", "", True, True),
+        ("pod_gone", None, True, True),
+        ("pod_someone_else", None, True, False),
+        ("pod_gone", "c-gone", False, False),
+    ],
+)
+async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, recorded_id, deleting, passed):
+    """23 Dec: a node with six rented pods scored 0 because the scan still saw the seventh pod, whose delete was under
+    way, on its GPU."""
+    ctx = _unnamed_pod_ctx(
+        context_factory,
+        _DeletingSiblingSSH(pod_running=True),
+        [{"container_name": "pod_53a68595", "pid": 1}, {"container_name": other, "pid": 2}],
+    )
+    pod = {"pod_id": "pod-gone", "container_name": "pod_gone", "container_id": recorded_id}
+    if recorded_id is None:
+        del pod["container_id"]  # an older backend: the name is all there is, as for a rented pod
+    # cleanup_pending_by_executor stays empty: it leaves out a delete that was not sent to the node yet
+    ctx.state.rented_data.deleting_pods_by_executor = {ctx.executor.uuid: [pod]} if deleting else {}
+    ctx.state.specs["docker"] = {"containers": [{"name": other, "container_id": "c-gone" if other == "pod_gone" else "c"}]}
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is passed
+    assert result.event.reason_code == (Msg.ALREADY_RENTED if passed else Msg.GPU_OUTSIDE_TENANT).reason
 
 
 @pytest.mark.asyncio

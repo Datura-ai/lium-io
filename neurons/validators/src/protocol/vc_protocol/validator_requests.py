@@ -28,6 +28,7 @@ class RequestType(enum.Enum):
     EstimateResponse = "EstimateResponse"
     PodStatesReport = "PodStatesReport"
     ResumedCreatesReport = "ResumedCreatesReport"
+    CreateDriverHeartbeat = "CreateDriverHeartbeat"
 
 
 class BaseValidatorRequest(BaseRequest, DeliveryStamps):
@@ -47,6 +48,8 @@ class AuthenticateRequest(BaseValidatorRequest):
     message_type: RequestType = RequestType.AuthenticateRequest
     payload: AuthenticationPayload
     signature: str
+    # the backend sends ContainerCreateRequest.keep_container_layer only to a validator that says this
+    keeps_container_layer: bool = True
 
     def blob_for_signing(self):
         return self.payload.blob_for_signing()
@@ -105,6 +108,12 @@ class PodContainerState(pydantic.BaseModel):
     container_state: ContainerState
     observed_at: datetime
     cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    # DAH-7429: a running pod whose start command ended (the container stays up); an older backend ignores it
+    start_command_exit_code: int | None = None
+    # the container and run (Docker's StartedAt) the code was read from: the backend applies it only to the pod's
+    # current container and run, so a late report from a replaced container cannot bring an old code back
+    container_id: str | None = None
+    container_started_at: datetime | None = None
 
 
 class PodSshResult(str, enum.Enum):
@@ -177,6 +186,16 @@ class ResumedCreatesReport(BaseValidatorRequest):
 
     message_type: RequestType = RequestType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
+
+
+class CreateDriverHeartbeat(BaseValidatorRequest):
+    """Sent every command heartbeat while this connector still drives the create `command_id` for `pod_id`, the
+    hand-back drain included, so the backend holds a restart sweep's resend of it until the beats stop. No sender
+    yet: this release only adds the wire type."""
+
+    message_type: RequestType = RequestType.CreateDriverHeartbeat
+    pod_id: str
+    command_id: str
 
 
 class ExecutorSpecRequest(BaseValidatorRequest):

@@ -25,6 +25,7 @@ from neurons.validators.src.services.task.checks import (
     post_rental_gpu_recheck,
     rented_gpu_drop,
 )
+from neurons.validators.src.services.check_requests import OPEN_CHECK_REQUESTS_HASH
 from neurons.validators.src.services.nvidia_devices import KernelGpuView
 from neurons.validators.src.services.task.messages import GpuLossHoldMessages as Msg
 from neurons.validators.src.services.task.messages import PostRentalGpuRecheckMessages as RecheckMsg
@@ -225,6 +226,70 @@ async def test_after_the_rental_ends_the_first_clean_read_ends_the_hold_and_owes
     assert result.passed and result.event.reason_code == Msg.CLEAN_AGAIN.reason and not _hidden(result)
     assert gpu_loss_hold._key(ctx) not in redis.store
     assert json.loads(redis.store[RECHECK_KEY])["source"] == "gpu_loss_hold"
+
+
+@pytest.mark.asyncio
+async def test_cards_the_provider_took_out_end_the_hold_of_an_idle_node_and_the_rest_are_load_tested(context_factory):
+    redis = FakeRedis()
+    fewer = {"listed": UUIDS[:3], "count": 3}
+    assert _hidden(await _cycle(context_factory, redis, pods=(), **fewer))
+
+    redis.store[f"gpu_set:taken_out:{default_executor().uuid}"] = "1"
+    result = await _cycle(context_factory, redis, pods=(), **fewer)
+    assert result.passed and not _hidden(result)
+    assert json.loads(redis.store[RECHECK_KEY])["source"] == "gpu_loss_hold"
+
+    # never under a rental, and never over a card the driver still counts
+    assert _hidden(await _cycle(context_factory, redis, pods=(3,), **fewer))
+    assert _hidden(await _cycle(context_factory, redis, pods=(), listed=UUIDS[:3], count=4))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [{"count": 3}, {"count": 2, "scrape_error": "NVMLError(999)"}])
+async def test_only_a_clean_live_scrape_binds_the_gpu_removal_confirmation(context_factory, fault):
+    redis = FakeRedis()
+    key = f"gpu_set:taken_out:{default_executor().uuid}"
+    redis.store[key] = "1"
+    faulty = _ctx(context_factory, redis, pods=(), listed=UUIDS[:2], **fault)
+    assert _hidden(await GpuLossHoldCheck().run(faulty))
+    assert not (await GpuFingerprintCheck().run(faulty)).passed
+    assert redis.store[key] == "1"
+
+    dry = _ctx(context_factory, redis, pods=(), listed=UUIDS[:2], count=2)
+    with patch.object(gpu_loss_hold.settings, "DRY_RUN", True):
+        assert (await GpuLossHoldCheck().run(dry)).passed
+        assert (await GpuFingerprintCheck().run(dry)).updates["gpu_reanchor"]
+    assert redis.store[key] == "1"
+
+    live = _ctx(context_factory, redis, pods=(), listed=UUIDS[:3], count=3)
+    assert (await GpuLossHoldCheck().run(live)).passed
+    assert redis.store[key] == ",".join(UUIDS[:3])
+    assert (await GpuFingerprintCheck().run(live)).updates["gpu_reanchor"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cycles",
+    [
+        pytest.param([(4, 3), (4, 4)], id="back-before-the-re-anchor"),
+        pytest.param([(4, 3), (3, 3), (3, 4)], id="back-after-the-re-anchor"),
+        pytest.param([(4, 4)], id="back-before-any-cycle-saw-them-gone"),
+        pytest.param([(4, 2), (4, 3)], id="one-of-two-back"),
+    ],
+)
+async def test_a_gpu_removal_confirmation_ends_once_cards_are_back(context_factory, cycles):
+    """Regression: the provider's word for one removal excused the same cards dropping out again for six hours."""
+    redis = FakeRedis()
+    key = f"gpu_set:taken_out:{default_executor().uuid}"
+    redis.store[key] = "1"
+    for anchored, listed in cycles:  # how many cards the node is anchored with, and how many it lists
+        await _cycle(context_factory, redis, pods=(), anchor=UUIDS[:anchored], listed=UUIDS[:listed], count=listed)
+    assert key not in redis.store
+
+    again = min(listed for _, listed in cycles) if len(cycles) > 1 else 3
+    dropped = _ctx(context_factory, redis, pods=(), listed=UUIDS[:again], count=again)
+    assert _hidden(await GpuLossHoldCheck().run(dropped))
+    assert not (await GpuFingerprintCheck().run(dropped)).passed
 
 
 @pytest.mark.asyncio
@@ -680,6 +745,8 @@ async def test_a_pod_left_on_the_old_cards_asks_for_a_recheck_once_instead_of_wa
 
     assert first.event.event == again.event.event == Msg.POD_GPUS_GONE.event
     assert redis.recheck_requests == [default_executor().uuid]
+    [record] = redis.hashes[OPEN_CHECK_REQUESTS_HASH].values()
+    assert json.loads(record)["reason"] == "pod_gpus_replaced"
 
 
 @pytest.mark.asyncio

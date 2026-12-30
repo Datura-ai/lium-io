@@ -297,3 +297,11 @@ def test_a_verifyx_speed_not_on_record_is_no_failure_for_a_budget_stop(ema_on_re
         )
     assert calculate_scores(ctx, rented=False)[0] == 0.0
     assert not zero_score_gate_failed(ctx)
+
+
+def test_outbound_failure_is_not_reported_as_slow_throughput():
+    ctx = _ctx(500.0).model_copy(update={"rented_throughput_passed": False, "rented_outbound_failed": True})
+    actual, job, warning = calculate_scores(ctx, rented=True)
+    assert actual == 0 and job == 1  # rented jobs retain the existing job score
+    assert "A rented pod has no outbound internet" in warning
+    assert "disk throughput" not in warning

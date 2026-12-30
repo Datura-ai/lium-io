@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from clients.backend_client import BackendClient
 from core.utils import _m
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
 from services.container_cleanup import ContainerCleanup
 from services.executor_connectivity.models import DindLogCause
@@ -278,7 +278,7 @@ class ContextState:
     # hook, from docker's stderr). None when the probe passed or the cause is unknown.
     # SysboxRequiredCheck puts it into the SYSBOX_REQUIRED_MISSING event instead of "install sysbox",
     # and emits the NVIDIA_* reason code in place of SYSBOX_REQUIRED_MISSING for an NVIDIA_* cause,
-    # DIND_PROBE_UNREACHABLE for DIND_SSHD_NOT_READY (DAH-5844).
+    # DIND_PROBE_UNREACHABLE for DIND_SSHD_NOT_READY (DAH-5844), DIND_IMAGE_PULL_UNFINISHED for its own cause.
     dind_probe_error: DindLogCause | None = None
     # the outside prober could not reach the ports: our filler's ports are behind the same firewall
     externally_unreachable: bool = False
@@ -321,8 +321,6 @@ class ContextState:
     # and VerifyX checks consume a result when present and run over SSH otherwise.
     liumd_matmul: ValidationResult | None = None
     liumd_verifyx: VerifyXResponse | None = None
-    # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
-    verifyx_cold_retry: Any = None
 
 
 class CheckResult(BaseModel):
@@ -349,7 +347,7 @@ class Context(BaseModel):
     # time.monotonic() at the executor task's start; a best-effort step budgets against
     # the executor task's timeout from here.
     started_at_monotonic: float = Field(default_factory=time.monotonic)
-    # an express recheck's own deadline (time.monotonic()), when it cancels the task before its timeout does
+    # when the miner's job stops the task (time.monotonic()), when that is before its own timeout; None outside a miner job
     deadline_monotonic: float | None = None
     # when the miner's answer this check connects from arrived (wall clock); None outside a miner job
     check_started_at: datetime | None = None
@@ -389,7 +387,7 @@ class Context(BaseModel):
     # that ran in full this cycle and passed. A check says so with updates["idle_check_passed"]=True on its real pass
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
-    # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
+    # Set by GpuFingerprintCheck on a full set of other GPUs (full_set_changed) or on added ones (cards_added): ResultHandler
     # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
     # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
@@ -415,6 +413,9 @@ class Context(BaseModel):
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | dict[str, str | None]] = Field(default_factory=dict)
+    # (rented pod, container id) pairs the rented halt saw running: their SSH is recovered after the node's result.
+    # Filled in place, like gpu_cards_judged
+    ssh_reopens: list = Field(default_factory=list)
     # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
     # list the check accepted in its place ({"previous": [...], "current": [...]})
     gpu_set_moved: dict[str, list[str]] | None = None
@@ -426,6 +427,8 @@ class Context(BaseModel):
     rented: bool = False
     # the rental snapshot whose listed pods the rented halt judged all closed: a later halt judges only a fresher read
     rentals_judged_closed: RentedExecutorsResponse | None = None
+    # pod id -> the backend's answer, read earlier this cycle, that its rental on a named node ended
+    closed_rentals: dict[str, PodRentalActiveResponse] = Field(default_factory=dict)
     renting_in_progress: bool = False
     ssh_pub_keys: list[str] | None = None
     port_count: int = 0
@@ -453,6 +456,7 @@ class Context(BaseModel):
     # False only once RentedThroughputCheck reads two slow readings among a side's last three on a rented node;
     # non-fatal, so the score gate lives in calculate_scores.
     rented_throughput_passed: bool = True
+    rented_outbound_failed: bool = False
     # True when that failure is RENTED_THROUGHPUT_NOT_RUN (no reading ran), not a slow reading.
     rented_throughput_not_run: bool = False
     # which side failed and its measured vs required value (slow_detail), for the score warning
@@ -1158,7 +1162,7 @@ class Pipeline:
                 )
                 last_of_run = index == last_index and position == len(ran_checks) - 1
                 if failed or res.halt or last_of_run:
-                    # the failed event's own check: a composite check (the cold retry's disk judgement) fails
+                    # the failed event's own check: a composite check (the rental probe's deferred proofs) fails
                     # with another check's event, and the provider timeline names the step from this
                     res.event.what_we_saw.update(
                         summarize_steps(

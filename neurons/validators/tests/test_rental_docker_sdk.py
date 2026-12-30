@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -700,6 +701,7 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
             volumes=(VolumeMount(source="volume_test", target="/workspace"),),
             restart_policy="unless-stopped",
             cap_add=("NET_ADMIN",),
+            seccomp_profile='{"defaultAction":"SCMP_ACT_ERRNO"}',
             sysctls={"net.ipv4.conf.all.src_valid_mark": "1"},
             devices=(
                 DeviceMount(
@@ -735,6 +737,7 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
         "Capabilities": [["gpu"]],
         "Options": {},
     }
+    assert api_client.host_config_kwargs["security_opt"] == ['seccomp={"defaultAction":"SCMP_ACT_ERRNO"}']
     assert api_client.host_config_kwargs["nano_cpus"] == 2_000_000_000
     assert api_client.host_config_kwargs["mem_limit"] == "8g"
     assert api_client.host_config_kwargs["storage_opt"] == {"size": "20g"}
@@ -1357,6 +1360,19 @@ def test_stdin_exec_spec_builders_keep_values_out_of_argv():
     assert "ENV_NEWLINE_MARKER" not in " ".join(env_spec.argv)
     assert "HOSTILE_ENV=value'; echo ENV_MARKER; $(echo env)\n" in env_spec.stdin
     assert "MULTILINE_ENV=line1\nENV_NEWLINE_MARKER\n" in env_spec.stdin
+
+
+@pytest.mark.asyncio
+async def test_a_start_waits_for_docker_as_long_as_it_is_told():
+    api_client = FakeApiClient()
+    seen = []
+    api_client.start = lambda container: seen.append((container, api_client.timeout))
+
+    client = RentalDockerSdkClient(api_client)
+    await client.start(container_name="pod", timeout=1800)
+    await client.start(container_name="pod")
+
+    assert seen == [("pod", 1800), ("pod", 60)]
 
 
 @pytest.mark.asyncio
@@ -2013,6 +2029,107 @@ def test_rental_ssh_adapter_failed_reconnect_reads_as_a_transport_not_reopened(m
     except rental_docker_sdk.RentalDockerTransportError as retried:
         assert rental_docker_sdk.is_rental_docker_transport_error(raised.value)
         assert rental_docker_sdk.is_transport_not_reopened(retried)
+
+
+@pytest.mark.parametrize(
+    "login_refused, session_open, kept",
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_reopen_keeps_an_open_session_when_the_new_login_is_refused(
+    monkeypatch, tmp_path, login_refused, session_open, kept
+):
+    """The executor removes the uploaded key after 15 min: a create still running then can only go on over the
+    session it already has."""
+    import paramiko
+    from urllib3._collections import RecentlyUsedContainer
+
+    key_path = tmp_path / "id_executor"
+    known_hosts_path = tmp_path / "known_hosts"
+    key_path.write_text("PRIVATE KEY")
+    known_hosts_path.write_text("[192.0.2.10]:2222 ssh-ed25519 AAAATESTKEY\n")
+
+    class FakeTransport:
+        def __init__(self, active=True):
+            self.active = active
+
+        def is_active(self):
+            return self.active
+
+        def close(self):
+            self.active = False
+
+        def set_keepalive(self, interval):
+            pass
+
+    old = FakeTransport(active=session_open)
+
+    class FakeSSHClient:
+        _transport = old
+
+        def load_host_keys(self, path):
+            pass
+
+        def set_missing_host_key_policy(self, policy):
+            pass
+
+        def connect(self, **params):
+            self._transport = FakeTransport()  # paramiko replaces it before the login, also when that fails
+            if login_refused:
+                raise paramiko.AuthenticationException("Authentication failed.")
+
+        def get_transport(self):
+            return self._transport
+
+        def close(self):
+            self._transport.close()
+            self._transport = None
+
+    monkeypatch.setattr(paramiko, "SSHClient", FakeSSHClient)
+    adapter_class = _build_rental_ssh_http_adapter_class(key_path=key_path, known_hosts_path=known_hosts_path)
+    adapter = adapter_class.__new__(adapter_class)
+    adapter._create_paramiko_client("ssh://root@192.0.2.10:2222")
+    adapter.pools = RecentlyUsedContainer(1)
+    adapter._connect_deferred = False
+
+    if login_refused and not session_open:
+        with pytest.raises(paramiko.AuthenticationException):
+            adapter.reopen_transport()
+    else:
+        assert adapter.reopen_transport() is not kept
+        assert adapter.ssh_client.get_transport().is_active()
+
+    assert (adapter.ssh_client.get_transport() is old) is kept
+    assert old.is_active() is kept
+
+
+def test_a_retry_on_a_session_that_never_acknowledges_the_command_ends(monkeypatch, tmp_path):
+    """A kept session can open a channel and never answer its exec: the Docker worker thread must come back."""
+    import paramiko
+    from urllib3._collections import RecentlyUsedContainer
+
+    closed = threading.Event()
+
+    class SilentChannel:
+        def settimeout(self, timeout):
+            pass
+
+        def exec_command(self, command):
+            assert closed.wait(5), "no deadline on the exec acknowledgement"
+            raise paramiko.SSHException("Channel closed.")
+
+        def close(self):
+            closed.set()
+
+    transport = SimpleNamespace(is_active=lambda: True, open_session=lambda timeout: SilentChannel())
+    monkeypatch.setattr(rental_docker_sdk, "_DOCKER_SSH_REOPEN_TIMEOUT_SECONDS", 0.05)
+    adapter_class = _build_rental_ssh_http_adapter_class(key_path=tmp_path / "key", known_hosts_path=tmp_path / "hosts")
+    adapter = adapter_class.__new__(adapter_class)
+    adapter.ssh_client = SimpleNamespace(get_transport=lambda: transport)
+    adapter.ssh_host, adapter.timeout, adapter.max_pool_size = "192.0.2.10", 60, 1
+    adapter.pools = RecentlyUsedContainer(1)
+
+    with pytest.raises(rental_docker_sdk.RentalDockerTransportDropped):
+        adapter.get_connection("http+docker://ssh/version")._new_conn().connect()
 
 
 @pytest.mark.skipif(shutil.which("flock") is None, reason="flock not installed")

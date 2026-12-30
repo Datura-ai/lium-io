@@ -1,8 +1,10 @@
 import logging
+from datetime import datetime
 import pytest
 from unittest.mock import AsyncMock, patch
 
 from constants import TOTAL_BURN_EMISSION
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
 BASE_JOB_SCORE = 1.0
 BURNER_COUNT = 2
@@ -1659,6 +1661,8 @@ async def test_sync_passes_active_hotkeys_to_set_weights(
     )
     validator.settlement.redis_service.get = AsyncMock(return_value=None)  # no saved settlement attempt
     validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
+    head_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    validator.subtensor_client.get_time_from_block = AsyncMock(return_value=head_time)
     validator.subtensor_client.set_weights = AsyncMock(return_value=(False, None))
 
     await validator.sync()
@@ -1753,8 +1757,9 @@ async def test_wave_finish_line_carries_the_wave_duration_cpu_and_miner_counts(
 async def test_cycle_claims_survive_a_failed_validation_marker_write(validator_with_mocks):
     validator = validator_with_mocks
     validator.redis_service.mark_executors_validated = AsyncMock(side_effect=ConnectionError("redis down"))
+    validator.miner_service.wave_results.open("2024-01-01 00:00:00", RentedExecutorsResponse(executors={}))
 
     await validator.mark_executors_validated(["node"])
 
     validator.redis_service.mark_executors_validated.assert_awaited_once_with(["node"])
-    validator.miner_service.forget_cycle_done.assert_not_called()
+    assert validator.miner_service.wave_results.is_cycle_recorded is False

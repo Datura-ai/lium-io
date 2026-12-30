@@ -973,6 +973,8 @@ async def _pod_container_rental(ctx: Context, container_name: str) -> PodContain
         return PodContainerRental(container_name, pod_id, PodRentalState.ORPHAN, "no edit of this pod parked it")
 
     pod_rental: PodRentalActiveResponse | None = await ctx.services.backend.get_pod_rental_active(pod_id)
+    # a close the backend confirmed earlier this cycle stands for the rest of it, under the same node and grace tests
+    pod_rental = pod_rental or ctx.closed_rentals.get(pod_id)
     return _pod_container_rental_from(ctx, container_name, pod_id, pod_rental)
 
 

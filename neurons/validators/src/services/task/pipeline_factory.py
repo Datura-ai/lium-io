@@ -59,6 +59,7 @@ from .checks import (
     GpuModelValidCheck,
     GpuModelVerdictCheck,
     GpuPowerLimitCheck,
+    GpuProofCheck,
     GpuThermalThrottleCheck,
     GpuUsageCheck,
     GpuVramPrecheck,
@@ -73,6 +74,7 @@ from .checks import (
     LiumdVerifyCheck,
     LoginUserCheck,
     MachineSpecScrapeCheck,
+    MissingGpuLinkCheck,
     NeedrestartGuardCheck,
     NodeAccountCheck,
     NvlinkFaultCheck,
@@ -84,6 +86,7 @@ from .checks import (
     PostRentalGpuRecheckCheck,
     ProviderMaintenanceCheck,
     ProviderSideLoadCheck,
+    ReclaimableSecureCheck,
     RegistryPullCheck,
     RentalEgressGuardCheck,
     RentalNetworkCheck,
@@ -112,11 +115,11 @@ from .checks import (
     SysboxRequiredCheck,
     SysboxRuntimeWrapperCheck,
     SysboxUpgradeCheck,
+    SystemDiskCheck,
     TdxHostCheck,
     TenantEnforcementCheck,
     UploadFilesCheck,
     VerifyXCheck,
-    VerifyXColdRetryCheck,
 )
 from .pipeline import (
     Check,
@@ -247,7 +250,7 @@ class PipelineFactory:
             encrypted_private_key: the same key as the backend sent it, for the rental probe's
                 create_container / delete_container calls (DAH-3436); None disables the probe
             task_started_at: time.monotonic() at the executor task's start, which its timeout counts from
-            deadline_monotonic: an express recheck's own earlier deadline (time.monotonic()), or None
+            deadline_monotonic: when the miner's job stops this check (time.monotonic()), or None
             check_started_at: when the miner's answer this check connects from arrived, or None
             encrypted_files: Encrypted validation files
             tdx_attestation_passed: Whether TDX attestation passed
@@ -375,8 +378,11 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -483,6 +489,8 @@ class PipelineFactory:
                 RentalNetworkCheck(),
                 # a host with IPv4 forwarding off gives every pod a network that reaches nothing; same place
                 HostIpForwardCheck(),
+                # fatal, so after the stale container cleanup too, and before the rented short-circuit
+                ReclaimableSecureCheck(),
                 PortConnectivityCheck(),
                 PortCountCheck(),
                 # Before the rented short-circuit; it leaves a rented node alone itself (no pull beside a
@@ -544,6 +552,8 @@ class PipelineFactory:
                 PostRentalGpuRecheckCheck(),
                 # a sticky NVLink fault leaves every single-GPU check passing; NVLS cannot bind (23 Oct)
                 NvlinkFaultCheck(),
+                # log only, off by default: matrix work and a memory read on every card, once a day per node
+                GpuProofCheck(),
                 # DAH-2265 Plan 2: advisory, non-fatal — observes whether the executor has
                 # the recommended default image pre-pulled (DOCKER_PULL no-op). Runs here,
                 # after specs/gpu_model/driver are populated and the GPU is validated, on the
@@ -556,8 +566,6 @@ class PipelineFactory:
                 RentalProbeCheck(),
                 # DAH-5320: the idle node's disk write with fsync, shadow only; last so it never takes the checks' time.
                 IdleDiskWriteCheck(),
-                # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
-                VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
                 *_liumd_checks("shadow"),
                 ScoreCheck(),
@@ -619,8 +627,11 @@ class PipelineFactory:
                 NodeAccountCheck(),
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
+                # DAH-8897: recover after a reboot before a failed upload or scrape can halt the cycle
+                MissingGpuLinkCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -671,6 +682,7 @@ class PipelineFactory:
                 HostPidMaxCheck(),
                 RentalNetworkCheck(),
                 HostIpForwardCheck(),
+                ReclaimableSecureCheck(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
@@ -723,6 +735,7 @@ class PipelineFactory:
                 ),
                 PostRentalGpuRecheckCheck(),
                 NvlinkFaultCheck(),
+                GpuProofCheck(),
                 CachedTemplateVerificationCheck(),
                 RentedMidCycleCheck(),
                 VerifyXCheck(),
@@ -730,8 +743,6 @@ class PipelineFactory:
                 RentalProbeCheck(),
                 # DAH-5320: the idle node's disk write with fsync, shadow only; last so it never takes the checks' time.
                 IdleDiskWriteCheck(),
-                # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
-                VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
                 *_liumd_checks("shadow"),
                 ScoreCheck(),
@@ -762,6 +773,7 @@ class PipelineFactory:
                 LoginUserCheck(),
                 # StartGPUMonitorCheck(),  # SKIP: Starts processes on executor
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: same place as in build_checks(); under DRY_RUN it reports and writes nothing
                 NeedrestartGuardCheck(write=False),
@@ -793,6 +805,7 @@ class PipelineFactory:
                 GpuVramPrecheck(),
                 GraceHostArchCheck(),
                 SpecFloorCheck(),
+                ReclaimableSecureCheck(),
                 # DAH-2928: pure-data report on specs.disk_health, same place as in build_checks.
                 DiskHealthCheck(),
                 # one NVML read, no CUDA: safe in dry run, and a broken card is not rented out
@@ -834,7 +847,7 @@ class PipelineFactory:
                 # DAH-2313: require sysbox before an unrented executor is allowed on the network.
                 # Runs after PortConnectivityCheck, which overwrites ctx.state.sysbox_runtime with
                 # the authoritative probe result used for scoring (not the earlier scrape hint).
-                SysboxRequiredCheck(),
+                SysboxRequiredCheck(write=False),
                 PidHostRequiredCheck(),
                 DockerCpuCheck(),
                 ExecutorImageCheck(),

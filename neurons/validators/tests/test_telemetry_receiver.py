@@ -61,7 +61,7 @@ def headers(key, body, origin=ORIGIN):
     }
 
 
-def report(offset=0, **readings):
+def report(offset=0, collection_ms=1000, **readings):
     observation = json.loads(
         (Path(__file__).resolve().parents[3] / "datura/tests/telemetry.json").read_text()
     )
@@ -69,7 +69,7 @@ def report(offset=0, **readings):
         dict(
             version=1,
             measured_at_ms=time.time_ns() // 1_000_000 + offset,
-            collection_ms=1000,
+            collection_ms=collection_ms,
             observation=observation | readings,
         ),
         separators=(",", ":"),
@@ -198,11 +198,12 @@ def test_unverified_request_has_no_executor_identity(receiver, caplog, failure):
     [
         lambda: b"{",
         lambda: b"{}",
-        lambda: report(-95000),
-        lambda: report(60000),
+        lambda: report(-660_000),
+        lambda: report(660_000),
         lambda: report().replace(b'"dirty_bytes":100', b'"dirty_bytes":-1'),
+        lambda: report(collection_ms=12_001),
     ],
-    ids=["malformed", "empty", "expired", "future", "negative-dirty"],
+    ids=["malformed", "empty", "expired", "future", "negative-dirty", "slow-collection"],
 )
 def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body):
     base, key, _ = receiver
@@ -223,6 +224,15 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
     )
 
 
+def test_report_that_took_12_seconds_to_collect_is_accepted(receiver):
+    base, key, _ = receiver
+    body = report(collection_ms=12_000)
+
+    response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=headers(key, body))
+
+    assert response.status_code == 204
+
+
 @pytest.mark.parametrize(
     "change", [{"name": "postgres"}, {"state": "Exited (137)"}, {"since": -1}, {"exit_code": "137"}, {"image": "private"}]
 )
@@ -233,6 +243,13 @@ def test_malformed_or_foreign_containers_are_rejected(receiver, change):
     response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=headers(key, body))
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("offset", [-540_000, 540_000], ids=["behind", "ahead"])
+def test_a_host_with_a_wrong_clock_is_heard(receiver, offset):
+    base, key, _ = receiver
+
+    assert submit(base, key, time.time_ns() // 1_000_000 + offset) == 204
 
 
 @pytest.fixture
@@ -331,6 +348,20 @@ def test_verified_key_is_required_and_rate_is_per_executor(registered_receiver, 
     assert submit(client, another, now) == 204
     redis.hget.return_value = None
     assert submit(client, key, now + 2) == 401
+
+
+def test_a_late_retry_does_not_block_the_next_report(clock, registered_receiver):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    redis.hget.return_value = binding(uuid4(), key)
+    measured = time.time_ns() // 1_000_000
+    clock.now = 25
+    assert submit(client, key, measured) == 204
+
+    clock.now = 29
+    assert submit(client, key, measured + 30_000) == 429
+    clock.now = 30
+    assert submit(client, key, measured + 30_000) == 204
 
 
 def test_same_measurement_stays_rejected_after_reregistration(registered_receiver):

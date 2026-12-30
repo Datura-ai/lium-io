@@ -25,8 +25,9 @@ SYSBOX_VERSION="0.7.2"
 # on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
 # second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
-# 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear.
-LAYER_RESET_VERSION=7
+# 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear, 8 the layer swap of DAH-8672,
+# 10 undoes the shifts of several failed starts, 11 adds the containers link.
+LAYER_RESET_VERSION=11
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
 # output changes.
@@ -150,6 +151,15 @@ apt_install() {
     log=$(mktemp)
     if ! apt-get "$@" > "$log" 2>&1; then
         fail "apt-get $* failed:"
+        # one line for the outcome file: the first error and the line above it (a .deb's own script says why there),
+        # else the last line; without the login a private mirror's address can hold
+        LAST_FAIL=$(awk -v action="apt-get $1:" -v failed="$LAST_FAIL" '
+            /^(dpkg: error|E:)/ {error = $0; exit}
+            NF {prev = $0}
+            END {
+                if (error) print action, error (prev != "" ? " | " prev : "")
+                else print failed (prev != "" ? " " prev : "")
+            }' "$log" | sed 's#://[^/@ ]*@#://#g')
         tail -n 20 "$log" | sed 's/^/      /'
         rm -f "$log"
         return 1
@@ -308,7 +318,7 @@ MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: a node 
 NVIDIA_DRIVER_BRANCH_FLOORS="580.178.04 595.91.07 610.57.04 615.71.09"   # validators' NVIDIA_DRIVER_BRANCH_FLOORS (ascending)
 MIN_DISK_TO_VRAM_RATE="1.5"     # validators' MIN_DISK_TO_VRAM_RATE (rental_price.py): idle pay needs total disk >= 1.5x total VRAM
 MIN_FREE_STORAGE_GB=100         # VerifyX storage challenge: "Insufficient storage: N GB allocated, 100 GB required"
-NODE_IMAGES_GB=40               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
+NODE_IMAGES_GB=30               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
 PREFLIGHT_PASS=0 PREFLIGHT_FIX=0 PREFLIGHT_SKIP=0
 
 pf_pass() { PREFLIGHT_PASS=$((PREFLIGHT_PASS + 1)); echo -e "  ${G}PASS${N} $1"; }
@@ -381,7 +391,7 @@ layer_reset_program() {
 #!/usr/bin/python3 -I
 # Lium (nvidia_docker_sysbox_setup.sh): shift back the writable layer a sysbox pod kept after an unclean stop, the way
 # sysbox's own stop does. Runs at boot before Docker; --dry-run only prints. Setuid bits and file capabilities kept.
-import atexit, errno, hashlib, json, os, re, stat, struct, subprocess, sys, time
+import atexit, contextlib, errno, hashlib, itertools, json, os, re, resource, stat, struct, subprocess, sys, time
 
 DRY = "--dry-run" in sys.argv
 ROOT = os.environ.get("LIUM_LAYER_RESET_ROOT", "")
@@ -392,6 +402,7 @@ ADDRESS = os.environ.get("LIUM_CONTAINERD_ADDRESS", "/run/containerd/containerd.
 _socket = None
 # mode and file capabilities of each entry of a batch whose chown clears them, written before its chowns, replayed first
 JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending.jsonl"
+SHORT = 4000  # bytes of a path a system call still takes (PATH_MAX is 4096)
 BATCH = 512  # entries per journal write: bounds its size and the fsyncs a layer with many files costs
 ACLS = ("system.posix_acl_access", "system.posix_acl_default")
 # set on tmpfs each time Docker starts (unit drop-in): a reset belongs only before Docker's first start of a boot
@@ -457,7 +468,12 @@ def docker_running():
 
 
 def back(i, base):
-    return i - base if base <= i < base + RANGE else i
+    start, count = base
+    # every failed Sysbox start adds start once more to an entry it finds shifted, so it can lie at 2, 3, ... times start;
+    # only where the range is one slice: elsewhere such an owner can be another slice's
+    if count == RANGE and i >= start and i % start < RANGE:
+        return i % start
+    return i - start if start <= i < start + RANGE else i
 
 
 def subid(name):
@@ -476,7 +492,24 @@ def subid(name):
 def pod_base(i, ids):
     # the start of the RANGE-sized slice of sysbox's range that id i falls in; None outside it (not shifted)
     start, count = ids
+    if count == RANGE and i % start < RANGE and i >= start:
+        return start  # the only slice, shifted once or more often
     return start + (i - start) // RANGE * RANGE if start <= i < start + count else None
+
+
+@contextlib.contextmanager
+def reach(path):
+    # a renter's path can pass PATH_MAX on the host: its folders are then opened piece by piece, the rest goes by /proc
+    fds = []
+    try:
+        while len(os.fsencode(path)) > SHORT:
+            cut = path.rindex("/", 0, SHORT // 4)  # a character is at most 4 bytes
+            fds.append(os.open(path[:cut], os.O_PATH | os.O_DIRECTORY))
+            path = f"/proc/self/fd/{fds[-1]}{path[cut:]}"
+        yield path
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def xattr(path, name):
@@ -561,36 +594,32 @@ def shift_batch(paths, base):
     n = 0
     todo = []
     for path in paths:
-        try:
-            st = os.lstat(path)
+        with reach(path) as p:
+            st = os.lstat(p)
             link = stat.S_ISLNK(st.st_mode)
-            changed = 0 if link else shift_acls(path, base)
-        except OSError as e:
-            # a renter's path past PATH_MAX on the host (ENAMETOOLONG) stays as it is in that pod and must not fail
-            # the reset for every pod; any other error fails the unit, so the next boot retries the layer
-            if e.errno != errno.ENAMETOOLONG:
-                raise
-            print(f"skipped ...{path[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
-            continue
-        uid, gid = back(st.st_uid, base[0]), back(st.st_gid, base[1])
-        if (uid, gid) != (st.st_uid, st.st_gid):
-            changed = 1
-            if not DRY:
-                caps = None if link else xattr(path, "security.capability")
-                todo.append((path, uid, gid, link, stat.S_IMODE(st.st_mode), caps))
+            changed = 0 if link else shift_acls(p, base)
+            uid, gid = back(st.st_uid, base[0]), back(st.st_gid, base[1])
+            if (uid, gid) != (st.st_uid, st.st_gid):
+                changed = 1
+                if not DRY:
+                    caps = None if link else xattr(p, "security.capability")
+                    todo.append((path, uid, gid, link, stat.S_IMODE(st.st_mode), caps))
         n += changed
     # journaled resolved (Docker is down now), so replay's check holds for a data root behind a link and for layers
     # outside it (containerd's image store)
     entries = [{"p": os.path.realpath(p), "m": m, "c": c.hex() if c else None}
                for p, _, _, link, m, c in todo if not link and (c or m & (stat.S_ISUID | stat.S_ISGID))]
+    # shortcut: restore() cannot check a longer path for links, so a power cut in this batch loses that file's setuid bit
+    entries = [e for e in entries if len(os.fsencode(e["p"])) <= SHORT]
     if entries:
         journal(entries)
     for path, uid, gid, link, mode, caps in todo:
-        os.lchown(path, uid, gid)
-        if not link:
-            os.chmod(path, mode)  # chown clears setuid/setgid
-            if caps:
-                os.setxattr(path, "security.capability", caps, follow_symlinks=False)
+        with reach(path) as p:
+            os.lchown(p, uid, gid)
+            if not link:
+                os.chmod(p, mode)  # chown clears setuid/setgid
+                if caps:
+                    os.setxattr(p, "security.capability", caps, follow_symlinks=False)
     if entries:
         os.sync()  # the batch's restored metadata is on disk before its journal goes
         os.remove(JOURNAL)
@@ -627,40 +656,32 @@ def save_point(cursor, key, n, last):
     os.replace(tmp, cursor)
 
 
-def unreadable(e):
-    if e.errno != errno.ENAMETOOLONG:
-        raise e
-    print(f"skipped ...{(e.filename or '')[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
-
-
 def walk(top):
     # every entry under top, a directory before its contents. One open directory per level, read entry by entry:
     # memory stays at the depth, however many entries a directory holds, and no recursion (os.walk before Python 3.12
     # recursed once per level). Unchanged directories list in the same order, which resume_point relies on
     dirs = []
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # the usual 1024 ends a tree deeper than that
 
     def enter(path):
-        try:
-            dirs.append(os.scandir(path))
-        except OSError as e:
-            unreadable(e)
+        with reach(path) as p:
+            dirs.append((path, os.scandir(p)))
 
     enter(top)
     try:
         while dirs:
-            try:
-                entry = next(dirs[-1], None)
-            except OSError as e:
-                unreadable(e)
-                entry = None
+            path, it = dirs[-1]
+            entry = next(it, None)
             if entry is None:
-                dirs.pop().close()
+                dirs.pop()[1].close()
                 continue
-            yield entry.path
+            path += "/" + entry.name
+            yield path
             if entry.is_dir(follow_symlinks=False):
-                enter(entry.path)
+                enter(path)
     finally:
-        for it in dirs:
+        for _, it in dirs:
             it.close()
 
 
@@ -795,7 +816,7 @@ def main():
         bu = pod_base(top.st_uid, uids)
         if bu is None:
             continue
-        base = (bu, pod_base(top.st_gid, gids) or gids[0] + (bu - uids[0]))
+        base = ((bu, uids[1]), (pod_base(top.st_gid, gids) or gids[0] + (bu - uids[0]), gids[1]))
         n = 0
         # a walk cut off with no start of the pod since (a power loss mid-walk, or Docker not starting it) resumes where
         # it stopped. Once Docker started the pod (after a timeout, Docker starts anyway), sysbox re-shifted its layer:
@@ -912,11 +933,42 @@ def bundle_mode(bundle):
     if bu is None or bg is None or bu - uids[0] != bg - gids[0]:
         print(f"unresolved: top owned {top.st_uid}:{top.st_gid}, not one slice of sysbox's range", flush=True)
         return UNRESOLVED
-    n = shift_layer(ROOT + resolved, (bu, bg))
+    n = shift_layer(ROOT + resolved, ((bu, uids[1]), (bg, gids[1])))
     print(f"{'would shift' if DRY else 'shifted'} {n} entries of ...{resolved[-80:]} back from {bu}", flush=True)
     return SHIFTED_BACK
 
 
+def layer_mode(upper):
+    # DAH-8672: --layer DIR is one stopped, unmounted layer while Docker runs; the validator runs it before it gives the
+    # layer to another container. Every entry is looked at: Sysbox changes the top first, so a clean top proves nothing.
+    global JOURNAL
+    if os.path.exists(JOURNAL):
+        print("refused: the whole-host repair is unfinished")
+        return 1
+    JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending-" + hashlib.sha256(upper.encode()).hexdigest()[:16] + ".jsonl"
+    replay_journal()  # finishes a repair that was cut off at this path
+    uids, gids = subid("/etc/subuid"), subid("/etc/subgid")
+    if not uids or not gids:
+        return CLEAN  # no sysbox range: no layer can be in one
+    slices = set()
+    for path in itertools.chain([ROOT + upper], walk(ROOT + upper)):
+        with reach(path) as p:
+            owner = os.lstat(p)
+        for base, first in ((pod_base(owner.st_uid, uids), uids[0]), (pod_base(owner.st_gid, gids), gids[0])):
+            if base is not None:
+                slices.add(base - first)
+    if not slices:
+        return CLEAN
+    if len(slices) > 1:
+        print(f"refused: owners from several slices {sorted(slices)}")
+        return 1
+    offset = slices.pop()
+    shift_layer(ROOT + upper, ((uids[0] + offset, uids[1]), (gids[0] + offset, gids[1])))
+    return SHIFTED_BACK
+
+
+if "--layer" in sys.argv:
+    sys.exit(layer_mode(sys.argv[sys.argv.index("--layer") + 1]))
 if "--bundle" in sys.argv:
     try:
         sys.exit(bundle_mode(sys.argv[sys.argv.index("--bundle") + 1]))
@@ -935,17 +987,36 @@ shift_sysbox_layers_back_at_boot() {
     # stop (power loss, hard reset) the layer stays shifted, and the restart-policy start at boot mounts the image
     # layers unmapped: every image file is host uid 0, nobody inside the pod, so sudo and apt break (DAH-6503;
     # reproduced: a hard reset always, a clean reboot never). A boot oneshot before Docker shifts such a layer back.
-    local bin unit dropin address mounts root=""
+    local bin unit dropin address mounts seen root="" no_link=""
     address=$(docker_containerd_address)
     # Docker's effective data-root (its --data-root flag or --config-file included), as check_total_disk_for_vram reads it
-    [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    if [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ]; then
+        root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+        [ -n "$root" ] || layer_reset_step docker-root || return 1
+    fi
     # the disk the reset reads: Docker's own unit waits for a nofail data-disk mount, local-fs.target does not
     mounts=$root
     [ -n "$mounts" ] || mounts=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1])).get("data-root") or "")' \
         "$(host_path /etc/docker/daemon.json)" 2>/dev/null)
+    # DAH-8784: Sysbox 0.7.2 takes a container for removed once /var/lib/docker/containers/<id> is missing, a fixed path.
+    # With Docker's data elsewhere, a quick restart then deleted what Sysbox keeps for the pod (its Docker, k3s, BuildKit)
+    seen=$(host_path /var/lib/docker/containers)
+    if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
+        # rmdir takes an empty folder from an earlier data-root; a filled one is the provider's and stays
+        { [ -L "$seen" ] || [ ! -e "$seen" ] || rmdir "$seen"; } && mkdir -p "$(dirname "$seen")" \
+            && ln -sfn "$mounts/containers" "$seen" \
+            || no_link="$seen cannot become a link to Docker's containers: move it away, then run this step again"
+    fi
     bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
     unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
     dropin=$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)
+    # only the link is missing: the validator asks each cycle, and a daemon-reload can cut the GPUs off running pods. A
+    # moved data-root is written once more: the boot reset would look for the pods in the old one
+    if [ -n "$no_link" ] && grep -qx "# lium-layer-reset-no-link-version=$LAYER_RESET_VERSION" "$unit" 2>/dev/null \
+        && grep -qxF "$(systemd_env LIUM_DOCKER_DATA_ROOT "$root")" "$unit"; then
+        echo "$no_link" >&2
+        layer_reset_step containers-link || return 1
+    fi
     mkdir -p "$(dirname "$bin")" "$(dirname "$unit")" "$(dirname "$dropin")" || layer_reset_step mkdir || return 1
     layer_reset_program > "$bin" || layer_reset_step program || return 1
     chmod 755 "$bin" || layer_reset_step program || return 1
@@ -990,10 +1061,12 @@ UNIT
     if ! printf '[Unit]\nWants=lium-sysbox-layer-reset.service\nAfter=lium-sysbox-layer-reset.service\n[Service]\nExecStartPost=/bin/touch /run/lium-docker-started\n' \
         > "$dropin"; then
         layer_reset_step drop-in
-    elif ! sed -i "1i # lium-layer-reset-version=$LAYER_RESET_VERSION" "$unit"; then
+    elif ! sed -i "1i # lium-layer-reset-${no_link:+no-link-}version=$LAYER_RESET_VERSION" "$unit"; then
         layer_reset_step version-line
     fi || { rm -f "$dropin"; [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload >/dev/null 2>&1; return 1; }
-    [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload || layer_reset_step daemon-reload
+    [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload || layer_reset_step daemon-reload || return 1
+    # the reset is in place, but with no version line: the validator runs this step again until the link is made
+    [ -z "$no_link" ] || { echo "$no_link" >&2; layer_reset_step containers-link; }
 }
 
 sysbox_runtime_path() {
@@ -1030,6 +1103,9 @@ docker_reload_runtime() {
     # dockerd rejects still exits 0, so the runtime Docker reports is read back
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] && return 0
     systemctl is-active -q docker || return 0
+    # Docker 29.0 to 29.2 loses its configured DNS servers on a reload, so containers started later resolve nothing
+    # (moby#52060). There the new path waits for Docker's next start.
+    docker_version_ge 29 0 && ! docker_version_ge 29 3 && return 0
     systemctl reload docker || return 1
     # the reload only signals dockerd, which applies it a moment later: until then `docker info` shows the old path
     local i
@@ -1050,7 +1126,8 @@ install_sysbox_runtime_wrapper() {
     local wrapper exec="" cfg real_file was
     wrapper=/usr/local/sbin/lium-sysbox-runc
     real_file=$(host_path /etc/lium/sysbox-runc.real)
-    shift_sysbox_layers_back_at_boot || return 1  # the reset program the wrapper runs
+    # the reset program the wrapper runs; it is in place also when only the containers link is missing
+    shift_sysbox_layers_back_at_boot || [ "$LAYER_RESET_FAILED_STEP" = containers-link ] || return 1
     [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && exec=$(systemctl show -p ExecStart --value docker 2>/dev/null)
     # dockerd refuses to start when one runtime name is set both by flag and in daemon.json
     if grep -q -- '--add-runtime[= ]sysbox-runc=' <<<"$exec"; then layer_reset_step runtime-flag; return 1; fi
@@ -1316,25 +1393,39 @@ daemon_feature_off() {
 
 # The sysbox .deb's config script exits 1 when dockerd runs, daemon.json lacks bip / default-address-pools
 # (matched line by line, so the file must be indented) and any container exists, before its postinst runs.
-# Write the .deb's own subnets ($1 bip, $2 pool base) first, so the provider's containers stay; same overlap
-# rule as its postinst (Docker is restarted in step 5).
+# Write them first, so the provider's containers stay (Docker is restarted in step 5): the .deb's own subnets
+# ($1 bip, $2 pool base), or a free one where the host already has that network. Docker gives its networks
+# 172.18, 172.19, 172.20 … in turn, so a few compose projects are enough to take the .deb's.
+free_docker_subnet() {
+    # $1, or the same address in the highest free 172.x /16. $2: CIDRs whose /16 is taken, one per line
+    local gw subnet
+    gw=$(ip route | awk '/default/ {print $3; exit}')
+    for subnet in "$1" $(seq -f "172.%g.${1#*.*.}" 31 -1 16); do
+        ! grep -q "^${subnet%.*.*}\." <<< "$2" || continue
+        # the first address can leave by the default route while part of the /16 is local (AWS: 172.31.16.0/20)
+        if ip route get "${subnet%/*}" | grep -q "via $gw" && [ -z "$(ip route show root "${subnet%.*.*}.0.0/16")" ]; then
+            echo "$subnet"
+            return 0
+        fi
+    done
+    return 1
+}
+
 seed_sysbox_network_config() {
-    local file gw subnet
+    local file bip pool
     file=$(host_path /etc/docker/daemon.json)
     docker ps -a --format '{{.ID}}' 2>/dev/null | grep -q . || return 0
     [ -n "$1" ] && [ -n "$2" ] || { fail "Could not read sysbox's Docker subnets from its package."; return 1; }
     mkdir -p "$(dirname "$file")"
     [ -s "$file" ] || echo '{}' > "$file"
-    if ! jq -e '(.bip // "") != "" and ((."default-address-pools" // []) | length) > 0' "$file" > /dev/null 2>&1; then
-        gw=$(ip route | awk '/default/ {print $3; exit}')
-        for subnet in "${1%/*}" "${2%/*}"; do
-            if ! ip route get "$subnet" | grep -q "via $gw"; then
-                fail "$subnet overlaps a local network: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
-                return 1
-            fi
-        done
+    bip=$(jq -r '.bip // empty' "$file")
+    pool=$(jq -r '."default-address-pools"[]?.base' "$file")
+    if { [ -z "$bip" ] && ! bip=$(free_docker_subnet "$1" "${pool:-$2}"); } ||
+       { [ -z "$pool" ] && ! pool=$(free_docker_subnet "$2" "$bip"); }; then
+        fail "No free subnet for Docker: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
+        return 1
     fi
-    jq --indent 4 --arg bip "$1" --arg pool "$2" 'if (.bip // "") == "" then .bip = $bip else . end
+    jq --indent 4 --arg bip "${bip:-}" --arg pool "${pool:-}" 'if (.bip // "") == "" then .bip = $bip else . end
         | if ((."default-address-pools" // []) | length) == 0 then ."default-address-pools" = [{"base": $pool, "size": 24}] else . end' \
         "$file" > "$file.tmp" && mv "$file.tmp" "$file" || { fail "Failed to update $file (invalid JSON?)."; return 1; }
     ok "Docker network settings for sysbox are in daemon.json (applied at the Docker restart below)."
@@ -1353,8 +1444,18 @@ check_arch() {
     pf_fix "Architecture $arch — sysbox ships for x86_64 and aarch64 only." "Use an x86_64 or aarch64 host."
 }
 
+hwe_2204_packages() {
+    # $1 the running kernel. A host on NVIDIA's own kernel (DGX OS 6) stays on that line, and a driver that came as
+    # prebuilt modules needs them for the new kernel too, or the GPUs are gone after the reboot.
+    local flavour=generic modules
+    case "$1" in *-nvidia*) flavour=nvidia ;; esac
+    modules=$(dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' 'linux-modules-nvidia-*' 2>/dev/null \
+        | sed -nE "s/^ii *(linux-modules-nvidia-[0-9]+(-server)?(-open)?)-$flavour\$/\\1/p" | tail -1)
+    echo "linux-$flavour-hwe-22.04${modules:+ $modules-$flavour-hwe-22.04}"
+}
+
 check_kernel() {
-    local kernel version_id
+    local kernel version_id reboot=" && sudo reboot"
     kernel=$(uname -r)
     if kernel_supports_idmapped; then
         pf_pass "Kernel $kernel (>= 5.19, ID-mapped mounts available)."
@@ -1364,11 +1465,13 @@ check_kernel() {
         pf_pass "Kernel $kernel accepted because SYSBOX_SKIP_KERNEL_CHECK=1 is set."
         return 0
     fi
+    # a new kernel and a new driver share one reboot: the driver's FIX line, printed later, has it
+    (check_nvidia_driver) &>/dev/null || reboot="   # no reboot yet: the NVIDIA driver FIX below ends with it"
     version_id=$(os_release_field VERSION_ID)
     case "$version_id" in
         22.04) pf_fix "Kernel $kernel is below 5.19 — sysbox cannot pass GPUs through without ID-mapped mounts." \
-                   "sudo apt-get install -y linux-generic-hwe-22.04 && sudo reboot" \
-                   "Before rebooting: stop any rentals; 'dkms status' must list the nvidia module or the driver will not load on the new kernel." \
+                   "sudo apt-get install -y $(hwe_2204_packages "$kernel")$reboot" \
+                   "Before rebooting: stop any rentals; 'dkms status' must list the nvidia module, or the command above a linux-modules-nvidia package, or the driver will not load on the new kernel." \
                    "If this kernel is known to carry the ID-mapped mounts backport: $(self_cmd SYSBOX_SKIP_KERNEL_CHECK=1)" ;;
         20.04) pf_fix "Kernel $kernel is below 5.19 and Ubuntu 20.04 tops out at 5.15 even with HWE." \
                    "Upgrade the host to Ubuntu 22.04 or newer (sudo do-release-upgrade), then re-run this script." ;;
@@ -1510,31 +1613,62 @@ allow_sysboxfs_in_fusermount3_apparmor() {
 
 nvidia_driver_package() {
     # Blackwell (RTX 50xx, RTX PRO 6000 Blackwell, B200, B300) runs only the open kernel module, and a host already on
-    # the open module would otherwise be switched to the closed one by the FIX command
+    # the open module would otherwise be switched to the closed one by the FIX command. Its PCI ids start at 2900, here
+    # without any driver; by name lspci misses them, the lists of Ubuntu 22.04 and 24.04 are older than Blackwell.
+    # Display classes only (0300, 0302): an older card's audio function can have an id above 2900
     if grep -q "Open Kernel Module" "$(host_path /proc/driver/nvidia/version)" 2>/dev/null \
-        || nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -Eq 'RTX 50[0-9]{2}|Blackwell|B200|B300' \
-        || lspci 2>/dev/null | grep -i nvidia | grep -Eq 'GB[12][0-9]{2}|RTX 50[0-9]{2}|Blackwell|B200|B300'; then
-        # lspci names the chip (GB100, GB202, ...) even before any driver is installed
+        || awk 'FNR == 1 {gpu = 0} /^PCI_CLASS=30[02]/ {gpu = 1} gpu && /^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])/ {found = 1} END {exit !found}' \
+            "$(host_path /sys/bus/pci/devices)"/*/uevent 2>/dev/null; then
         echo nvidia-driver-580-server-open
     else
         echo nvidia-driver-580-server
     fi
 }
 
+apt_candidate() {
+    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
+    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
+    LC_ALL=C apt-cache policy "$1" 2>/dev/null \
+        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }'
+}
+
+secure_boot_on() { mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled"; }
+
+signed_driver_packages() {
+    # $1 a driver package. Ubuntu ships the same driver as signed modules, one package per kernel flavour: the names to
+    # install instead of the module DKMS builds here. Empty when the installed kernels have none.
+    local kernel releases modules=""
+    # a saved GRUB entry can boot any installed kernel, and it may have no metapackage
+    releases=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
+        | awk '$1 ~ /^.i$/ && $2 ~ /^linux-image-(unsigned-)?[0-9]/ { sub(/^linux-image-(unsigned-)?/, "", $2); print $2 }')
+    for kernel in $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null \
+        | awk '$1 == "ii" && $2 ~ /^linux-image-[a-z]/ && $2 !~ /unsigned/ { sub(/^linux-image-/, "", $2); print $2 }') $releases; do
+        kernel=${1/nvidia-driver/linux-modules-nvidia}-$kernel
+        # the fix removes DKMS, so each of these needs signed modules
+        [ -n "$(apt_candidate "$kernel")" ] || return 0
+        modules="$modules$kernel "
+    done
+    [ -z "$modules" ] || echo "$modules$1 ${1/driver/dkms}-"
+}
+
 driver_fix_lines() {
     # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
     # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
-    local required=$1 branch=${1%%.*} pkg candidate
+    local required=$1 branch=${1%%.*} pkg candidate fabric="" signed=""
     pkg=$(nvidia_driver_package)
     pkg=${pkg/580/$branch}
-    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
-    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
-    candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
-        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
+    candidate=$(apt_candidate "$pkg")
+    # NVSwitch servers (HGX, DGX): CUDA works only while Fabric Manager has the driver's exact version
+    command -v nv-fabricmanager &>/dev/null && fabric=1
     if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
-        echo "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; apt installs $candidate"
+        # the kernel refuses a module DKMS built here ("Key was rejected by service"): a reboot never loads it
+        if secure_boot_on; then signed=$(signed_driver_packages "$pkg"); fi
+        echo "sudo apt-get install -y ${signed:-$pkg}${fabric:+ nvidia-fabricmanager-$branch} && sudo reboot   # stop rentals first; apt installs $candidate"
     else
-        echo "Install NVIDIA's $branch-branch driver $required or later from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+        echo "Install NVIDIA's $branch-branch driver $required or later${fabric:+, and Fabric Manager in the same version,} from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+    fi
+    if [ -z "$signed" ] && secure_boot_on; then
+        echo "Secure Boot is on and can refuse this driver: turn it off in the BIOS/UEFI setup during that reboot."
     fi
     echo "After the reboot: $(self_cmd --check)"
 }
@@ -1550,6 +1684,11 @@ check_nvidia_driver() {
     # dotted number counts as a version
     driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
     if ! echo "$driver" | grep -Eq '^[0-9]+(\.[0-9]+)+$' || ! ls "$(host_path /proc/driver/nvidia)" &>/dev/null; then
+        if secure_boot_on; then
+            mapfile -t fix < <(driver_fix_lines "$(driver_required_version 0)")
+            pf_fix "NVIDIA driver is installed but not loaded: Secure Boot is on and refuses a driver built on this machine." "${fix[@]}"
+            return 1
+        fi
         pf_fix "NVIDIA driver is installed but not loaded (nvidia-smi: ${driver:-no output}; /proc/driver/nvidia $(ls "$(host_path /proc/driver/nvidia)" &>/dev/null && echo present || echo missing))." \
             "sudo reboot   # then check 'nvidia-smi'; if it still fails: sudo dkms autoinstall && sudo reboot"
         return 1
@@ -1564,9 +1703,24 @@ check_nvidia_driver() {
         "${fix[@]}"
 }
 
+# another marketplace's host software can leave the toolkit in this mode; the hook reads the file at every container
+# start, so the change needs no Docker restart
+TOOLKIT_CDI_MODE='^([[:space:]]*mode[[:space:]]*=[[:space:]]*)"(jit-)?cdi"'
+
+toolkit_in_cdi_mode() { grep -qE "$TOOLKIT_CDI_MODE" "$(host_path /etc/nvidia-container-runtime/config.toml)" 2>/dev/null; }
+
+set_toolkit_mode_auto() {
+    toolkit_in_cdi_mode && sed -i -E "s/$TOOLKIT_CDI_MODE/\\1\"auto\"/" "$(host_path /etc/nvidia-container-runtime/config.toml)"
+}
+
 check_nvidia_toolkit() {
     local version
     version=$(nvidia-container-cli --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    if [ -n "$version" ] && toolkit_in_cdi_mode; then
+        pf_fix "NVIDIA container toolkit is in CDI mode — it refuses every container started with --gpus." \
+            "$(self_cmd)   # sets the toolkit back to its default, mode = \"auto\""
+        return 1
+    fi
     if [ -n "$version" ]; then
         pf_pass "NVIDIA container toolkit (nvidia-container-cli $version)."
         return 0
@@ -1656,11 +1810,37 @@ check_data_root_loop_dio() {
         "Keep it across reboots: https://github.com/Datura-ai/lium-io/blob/main/neurons/executor/README.md#docker-data-root-on-a-loop-image, or move the data-root to a real disk."
 }
 
+image_dir() {
+    # Docker 29's image store keeps the images and the containers' files in /var/lib/containerd, whatever data-root says
+    local store
+    store=$(host_path /var/lib/containerd)
+    if [ -d "$store" ] && docker info --format '{{json .DriverStatus}}' 2>/dev/null | grep -q io.containerd.snapshotter; then
+        echo "$store"
+    else
+        docker info --format '{{.DockerRootDir}}' 2>/dev/null
+    fi
+}
+
+data_root_should_hold_the_images() {
+    # an owner's big disk at Docker's data-root stays empty with that store: the images fill the system disk and VerifyX
+    # finds too little room. Turning the store off hides what Docker has, so only while Docker is empty; not on ZFS,
+    # which carries Docker's overlay2 only since 2.2 (Ubuntu 22.04 has 2.1)
+    local store root held
+    store=$(image_dir); root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    [ -d "$store" ] && [ -d "$root" ] && [ "$store" != "$root" ] || return 1
+    held=$(docker ps -aq 2>&1 && docker images -q 2>&1) || return 1   # a listing that failed says nothing about Docker
+    [ -z "$held" ] || return 1
+    ! compgen -G "$root/containers/*/config.v2.json" >/dev/null || return 1   # containers the other store hides
+    case "$(stat -f -c %T "$root")" in ext2/ext3 | xfs | btrfs) ;; *) return 1 ;; esac
+    [ "$(stat -c %d "$root")" != "$(stat -c %d "$store")" ] || return 1
+    [ "$(df -Pk "$root" | awk 'NR == 2 {print $4}')" -gt "$(df -Pk "$store" | awk 'NR == 2 {print $4}')" ]
+}
+
 check_free_disk_for_node() {
     # VerifyX allocates MIN_FREE_STORAGE_GB on the node's filesystem; before the first `lium mine` the node's images
     # still have to come out of the same free space
-    local data_root free_kb free_gb needed_gb
-    data_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    local data_root free_kb free_gb needed_gb remedy spare_gb
+    data_root=$(image_dir)
     if [ -z "$data_root" ] || [ ! -d "$data_root" ]; then data_root=/var/lib/docker; fi
     [ -d "$data_root" ] || data_root=/
     free_kb=$(df -Pk "$data_root" 2>/dev/null | awk 'NR == 2 {print $4}')
@@ -1673,8 +1853,19 @@ check_free_disk_for_node() {
         pf_pass "Free disk ${free_gb} GB on $data_root >= ${needed_gb} GB for the node's images and the validators' ${MIN_FREE_STORAGE_GB} GB storage test."
         return 0
     fi
+    remedy="Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space on $data_root. Before any change to Docker's storage, click Pause New Rentals, wait until every rental on the node has ended and 'sudo docker ps -q --filter name=lium-storage-' and 'sudo pgrep -f \"(backup|restore)_storage[.]py\"' print nothing (a backup or restore can outlive its rental), then follow https://docs.lium.io/providers/nodes/docker-storage"
+    if [ "$data_root" = "$(host_path /var/lib/containerd)" ]; then
+        remedy="$remedy (\"Turn off the containerd image store\": Docker keeps its images in $data_root whatever data-root says)."
+    fi
+    # Ubuntu Server's installer makes the system volume 100 GiB on any disk over 200 GiB and leaves the rest free
+    if [[ "$(df -Pk "$data_root" 2>/dev/null)" == */ubuntu--vg-ubuntu--lv\ * ]]; then
+        spare_gb=$(vgs --noheadings --nosuffix --units g -o vg_free ubuntu-vg 2>/dev/null | awk '{printf "%d", $1}')
+        if [ $((free_kb + ${spare_gb:-0} * 1024 * 1024)) -ge $((needed_gb * 1024 * 1024)) ]; then
+            remedy="Ubuntu Server's installer left ${spare_gb} GB of this disk unused. Give it to the system, nothing is deleted: sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv"
+        fi
+    fi
     pf_fix "Free disk ${free_gb} GB on $data_root is below ${needed_gb} GB — the validators' storage test needs ${MIN_FREE_STORAGE_GB} GB free after the node's images (~${NODE_IMAGES_GB} GB) are pulled, so \`lium mine\` would fail at validation." \
-        "Use a disk of at least $((MIN_FREE_STORAGE_GB + NODE_IMAGES_GB + 10)) GB, or free space / move Docker's data-root (\"data-root\" in /etc/docker/daemon.json, then sudo systemctl restart docker)."
+        "$remedy"
 }
 
 resolve_preflight_ports() {
@@ -1945,8 +2136,8 @@ STORAGE_PROBE_MAX_ROOT_KIB=$((2 * 1024 * 1024))
 vloopback_storage_opt_unsupported() {
     # the executor's storage probe without the GPU: a node whose Docker refuses --storage-opt, or accepts it and does
     # not apply it (the containerd snapshotter ignores it, so the container sees the whole host disk), is rented
-    # without a disk limit, so no rental there ever gets a vloopback volume. A timeout or any other error leaves the
-    # plugin repair and mount test to run.
+    # without a container disk limit, and the validator installs the volume plugin its rentals use itself. A timeout or
+    # any other error leaves the plugin repair and mount test to run.
     local out kib
     if out=$(timeout "$VLOOPBACK_CLEANUP_TIMEOUT" docker run --rm --storage-opt size=1g "$VERIFY_IMAGE" df -kP / 2>&1); then
         kib=$(echo "$out" | awk 'NF { last = $2 } END { print last }')
@@ -1957,10 +2148,11 @@ vloopback_storage_opt_unsupported() {
     echo "$out" | grep -qi -e 'storage-opt' -e 'storage opt'
 }
 
-VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so rentals run without a disk limit and never use the plugin."
+VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so a rental's container has no disk limit. The validator installs the volume plugin its rentals use itself."
 # a renter filling an uncapped disk fills the Docker data-root and takes the host down; validators score such a node 0
 STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota, not the containerd image store; a size=1g container must see a root of about 1 GiB in df -kP /); one renter can fill it and take the node down."
-STORAGE_LIMIT_FIX="sudo lium gpu-splitting setup --device <spare disk>   # guide: https://docs.lium.io/providers/nodes/docker-storage"
+# the portal install puts lium in ~/.local/bin, which sudo does not search
+STORAGE_LIMIT_FIX='sudo "$HOME/.local/bin/lium" gpu-splitting setup --device <spare disk>   # guide: https://docs.lium.io/providers/nodes/docker-storage'
 
 check_vloopback() {
     # --check: report the plugin, change nothing but the test volume the mount test creates and removes
@@ -2182,6 +2374,7 @@ fi
 step 1 7 "Pre-flight checks"
 
 if ! check_root || ! preflight_blocking; then
+    check_nvidia_driver || true   # its FIX line has the reboot that the kernel's FIX line leaves out
     preflight_summary || true
     echo "  Fix the lines above and re-run. Nothing was installed."
     exit 1
@@ -2199,12 +2392,17 @@ if load_iptables_modules; then
     PREFLIGHT_FIX=$((PREFLIGHT_FIX - 1))
 fi
 
+# before "Already working?": its GPU test starts a container with --gpus
+if set_toolkit_mode_auto; then
+    ok "Set the NVIDIA container toolkit back from CDI mode to mode = \"auto\"."
+fi
+
 # before "Already working?": a host that already runs pods needs it most, and that path exits early
 keep_needrestart_off_the_container_runtime && ok "apt (needrestart) never restarts sysbox, Docker, containerd or the NVIDIA fabric manager." \
     || warn "Could not write /etc/needrestart/conf.d/lium-container-runtime.conf; apt upgrades may restart sysbox under pods."
 
 shift_sysbox_layers_back_at_boot && ok "After an unclean stop, each pod's files are shifted back at boot before Docker starts it." \
-    || warn "Could not install lium-sysbox-layer-reset.service; after a power loss rented pods may lose sudo and apt."
+    || [ "$LAYER_RESET_FAILED_STEP" = containers-link ] || warn "Could not install lium-sysbox-layer-reset.service; after a power loss rented pods may lose sudo and apt."
 
 create_nvidia_device_nodes_before_docker && ok "At boot the NVIDIA device nodes are made before Docker starts the pods." \
     || warn "Could not install lium-nvidia-device-nodes.service; after a reboot a pod may fail to start (missing /dev/nvidiaN)."
@@ -2263,13 +2461,14 @@ step 2 7 "Checking running containers"
 
 EXECUTOR_COMPOSE_DIR=""
 all_containers=$(docker ps --format "{{.Names}}" 2>/dev/null || true)
-has_validator=false has_executor=false has_unknown=false
+has_validator=false has_executor=false has_unknown=false has_backup=false
 unknown_list=""
 
 for name in $all_containers; do
     case "$name" in
         pod_*)       ;;  # handled by abort_on_active_rentals below
         filler_*)    ;;  # Lium's Default Job: kept through setup, see filler_list below
+        lium-storage-*) has_backup=true ;;  # a renter's backup or restore; it can run on after the rental ends
         container_*|lium_storage_check_*) has_validator=true ;;  # a validator's scrape or its vloopback test
         executor-*|executor_*)
             has_executor=true
@@ -2286,6 +2485,12 @@ abort_on_active_rentals
 
 if [ "$has_validator" = true ]; then
     fail "Validator check in progress (container_* or lium_storage_check_* containers). Wait ~30 seconds and retry."
+    exit 1
+fi
+
+if [ "$has_backup" = true ]; then
+    fail "A renter's backup or restore is running (lium-storage-* container). Do not stop it: that loses the backup."
+    fail "Run this script again when this prints nothing: docker ps -q --filter name=lium-storage-"
     exit 1
 fi
 
@@ -2396,7 +2601,9 @@ if [ "$SKIP_INSTALL" = false ]; then
         SYSBOX_DEB=$(mktemp /tmp/sysbox-ce.XXXXXX.deb)
         DOWNLOADED_DEB="$SYSBOX_DEB"
         ok "Downloading sysbox v${SYSBOX_VERSION}..."
-        wget -q -O "$SYSBOX_DEB" "$SYSBOX_DEB_URL"
+        # wget's own limits are 20 tries without a connect timeout: a blocked address would wait 20 minutes in silence
+        wget -nv --timeout=30 --tries=3 -O "$SYSBOX_DEB" "$SYSBOX_DEB_URL" \
+            || { fail "Could not download Sysbox: $SYSBOX_DEB_URL (GitHub sends the file from release-assets.githubusercontent.com). Open outgoing port 443 to both, then run this again."; exit 1; }
         actual=$(sha256sum "$SYSBOX_DEB" | cut -d' ' -f1)
         [ "$actual" = "$SYSBOX_SHA" ] || { fail "Checksum mismatch!"; exit 1; }
     fi
@@ -2424,6 +2631,11 @@ CONFIG='{"runtimes":{"sysbox-runc":{"path":"/usr/bin/sysbox-runc"},"nvidia":{"pa
 if docker_version_ge 29 5; then
     CONFIG=$(echo "$CONFIG" | jq -c '.features["time-namespaces"] = false')
     ok "Docker >= 29.5: disabling time namespaces for sysbox."
+fi
+
+if data_root_should_hold_the_images; then
+    CONFIG=$(echo "$CONFIG" | jq -c '.features["containerd-snapshotter"] = false')
+    ok "Docker's images go to its own disk, not to the system disk."
 fi
 
 mkdir -p /etc/docker

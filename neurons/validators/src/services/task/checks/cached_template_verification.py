@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
 from core.config import settings
-from services.default_docker_image_digest_service import fetch_docker_hub_digest
+from services.default_docker_image_digest_service import fetch_image_digest
 from services.redis_service import CACHED_TEMPLATE_TARGET_TTL_SECONDS, is_same_switch_target
 
 from ..messages import CachedTemplateMessages as Msg
@@ -606,7 +606,7 @@ class CachedTemplateVerificationCheck:
             # answer it is unconfirmed (fails open like every other uncertainty in this check), unless
             # the executor's own record shows it tried the snapshot digest and failed.
             read_at = time.time()
-            live_digest = await fetch_docker_hub_digest(image_ref)
+            live_digest = await fetch_image_digest(image_ref)
             if not live_digest:
                 prefetch_state = await self._read_prefetch_state(ctx)
                 if not _pull_failed(prefetch_state, image_ref, backend_digest):
@@ -659,7 +659,7 @@ class CachedTemplateVerificationCheck:
             if pulled and pulled != backend_digest:
                 # The executor was told another digest than the one resolved above: resolve the tag again.
                 read_at = time.time()
-                live_digest = await fetch_docker_hub_digest(image_ref)
+                live_digest = await fetch_image_digest(image_ref)
                 if live_digest and live_digest != backend_digest:
                     snapshot_digest, backend_digest = snapshot_digest or backend_digest, live_digest
                     registry_read_at = read_at
