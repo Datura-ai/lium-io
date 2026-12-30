@@ -1616,8 +1616,9 @@ nvidia_driver_package() {
     # the open module would otherwise be switched to the closed one by the FIX command. Its PCI ids start at 2900, here
     # without any driver; by name lspci misses them, the lists of Ubuntu 22.04 and 24.04 are older than Blackwell.
     # Display classes only (0300, 0302): an older card's audio function can have an id above 2900
+    # A card on vfio-pci belongs to a virtual machine, this host's driver never runs it
     if grep -q "Open Kernel Module" "$(host_path /proc/driver/nvidia/version)" 2>/dev/null \
-        || awk 'FNR == 1 {gpu = 0} /^PCI_CLASS=30[02]/ {gpu = 1} gpu && /^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])/ {found = 1} END {exit !found}' \
+        || awk 'FNR == 1 {gpu = 0; vm = /^DRIVER=vfio-pci$/} /^PCI_CLASS=30[02]/ {gpu = !vm} gpu && /^PCI_ID=10DE:(29|2[A-F]|[3-9A-F])/ {found = 1} END {exit !found}' \
             "$(host_path /sys/bus/pci/devices)"/*/uevent 2>/dev/null; then
         echo nvidia-driver-580-server-open
     else

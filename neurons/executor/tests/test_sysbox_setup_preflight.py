@@ -509,8 +509,16 @@ def test_without_a_driver_the_pci_id_picks_the_module(tmp_path, pci_id, package)
     assert f"sudo apt-get install -y {package}" in out
 
 
-def test_the_audio_function_of_a_card_does_not_pick_the_open_module(tmp_path):
-    files = _gpu("1DB6") | {"sys/bus/pci/devices/0000:17:00.1/uevent": "PCI_CLASS=40300\nPCI_ID=10DE:2F80\n"}
+@pytest.mark.parametrize(
+    "other",
+    [
+        "PCI_CLASS=40300\nPCI_ID=10DE:2F80\n",   # audio function of an older card
+        "DRIVER=vfio-pci\nPCI_CLASS=30200\nPCI_ID=10DE:2901\n",   # B200 handed to a virtual machine
+    ],
+)
+def test_a_device_this_host_does_not_drive_does_not_pick_the_open_module(tmp_path, other):
+    # one is read before the V100 and one after it
+    files = _gpu("1DB6") | {f"sys/bus/pci/devices/0000:{slot}:00.0/uevent": other for slot in ("16", "18")}
     _, out, _ = run_check(tmp_path, "check_nvidia_driver", files=files, without=("nvidia-smi",))
     assert "sudo apt-get install -y nvidia-driver-580-server &&" in out
 
