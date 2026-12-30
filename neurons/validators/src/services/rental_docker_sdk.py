@@ -2921,11 +2921,12 @@ def _format_exec_result_failure(result: ContainerExecResult) -> str:
 
 def _state_snapshot(info: dict, state: dict) -> ContainerStateSnapshot:
     exit_code = state.get("ExitCode")
-    # DAH-7429: the keep-alive wrapper never ends by itself, its 0 is a stop's TERM: read it as the 143 an unwrapped pod
-    # leaves, or a pod stopped on the node reads as an image that exited (container_gone_cause)
+    # DAH-7429: the keep-alive wrapper never ends by itself, its 0 is a stop's TERM: read it as the 143 a Sysbox pod left
+    # before it was wrapped (container_gone_cause). Every other wrapped pod keeps the code Docker reports
     if (
         exit_code == 0
         and state.get("Status") in _CONTAINER_GONE_STATUSES
+        and (info.get("HostConfig") or {}).get("Runtime") == "sysbox-runc"
         and (info.get("Config") or {}).get("Entrypoint") == shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT)
     ):
         exit_code = 143

@@ -4965,8 +4965,10 @@ def _start_after_mount(
         "sh",
         "-c",
         f"i=0; until {in_image} || {_gocryptfs_mount_listed(plaintext_path, mounts_file)} "
-        # whole seconds: some images' sleep refuses 0.2
-        f"{limit}; do i=$((i + 1)); sleep 1; done; "
+        # whole seconds: some images' sleep refuses 0.2. No `sleep` in the image: a timed read of a pipe that stays silent,
+        # not a busy loop. shortcut: dash has no timed read and spins until the mount; no known image has dash and no `sleep`
+        f"{limit}; do i=$((i + 1)); sleep 1 || sh -c 'echo $$; kill -STOP $$' | "
+        "{ read p; read -t 1 x; kill -KILL $p; }; done 2>/dev/null; "
         # the working directory may be on the volume: enter it again, now mounted
         'cd "$PWD"; exec "$@"',
         "sh",

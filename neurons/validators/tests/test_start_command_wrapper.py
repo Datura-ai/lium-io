@@ -108,6 +108,31 @@ def test_a_command_on_the_encrypted_volume_starts_once_when_the_mount_comes_afte
     assert (code_file.read_text().strip(), ran.read_text(), proc.poll()) == ("0", "ran\n", None)
 
 
+def test_an_image_without_sleep_waits_quietly_for_its_encrypted_volume(tmp_path, monkeypatch, capfd):
+    # review lio#3081: the wait without a limit spun on one CPU core and logged `sleep: not found` until the mount came
+    bin_dir, volume, mounts, polls = (tmp_path / name for name in ("bin", "volume", "mounts", "polls"))
+    bin_dir.mkdir()
+    volume.mkdir()
+    mounts.write_text("")
+    (bin_dir / "sh").symlink_to(shutil.which("bash"))  # Alpine's sh has `read -t` as bash does, Debian's has not
+    (bin_dir / "rm").symlink_to(shutil.which("rm"))
+    (bin_dir / "awk").write_text(f'#!/bin/sh\necho >> {polls}\nexec {shutil.which("awk")} "$@"\n')
+    (bin_dir / "awk").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    command = ("sh", str(volume / "launch.sh"))
+    wait = _start_after_mount(str(volume), " ".join(command), str(mounts), bounded=False)
+    code_file, proc = _wrapper(tmp_path, *wait, *command)
+    time.sleep(2.5)
+    assert not code_file.exists()
+    assert 1 <= len(polls.read_text().splitlines()) <= 4
+    (tmp_path / "new").write_text(f"echo ran >> {tmp_path / 'ran'}; exit 7")
+    (tmp_path / "new").rename(volume / "launch.sh")
+    mounts.write_text(f"{_LIUM_CIPHER_MOUNT} {volume} fuse.gocryptfs rw 0 0\n")
+    assert _wait_for(lambda: code_file.exists() and code_file.read_text())
+    assert (code_file.read_text().strip(), (tmp_path / "ran").read_text(), proc.poll()) == ("7", "ran\n", None)
+    assert len(capfd.readouterr().err.splitlines()) <= 2
+
+
 def test_an_image_without_sleep_idles_after_its_command(tmp_path, monkeypatch, capfd):
     # review lio#2768: `while :; do sleep 86400; done` spun on one CPU core and logged `sleep: not found` for ever
     bin_dir = tmp_path / "bin"
@@ -155,21 +180,27 @@ def test_docker_stop_term_ends_the_command_and_the_wrapper_promptly(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("entrypoint", "status", "exit_code", "cause"),
+    ("entrypoint", "runtime", "status", "exit_code", "cause"),
     [
-        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "exited", 0, "signaled"),
-        (["/start.sh"], "exited", 143, "signaled"),
-        (["/start.sh"], "exited", 0, "exited"),
-        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "created", 0, "exited"),  # never started: no stop
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "sysbox-runc", "exited", 0, "signaled"),
+        (["/start.sh"], "sysbox-runc", "exited", 143, "signaled"),
+        (["/start.sh"], "sysbox-runc", "exited", 0, "exited"),
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "sysbox-runc", "created", 0, "exited"),  # never started: no stop
+        # wrapped before this change too: the same snapshot as before it
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "runc", "exited", 0, "exited"),
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "runc", "removing", 0, "removed"),
     ],
-    ids=["stop_wrapped", "stop_unwrapped", "own_exit", "never_started"],
+    ids=["stop_wrapped", "stop_unwrapped", "own_exit", "never_started", "runc_stop", "runc_removing"],
 )
 @pytest.mark.asyncio
-async def test_a_stop_has_the_same_cause_with_and_without_the_wrapper(entrypoint, status, exit_code, cause):
-    # review lio#3081: `docker stop` leaves 0 on a wrapped pod (test above), which read as the image's own exit
+async def test_a_stop_has_the_same_cause_as_before_sysbox_pods_were_wrapped(
+    entrypoint, runtime, status, exit_code, cause
+):
+    # review lio#3081: `docker stop` leaves 0 on a wrapped pod (test above), a Sysbox pod left 143 until now
     api_client = Mock()
     api_client.inspect_container.return_value = {
         "Config": {"Entrypoint": entrypoint},
+        "HostConfig": {"Runtime": runtime},
         "State": {"Status": status, "Running": False, "ExitCode": exit_code},
     }
     state = await RentalDockerSdkClient(api_client).inspect_container_state(container_name="pod")
