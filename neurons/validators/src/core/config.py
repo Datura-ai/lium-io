@@ -1125,6 +1125,15 @@ class Settings(BaseSettings):
             "376 GiB host used 14 GiB outside the rental's cgroup, more than the former 3 %)."
         ),
     )
+    RENTAL_HOST_RAM_RESERVE_MAX_GB: int = Field(
+        env="RENTAL_HOST_RAM_RESERVE_MAX_GB",
+        default=128,
+        ge=0,
+        description=(
+            "The most RAM kept back, see RENTAL_HOST_RAM_RESERVE_GB, as the backend: hosts above 1,280 GiB use "
+            "53 GiB outside the rental's cgroup at the median, 10 % of their RAM is 136 to 401 GiB."
+        ),
+    )
     RENTAL_LOG_MAX_SIZE: str = Field(
         env="RENTAL_LOG_MAX_SIZE",
         default="100m",
