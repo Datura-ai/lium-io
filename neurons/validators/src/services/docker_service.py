@@ -220,6 +220,7 @@ from services.loopback_plugin_setup import (
 from services.nvidia_devices import (
     COUNTED_HOST_GPU_LIST_CMD,
     build_gpu_docker_config_for_executor,
+    has_lowest_uuid_gpu_of_server,
     is_missing_gpu_link_error,
     link_gpus,
     parse_complete_counted_gpu_list,
@@ -5264,6 +5265,20 @@ _RUN_JUPYTER_PATHS = (
     Path("/app/executor_setup/run_jupyter.sh"),
     Path(__file__).resolve().parents[3] / "executor" / "run_jupyter.sh",
 )
+
+
+# built by the Dockerfile from assets/nvenc_own_gpus.c
+_NVENC_LIBRARY_PATH = Path("/app/executor_setup/liblium-nvenc.so")
+# a library the pod cannot load (other CPU, no glibc) would make every program print an error or crash, so it is tried
+# first: it has to end well and print nothing
+_INSTALL_NVENC_LIBRARY = """
+lib=/usr/local/lib/liblium-nvenc.so
+mkdir -p /usr/local/lib && cat > $lib.$$ && chmod 644 $lib.$$ || exit 1
+if ! said=$(LD_PRELOAD=$lib.$$ /bin/true 2>&1) || [ -n "$said" ]; then rm -f $lib.$$; exit 1; fi
+mv -f $lib.$$ $lib
+# locked where the pod has flock: a retry may overlap the first install
+{ flock 9 2>/dev/null; grep -qsxF $lib /etc/ld.so.preload || printf '\\n%s\\n' $lib >&9; } 9>>/etc/ld.so.preload
+"""
 
 
 def _jupyter_url(address: str, port: int, token: str) -> str:
@@ -10435,6 +10450,40 @@ class DockerService:
                 )
             )
 
+    async def install_nvenc_library_with_rental_docker(
+        self,
+        docker_client: RentalDockerSdkClient,
+        ssh_client: asyncssh.SSHClientConnection,
+        *,
+        gpu_uuids: list[str],
+        container_name: str,
+        log_extra: dict,
+    ) -> None:
+        """Lets NVENC and NVDEC work in a pod without the server's lowest-UUID GPU (assets/nvenc_own_gpus.c).
+
+        A pod that has that GPU works without the library. Best effort."""
+        try:
+            if await has_lowest_uuid_gpu_of_server(ssh_client, gpu_uuids):
+                return
+            await exec_logged_rental_docker_sdk_operation(
+                docker_client=docker_client,
+                operation="exec_install_nvenc_library",
+                exec_spec=ContainerExecSpec(
+                    container_name=container_name,
+                    argv=("sh", "-c", _INSTALL_NVENC_LIBRARY),
+                    stdin=_NVENC_LIBRARY_PATH.read_bytes(),
+                    idempotent=True,
+                ),
+                log_extra=log_extra,
+            )
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Failed to install the NVENC library",
+                    extra=get_extra_info({**log_extra, "container_name": container_name, "error": str(exc)}),
+                )
+            )
+
     async def install_open_ssh_server_and_start_ssh_service_with_rental_docker(
         self,
         docker_client: RentalDockerSdkClient,
@@ -13330,6 +13379,7 @@ class DockerService:
         removes_every_filler = payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL and not beside_fillers
         warnings = []
         vulkan_icd: asyncio.Task | None = None
+        nvenc_library: asyncio.Task | None = None
         local_volume = payload.local_volume
         external_volume_info = payload.external_volume_info
 
@@ -15564,6 +15614,17 @@ class DockerService:
                     # a bootstrap that failed without a kill goes on (inherited soft failure); the final
                     # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
+                    # also a rental of the whole executor: the lowest UUID can be another executor's card on the server
+                    if payload.gpu_uuids and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL:
+                        nvenc_library = asyncio.create_task(
+                            self.install_nvenc_library_with_rental_docker(
+                                docker_client,
+                                ssh_client,
+                                gpu_uuids=payload.gpu_uuids,
+                                container_name=container_name,
+                                log_extra=default_extra,
+                            )
+                        )
                     current_step = "ssh_bootstrap"
                     if gets_no_key_and_no_sshd_of_ours:
                         pass
@@ -15709,6 +15770,8 @@ class DockerService:
                         # before the running check: a Vulkan app started right after readiness must see the GPU,
                         # and a container that stopped during the registration must not be reported created
                         await vulkan_icd
+                    if nvenc_library is not None:
+                        await nvenc_library
 
                     # A kill after the last bootstrap exec leaves nothing failed: with no Jupyter run by
                     # the validator, no environment and ships_sshd, no exec runs after the key step. Read
@@ -15759,6 +15822,8 @@ class DockerService:
                 except Exception as post_run_exc:
                     if vulkan_icd is not None:
                         await vulkan_icd  # best effort, never raises: let its exec end before cleanup removes the pod
+                    if nvenc_library is not None:
+                        await nvenc_library  # the same
                     exit_log_tail = await _exit_log_tail(
                         post_run_exc,
                         docker_client,
