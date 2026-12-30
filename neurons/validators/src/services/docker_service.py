@@ -12664,9 +12664,6 @@ class DockerService:
                     ),
                     exc_info=True,
                 )
-                # asyncssh reports output it cannot decode this way: the build did run
-                if isinstance(exc, asyncssh.ProtocolError) and "codec can't decode" in str(exc):
-                    return CustomBuildOutcome(False, "docker_build", "the build printed output that is not valid UTF-8")
                 # a TCP reset arrives as the socket's own error
                 if isinstance(exc, asyncssh.ConnectionLost | asyncssh.ProtocolError | ConnectionError):
                     return CustomBuildOutcome(False, "build_ssh_lost", CUSTOM_BUILD_SSH_LOST_REASON)

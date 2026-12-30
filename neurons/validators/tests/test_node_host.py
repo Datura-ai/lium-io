@@ -7,6 +7,7 @@ import threading
 import time
 
 import aiohttp
+import asyncssh
 import pytest
 from aiohttp import web
 
@@ -787,3 +788,49 @@ async def test_a_lookup_waiting_for_its_miners_slot_sleeps_until_one_is_given_ba
         await asyncio.gather(*stalled, return_exceptions=True)
     finally:
         release.set()
+
+
+class _OpenServer(asyncssh.SSHServer):
+    def begin_auth(self, username):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_command_output_is_decoded_leniently_and_bounded(monkeypatch):
+    monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT_BYTES", 5_000_000)
+
+    async def handle(process):
+        try:
+            if process.command == "flood":
+                while True:
+                    process.stdout.write(b"x" * 65536)
+                    await process.stdout.drain()
+            process.stdout.write(b"caf\xe9\n" if process.command == "latin-1" else b"fine\n")
+            process.exit(0)
+        except (asyncssh.Error, OSError):
+            pass  # the client ended the flood
+
+    server = await asyncssh.listen(
+        "127.0.0.1",
+        0,
+        server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        server_factory=_OpenServer,
+        process_factory=handle,
+        encoding=None,
+    )
+    port = server.sockets[0].getsockname()[1]
+    _public_only_at(monkeypatch, port)
+    try:
+        async with (
+            asyncio.timeout(20),
+            node_host.node_ssh_connect("127.0.0.1", port, known_hosts=None, username="root") as ssh,
+        ):
+            latin = await ssh.run("latin-1")
+            flood = await ssh.run("flood")
+            fine = await ssh.run("fine", check=True)
+    finally:
+        server.close()
+
+    assert (latin.exit_status, latin.stdout) == (0, "caf\ufffd\n")
+    assert flood.exit_status is None and 0 < len(flood.stdout) <= 5_000_000
+    assert fine.stdout == "fine\n"

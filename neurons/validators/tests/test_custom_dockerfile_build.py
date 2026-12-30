@@ -713,10 +713,6 @@ async def test_A6b_a_lost_node_connection_mid_build_says_so(svc, monkeypatch):
     [
         (OSError("exec failed"), (False, "build_exec", "build command could not be run on the executor")),
         (
-            asyncssh.ProtocolError("'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"),
-            (False, "docker_build", "the build printed output that is not valid UTF-8"),
-        ),
-        (
             asyncssh.ProtocolError("Channel not open"),
             (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry"),
         ),
@@ -725,7 +721,7 @@ async def test_A6b_a_lost_node_connection_mid_build_says_so(svc, monkeypatch):
             (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry"),
         ),
     ],
-    ids=["never_started", "ran_with_undecodable_output", "connection_broke", "tcp_reset"],
+    ids=["never_started", "connection_broke", "tcp_reset"],
 )
 @pytest.mark.asyncio
 async def test_A6c_only_a_build_that_never_ran_is_not_the_dockerfile(svc, monkeypatch, error, expected):

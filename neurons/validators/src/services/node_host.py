@@ -473,6 +473,35 @@ def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.Clie
     )
 
 
+MAX_COMMAND_OUTPUT_BYTES = 32 * 1024 * 1024  # of one command, stdout and stderr together; our commands print far less
+
+
+async def _run_bounded(connection, *args, check: bool = False, timeout: float | None = None, **kwargs):
+    """``SSHClientConnection.run`` that ends a command printing more than MAX_COMMAND_OUTPUT_BYTES: the result has what
+    came until then and no exit status."""
+    process = await connection.create_process(*args, **kwargs)
+    # what came before this line is small: a process stops reading at asyncssh's buffer limit until it is waited for
+    received, deliver = 0, process.data_received
+
+    def data_received(data, datatype) -> None:
+        nonlocal received
+        received += len(data)
+        if received <= MAX_COMMAND_OUTPUT_BYTES:
+            deliver(data, datatype)
+        elif not process.channel.is_closing():
+            logger.warning(_m("Command output over the limit, ended", extra=get_extra_info({"limit": MAX_COMMAND_OUTPUT_BYTES})))
+            process.channel.abort()
+
+    process.data_received = data_received
+    return await process.wait(check, timeout)
+
+
+def _bounded(connection):
+    if isinstance(connection, asyncssh.SSHClientConnection):  # not a test's stand-in
+        connection.run = functools.partial(_run_bounded, connection)
+    return connection
+
+
 class node_ssh_connect:
     """``asyncssh.connect`` to a node's address, dialled only at an address checked to be public (``public_host_sock``;
     known_hosts is still matched against ``host``). Used like ``asyncssh.connect``: awaited for a connection, or as
@@ -484,17 +513,19 @@ class node_ssh_connect:
 
     async def _open(self):
         pinned = await public_host_sock(self._host, self._port, self._kwargs.get("connect_timeout"))
-        return asyncssh.connect(host=self._host, port=self._port, **pinned, **self._kwargs)
+        # with asyncssh's default ("strict") one byte that is not UTF-8 closes the whole connection
+        kwargs = {"errors": "replace", **self._kwargs}
+        return asyncssh.connect(host=self._host, port=self._port, **pinned, **kwargs)
 
     def __await__(self):
         async def connected() -> asyncssh.SSHClientConnection:
-            return await (await self._open())
+            return _bounded(await (await self._open()))
 
         return connected().__await__()
 
     async def __aenter__(self) -> asyncssh.SSHClientConnection:
         self._connect = await self._open()
-        return await self._connect.__aenter__()
+        return _bounded(await self._connect.__aenter__())
 
     async def __aexit__(self, *exc_info):
         return await self._connect.__aexit__(*exc_info)
