@@ -23,6 +23,7 @@ from storage.models import (
     StorageAction,
     StorageEngine,
     StorageOperationSpec,
+    WorkspaceMode,
 )
 from storage.reporting import ERRORS_SUMMARY, VANISHED_FILE, StorageEventReporter
 from storage.safe_path import NOT_A_DIRECTORY_EXIT, SYMLINK_EXIT, safe_enter_command
@@ -58,6 +59,8 @@ RESTIC_HELPER_OOM_SCORE_ADJ = "1000"
 RESTIC_HELPER_GOGC = "50"
 RESTIC_RESTORE_CONNECTIONS = 16
 SIGKILL_EXIT = 137
+# restic alone retries unreachable storage for 15 minutes; a pod that is gone does not wait for that
+SAVED_SNAPSHOT_LOOKUP_SECONDS = 60
 HELPER_LABEL = "lium.backup-helper"
 # Set on helpers whose entrypoint is storage_runner.py: they report for themselves and outlive the executor.
 WRAPPER_LABEL = "lium.storage-wrapper"
@@ -334,6 +337,7 @@ class ResticStorageRunner:
         )
         self._environment = self._build_environment()
         self._snapshot_empty = False
+        self._deferred_pod_error: ResticOperationError | None = None
         self._last_error_text = ""
         self._restore_errors: list[tuple[str, str]] = []  # (item, message without the item)
 
@@ -451,14 +455,16 @@ class ResticStorageRunner:
         # runs in the helper, on the default bridge: the executor's compose-network DNS is not involved
         return self._supervised_run(self._restic_command(restic_arguments))
 
-    def _supervised_run(self, command: list[str]) -> subprocess.CompletedProcess[str]:
+    def _supervised_run(self, command: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
         # restic retries S3 for ~15 min on its own; heartbeat meanwhile so the backend does not mark the run stale.
         # shortcut: on cancellation the read-only restic child is left to exit by itself; use Popen if that matters.
         results: queue.Queue[subprocess.CompletedProcess[str] | BaseException] = queue.Queue()
 
         def run() -> None:
             try:
-                results.put(subprocess.run(command, env=self._environment, capture_output=True, text=True))
+                results.put(
+                    subprocess.run(command, env=self._environment, capture_output=True, text=True, timeout=timeout)
+                )
             except BaseException as error:  # noqa: BLE001 - re-raised in the caller's thread
                 results.put(error)
 
@@ -495,6 +501,25 @@ class ResticStorageRunner:
     def _raise_if_cancellation_requested(self) -> None:
         if self._events.cancellation_requested:
             raise StorageOperationCancelled("storage operation cancellation requested")
+        self._raise_if_pod_gone()
+
+    def _raise_if_pod_gone(self, process: subprocess.Popen[str] | None = None) -> None:
+        """restic would go on for 15 minutes and more in the network of a pod that is gone"""
+        if self._deferred_pod_error or not isinstance(self._workspace, NamespaceWorkspace):
+            return
+        if process is not None and process.poll() is not None:
+            return
+        try:
+            cgroup = Path("/proc", str(self._workspace.pid), "cgroup").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            cgroup = ""
+        if self._workspace.container_id not in cgroup:  # the PID can belong to another process by now
+            if process is None or process.poll() is None:
+                error = ResticOperationError("the pod stopped or was removed before the operation finished")
+                if process is None or self._operation.action is not StorageAction.BACKUP:
+                    raise error
+                self._deferred_pod_error = error
+                self._terminate_process(process)
 
     def _log_transient_repository_failure(
         self,
@@ -550,18 +575,18 @@ class ResticStorageRunner:
     def _backup(self) -> ResticResult:
         if self._operation.engine is not StorageEngine.RESTIC:
             raise ResticOperationError("new backups require the restic engine")
+        outside_volume = self._operation.workspace.mode is WorkspaceMode.CONTAINER
         command = [
             "backup",
             "--json",
             "--host",
-            f"lium-pod-{self._operation.pod_id}",
-            # encrypted pods back up /proc/<pid>/root/..., a path that changes on every container restart;
-            # restic's default host+paths parent match then misses and rescans every file
-            "--group-by",
-            "host",
+            # a plain volume is /workspace in its helper: a pod's own /workspace must not get its snapshot as parent
+            f"lium-pod-{self._operation.pod_id}{'-container' if outside_volume else ''}",
             "--tag",
             f"lium-operation:{self._operation.operation_id}",
             *(f"--exclude={pattern}" for pattern in self._operation.workspace.exclude_patterns),
+            # DAH-8883: "/" is the container's own disk, without /proc, the volume and other mounts
+            *(["--one-file-system"] if outside_volume else []),
             ".",
         ]
         # DAH-2002/DAH-4693: a missing, empty or fully excluded path is a no-op, not a failed run
@@ -577,8 +602,15 @@ class ResticStorageRunner:
                     raise
                 renewals += 1
                 # restic resumes from the blobs its repository already indexed
-                self._renew_credentials()
+                if not self._renew_credentials():
+                    raise ResticOperationError("storage credentials expired and could not be renewed")
+                self._events.diagnostic("storage credentials expired; renewed them, restarting the backup")
                 continue
+            if self._deferred_pod_error and not _snapshot_id(summary):
+                summary = self._saved_snapshot()
+                if summary is None:
+                    self._events.rerun()  # restic's own shutdown error must not hide the reason
+                    raise self._deferred_pod_error
             if (
                 exit_code not in (0, 3, SIGKILL_EXIT)
                 and not _snapshot_id(summary)
@@ -596,7 +628,7 @@ class ResticStorageRunner:
             return nothing
         if exit_code == 0 and snapshot_id:
             return ResticResult("COMPLETED", OperationResultQuality.FULL, snapshot_id, exit_code)
-        if exit_code == 3 and snapshot_id:
+        if (exit_code == 3 or self._deferred_pod_error) and snapshot_id:
             return ResticResult("COMPLETED", OperationResultQuality.PARTIAL, snapshot_id, exit_code)
         if exit_code == SIGKILL_EXIT:
             raise ResticOperationError(self._killed_helper_message("backup"))
@@ -609,16 +641,44 @@ class ResticStorageRunner:
             + (" without a snapshot ID" if not snapshot_id else "")
         )
 
-    def _renew_credentials(self) -> None:
+    def _saved_snapshot(self) -> Mapping[str, object] | None:
+        """restic saves the snapshot before it prints the summary: one stopped in between is found by its tag"""
+        snapshots = self._snapshots_of_this_run()
+        # an expired session is not told from a slow repository: restic retries it and names no reason in time
+        if snapshots is None and self._operation.repository.session_token and self._renew_credentials():
+            snapshots = self._snapshots_of_this_run()
+        if not snapshots:
+            return None
+        saved = snapshots[-1]
+        summary = {**(saved.get("summary") or {}), "message_type": "summary", "snapshot_id": saved["id"]}
+        self._events.restic_event(summary)  # the backend gets the file and byte counts too
+        return summary
+
+    def _snapshots_of_this_run(self) -> list[dict] | None:
+        """None: the repository gave no list"""
+        tag = f"lium-operation:{self._operation.operation_id}"
+        command = self._restic_command(["snapshots", "--json", "--tag", tag])
+        try:
+            printed = self._supervised_run(command, timeout=SAVED_SNAPSHOT_LOOKUP_SECONDS).stdout
+        except subprocess.TimeoutExpired as late:
+            printed = late.stdout
+        # a printed list counts however restic ended: removing its lock afterwards can fail or hang
+        try:
+            snapshots = json.loads(printed or "")
+        except ValueError:
+            return None
+        return snapshots if isinstance(snapshots, list) else None
+
+    def _renew_credentials(self) -> bool:
         reporter = self._events.reporter
         credentials = reporter.renew_credentials() if reporter else None
         if not credentials:
-            raise ResticOperationError("storage credentials expired and could not be renewed")
+            return False
         self._operation = replace(
             self._operation, repository=replace(self._operation.repository, **credentials)
         )
         self._environment = self._build_environment()
-        self._events.diagnostic("storage credentials expired; renewed them, restarting the backup")
+        return True
 
     def _restore(self) -> ResticResult:
         if self._operation.engine is StorageEngine.TAR_AWS_CLI:
@@ -768,9 +828,9 @@ class ResticStorageRunner:
                     self._restore_errors.append((item if isinstance(item, str) and item else text, text))
                 self._events.restic_event(payload)
                 self._events.heartbeat_if_due()
-                self._cancel_if_requested(process)
                 if payload.get("message_type") == "summary":
                     summary = payload
+                self._cancel_if_requested(process)
 
             exit_code = process.wait()
             # a child killed by a signal (inside the helper restic is a direct child): the shell's 128+N form
@@ -787,16 +847,19 @@ class ResticStorageRunner:
 
     def _raise_if_credentials_expired(self, error_text: str) -> None:
         # restic 0.19 retries an expired session for 15 minutes before failing; stop it now
-        if self._operation.repository.session_token and _credentials_expired(error_text):
+        if not self._deferred_pod_error and self._operation.repository.session_token and _credentials_expired(error_text):
             raise CredentialsExpired("storage credentials expired")
 
     def _cancel_if_requested(self, process: subprocess.Popen[str]) -> None:
         if not self._events.cancellation_requested:
+            self._raise_if_pod_gone(process)  # the caller stops restic
             return
         self._terminate_process(process)
         raise StorageOperationCancelled("storage operation cancellation requested")
 
     def _terminate_process(self, process: subprocess.Popen[str]) -> None:
+        if process.returncode is not None:
+            return
         try:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait(timeout=10)
@@ -930,6 +993,7 @@ class ResticStorageRunner:
             "-c",
             RENTAL_EXEC_SOURCE,
             str(self._workspace.pid),
+            self._workspace.container_id,
             cwd,
             cwd if working_directory else "",  # the missing/empty check runs inside the rental, after joining
             self._restic_binary,
@@ -948,9 +1012,9 @@ class ResticStorageRunner:
         """
         workspace = self._workspace
         if isinstance(workspace, DockerUserNamespaceWorkspace):
-            # same privileges as the encrypted helper: nsenter needs the host PID namespace
-            access = ["--pid", "host", "--privileged", "--security-opt", "label=disable"]
-            arguments = ["--workspace", str(workspace.path), "--namespace-pid", str(workspace.pid)]
+            access = [*workspace.access]
+            arguments = ["--workspace", str(workspace.path), "--namespace-pid", str(workspace.pid),
+                         "--container-id", workspace.container_id]
         elif isinstance(workspace, DockerVolumeWorkspace):
             volume_mode = "ro" if workspace.read_only else "rw"
             # mount rights only to cover /proc and the spec for restic (DAH-7914); far less than the encrypted helper's
@@ -960,7 +1024,7 @@ class ResticStorageRunner:
             ]
             arguments = ["--workspace", str(workspace.path)]
         else:
-            raise ResticOperationError("the storage helper needs a docker volume or encrypted workspace")
+            raise ResticOperationError("the storage helper needs a docker volume or a running pod")
         # read before the helper exists: a runner file that cannot be read leaves no container behind
         runner_files = _runner_archive(Path(runner))
         self._remove_stopped_helpers()
