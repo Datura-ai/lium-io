@@ -1765,12 +1765,13 @@ class NotEnteredPodSSHClient(DummySSHClient):
     """Docker lists the pod as running, but the runtime could not enter it for the keys read."""
 
     main_process_exited = True
+    refusal = "OCI runtime exec failed: process_linux.go:119: executing setns process caused: exit status 1"
 
     async def run(self, command: str):
         result = await super().run(command)
         if "authorized_keys" in command:
             result.exit_status = 126
-            result.stdout = "OCI runtime exec failed: process_linux.go:119: executing setns process caused: exit status 1"
+            result.stdout = self.refusal
         elif "/proc/$p/task/" in command:
             result.exit_status = 0 if self.main_process_exited else 1
         elif "{{json .State}}" in command and self.pod_running:
@@ -1805,6 +1806,17 @@ async def test_a_pod_whose_main_process_exited_is_never_reported_running(
 
     assert result.passed is not unmounted, result.event
     assert _pod_states(result)["pod-1"] == state
+
+
+@pytest.mark.asyncio
+async def test_sysbox_words_for_an_exited_main_process_are_read_as_exited_and_as_no_keys():
+    ssh = NotEnteredPodSSHClient(pod_running=True)
+    ssh.refusal = "OCI runtime exec failed: exec failed: cannot exec a container that has stopped"
+
+    read = await rented_machine_module._check_pod_running_and_read_authorized_keys(ssh, "pod_1")
+
+    assert read.main_process_exited is True
+    assert read.authorized_keys is None
 
 
 @pytest.mark.asyncio

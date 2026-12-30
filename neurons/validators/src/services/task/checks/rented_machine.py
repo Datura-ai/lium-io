@@ -1763,8 +1763,9 @@ def _rental_ended(rental_active) -> bool:
 
 
 _DOCKER_DAEMON_ERROR = "Error response from daemon"
-# the container runtime could not enter the container's main process; Docker prints it on stdout
-_EXEC_NOT_ENTERED = "executing setns process"
+# the container runtime could not run the command in the container; Docker prints it on stdout. The rest of the text
+# differs per runtime (runc: `executing setns process`, sysbox-runc: `cannot exec a container that has stopped`)
+_EXEC_NOT_ENTERED = "OCI runtime exec failed"
 
 
 class PodRunningAndAuthorizedKeys(NamedTuple):
