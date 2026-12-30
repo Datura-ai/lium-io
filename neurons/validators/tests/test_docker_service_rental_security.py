@@ -1525,15 +1525,16 @@ async def test_an_emptied_workspace_is_filled_from_the_image_before_the_volume_f
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error, container_id, emptied",
+    "error, container_id, other_create, emptied",
     [
-        ("failed to populate volume: write /big/f4: no space left on device", None, True),
-        ("no space left on device", "created-id", False),
-        ("server error", None, False),
+        ("failed to populate volume: write /big/f4: no space left on device", None, False, True),
+        ("no space left on device", None, True, False),  # the files can be the other create's
+        ("no space left on device", "created-id", False, False),
+        ("server error", None, False, False),
     ],
 )
 async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_that_were_empty(
-    docker_service, executor_info, keypair, monkeypatch, error, container_id, emptied
+    docker_service, executor_info, keypair, monkeypatch, error, container_id, other_create, emptied
 ):
     class Helper(RecordingSSHClient):
         async def run(self, command, *args, **kwargs):
@@ -1551,6 +1552,8 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
         side_effect=[UncoveredImageVolumes(["/big", "/kept"]), failed]
     )
 
+    monkeypatch.setattr(docker_service_module.inflight_creates, "is_only_create", lambda *_: not other_create)
+
     result = await docker_service.create_container(
         payload=_base_create_payload(), executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
     )
@@ -1558,6 +1561,7 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
     assert isinstance(result, FailedContainerRequest)
     commands = [command for command in ssh_client.commands if command.endswith("-mindepth 1 -delete")]
     assert len(commands) == emptied
+    assert all(" ps -q --filter volume=" in command.split(" run --rm ")[0] for command in commands)
     assert all("find .lium-image-volumes/%2Fbig -mindepth" in command for command in commands)
 
 
@@ -1569,6 +1573,7 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
         (["%2Fd/a/b/", "../mine"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
         # an empty directory of the renter's own is theirs
         (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
+        (["%2Fd/a/b/", "mine-empty/"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "mine-empty"]),
         ([], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
     ],
 )

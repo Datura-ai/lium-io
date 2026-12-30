@@ -5314,8 +5314,8 @@ def _image_volume_folders_script(folders: dict[str, str]) -> str:
             )
     names = " ".join(shlex.quote(folder) for folder in folders.values())
     lines += [
-        # rmdir takes only empty ones
-        '[ "$(ls -A)" != .lium-image-volumes ] || rmdir .lium-image-volumes/* .lium-image-volumes 2>/dev/null',
+        # rmdir takes only empty ones; by name, an empty folder of the renter's own beside them stays
+        f'[ "$(ls -A)" != .lium-image-volumes ] || rmdir {names} .lium-image-volumes 2>/dev/null',
         '[ -n "$(ls -A)" ] || { echo workspace-empty; exit 0; }',
         "fi",
         f"mkdir -p {names} || exit 1",
@@ -5835,6 +5835,7 @@ class DockerService:
                     empty_folders
                     and created_container_id(exc) is None
                     and "no space left on device" in str(exc).lower()
+                    and (pod_id is None or inflight_creates.is_only_create(pod_id))
                 ):
                     # Docker copies an image's files only into an empty folder: half a copy would stay half for good
                     await self._empty_image_volume_folders(ssh_client, local_volume, empty_folders, default_extra)
@@ -6090,10 +6091,12 @@ class DockerService:
     async def _empty_image_volume_folders(
         self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, folders: list[str], default_extra: dict
     ) -> None:
-        """Takes a cut-off copy out of folders that were empty before the create; the folders stay."""
+        """Takes a cut-off copy out of folders that were empty before the create; the folders stay. Nothing is taken
+        when a container runs on the volume: another create for the pod has started it, and the files can be the renter's."""
         volume = shlex.quote(local_volume)
         emptied = await ssh_client.run(
             f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+            f"running=$(timeout 60 /usr/bin/docker ps -q --filter volume={volume}) && [ -z \"$running\" ] || exit 4; "
             f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
             f"find {' '.join(shlex.quote(folder) for folder in folders)} -mindepth 1 -delete",
             check=False,
