@@ -476,29 +476,33 @@ def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.Clie
 MAX_COMMAND_OUTPUT_BYTES = 32 * 1024 * 1024  # of one command, stdout and stderr together; our commands print far less
 
 
-async def _run_bounded(connection, *args, check: bool = False, timeout: float | None = None, **kwargs):
-    """``SSHClientConnection.run`` that ends a command printing more than MAX_COMMAND_OUTPUT_BYTES: the result has what
-    came until then and no exit status."""
-    process = await connection.create_process(*args, **kwargs)
-    # what came before this line is small: a process stops reading at asyncssh's buffer limit until it is waited for
-    received, deliver = 0, process.data_received
+class _BoundedProcess(asyncssh.SSHClientProcess):
+    """Ends a command printing more than MAX_COMMAND_OUTPUT_BYTES: what came until then, and no exit status."""
 
-    def data_received(data, datatype) -> None:
-        nonlocal received
-        received += len(data)
-        if received <= MAX_COMMAND_OUTPUT_BYTES:
-            deliver(data, datatype)
-        elif not process.channel.is_closing():
+    received = 0
+    output_limit_exceeded = False
+
+    def data_received(self, data, datatype) -> None:
+        self.received += len(data)
+        if self.received <= MAX_COMMAND_OUTPUT_BYTES:
+            super().data_received(data, datatype)
+        elif not self.output_limit_exceeded:
+            self.output_limit_exceeded = True
             logger.warning(_m("Command output over the limit, ended", extra=get_extra_info({"limit": MAX_COMMAND_OUTPUT_BYTES})))
-            process.channel.abort()
-
-    process.data_received = data_received
-    return await process.wait(check, timeout)
+            self.channel.abort()
 
 
 def _bounded(connection):
     if isinstance(connection, asyncssh.SSHClientConnection):  # not a test's stand-in
-        connection.run = functools.partial(_run_bounded, connection)
+        create_session = connection.create_session
+
+        # run() and create_process() both open their session here
+        def bounded_session(session_factory, *args, **kwargs):
+            if session_factory is asyncssh.SSHClientProcess:
+                session_factory = _BoundedProcess
+            return create_session(session_factory, *args, **kwargs)
+
+        connection.create_session = bounded_session
     return connection
 
 

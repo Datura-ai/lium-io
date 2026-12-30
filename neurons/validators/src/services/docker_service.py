@@ -7319,6 +7319,11 @@ class DockerService:
             error += line.strip() + "\n"
             await self.stream_log(line.strip(), "error", log_tag)
 
+        if getattr(process, "output_limit_exceeded", False) is True:  # cut short, not a success
+            detail = "Command output over the limit"
+            await self.stream_log(detail, "error", log_tag)
+            return False, error + detail
+
         if check_exit_status:
             # Both streams are at EOF; the exit status arrives with the
             # channel close, so wait for it before reading.

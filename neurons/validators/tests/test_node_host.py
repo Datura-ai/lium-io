@@ -797,6 +797,8 @@ class _OpenServer(asyncssh.SSHServer):
 
 @pytest.mark.asyncio
 async def test_command_output_is_decoded_leniently_and_bounded(monkeypatch):
+    from services.docker_service import DockerService
+
     monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT_BYTES", 5_000_000)
 
     async def handle(process):
@@ -827,10 +829,14 @@ async def test_command_output_is_decoded_leniently_and_bounded(monkeypatch):
         ):
             latin = await ssh.run("latin-1")
             flood = await ssh.run("flood")
+            streamed = await DockerService(None, None, None).execute_and_stream_logs(
+                ssh, "flood", "build", "Building", raise_exception=False
+            )
             fine = await ssh.run("fine", check=True)
     finally:
         server.close()
 
     assert (latin.exit_status, latin.stdout) == (0, "caf\ufffd\n")
     assert flood.exit_status is None and 0 < len(flood.stdout) <= 5_000_000
+    assert streamed == (False, "Command output over the limit")
     assert fine.stdout == "fine\n"
