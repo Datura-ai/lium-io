@@ -1,13 +1,13 @@
 import asyncio
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fakeredis.aioredis import FakeRedis
 
-from core.validator import LIVE_CYCLE_IDS_KEY, MINER_SCORES_KEY, Validator
+from core.validator import LIVE_CYCLE_IDS_KEY, MINER_SCORES_KEY, STALLED_CHAIN_ROUND_SECONDS, Validator
 from services.redis_service import RedisService
 from tests.test_incentive_flow import _run_sync_with_jobs
 
@@ -111,6 +111,55 @@ async def test_restart_waits_only_until_the_next_job_block(validator_with_mocks,
     assert await redis_service.get(validator.completed_job_block_key) == b"225"
     assert json.loads(await redis_service.get(LIVE_CYCLE_IDS_KEY)) == validator.live_cycle_ids
     assert json.loads(await redis_service.get(MINER_SCORES_KEY)) == validator.miner_scores
+
+
+@pytest.mark.asyncio
+async def test_rounds_go_on_by_wall_clock_while_the_chain_stands_still(
+    validator_with_mocks, create_neuron_info, mock_settings
+):
+    validator = validator_with_mocks
+    mock_settings.BLOCKS_FOR_JOB = 75
+    validator.subtensor_client.get_current_block.return_value = 243
+    validator.redis_service.hgetall.return_value = {}
+    validator.an_operator_asked_for_a_cycle_now = AsyncMock(return_value=False)
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    await _run_sync_with_jobs(validator, [miner], {})
+    await _run_sync_with_jobs(validator, [miner], {})
+    assert validator.completed_cycles_since_start == 1  # same block, 20 minutes not over
+
+    validator.last_round_started_at -= STALLED_CHAIN_ROUND_SECONDS
+    await _run_sync_with_jobs(validator, [miner], {})
+    await _run_sync_with_jobs(validator, [miner], {})
+
+    assert validator.completed_cycles_since_start == 2
+    assert len(set(validator.live_cycle_ids)) == 2
+
+    # the chain moves again: the next round is due by blocks
+    validator.subtensor_client.get_current_block.return_value = 243 + 75
+    await _run_sync_with_jobs(validator, [miner], {})
+    assert validator.completed_cycles_since_start == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("block_age_minutes", "rounds"), [(5, 0), (30, 1)])
+async def test_restart_on_a_stopped_chain_starts_the_overdue_round(
+    validator_with_mocks, create_neuron_info, mock_settings, block_age_minutes, rounds
+):
+    validator = validator_with_mocks
+    mock_settings.BLOCKS_FOR_JOB = 75
+    validator.subtensor_client.get_current_block.return_value = 243
+    validator.redis_service.mget.return_value = [None, None, b"225"]
+    await validator.restore_miner_scores()
+    validator.redis_service.hgetall.return_value = {}
+    validator.an_operator_asked_for_a_cycle_now = AsyncMock(return_value=False)
+    miner = create_neuron_info(uid=2, hotkey="miner")
+    block_time = (datetime.now() - timedelta(minutes=block_age_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+
+    await _run_sync_with_jobs(validator, [miner], {}, job_batch_id=block_time)
+    await _run_sync_with_jobs(validator, [miner], {}, job_batch_id=block_time)
+
+    assert validator.completed_cycles_since_start == rounds
 
 
 @pytest.mark.asyncio

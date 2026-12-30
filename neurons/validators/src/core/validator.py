@@ -84,6 +84,8 @@ from services.ssh_service import SSHService
 logger = get_logger(__name__)
 
 SYNC_CYCLE = 12
+# a round starts every BLOCKS_FOR_JOB blocks (~15 min); this long after the last one the chain stands still
+STALLED_CHAIN_ROUND_SECONDS = 20 * 60
 # DAH-6011: on a rollout's SIGTERM the running cycle may finish for this long; the pod's
 # terminationGracePeriodSeconds must be longer, or the kubelet's SIGKILL still cuts the cycle.
 STOP_CYCLE_WAIT_SECONDS = 25 * 60
@@ -140,6 +142,7 @@ class Validator:
 
         self.should_exit = False
         self.last_job_run_blocks = 0
+        self.last_round_started_at: float | None = None  # time.time()
         self.last_completed_job_block: int | None = None
         self._score_restore_pending = False
         self.default_extra = {}
@@ -330,11 +333,15 @@ class Validator:
             # the gate open on every following tick instead of running one cycle.
             cycle_asked_for_now = await self.an_operator_asked_for_a_cycle_now()
 
-            if (
-                cycle_asked_for_now
-                or current_block - self.last_job_run_blocks >= settings.BLOCKS_FOR_JOB
-            ):
-                await self.run_cycle(miners, current_block, cycle_asked_for_now)
+            blocks_due = current_block - self.last_job_run_blocks >= settings.BLOCKS_FOR_JOB
+            # nodes nobody checks count as silent, so a stopped chain must not stop the rounds
+            chain_stalled = (
+                not blocks_due
+                and self.last_round_started_at is not None
+                and time.time() - self.last_round_started_at >= STALLED_CHAIN_ROUND_SECONDS
+            )
+            if cycle_asked_for_now or blocks_due or chain_stalled:
+                await self.run_cycle(miners, current_block, cycle_asked_for_now, chain_stalled)
             else:
                 self.log_remaining_blocks(current_block)
         except Exception as e:
@@ -441,10 +448,14 @@ class Validator:
             self.log.warning("[sync] Failed to persist miner_scores", error=str(e))
 
     async def run_cycle(
-        self, miners: list[bittensor.NeuronInfo], current_block: int, cycle_asked_for_now: bool
+        self,
+        miners: list[bittensor.NeuronInfo],
+        current_block: int,
+        cycle_asked_for_now: bool,
+        chain_stalled: bool = False,
     ) -> None:
         # one validation cycle: every miner's nodes are checked, then settled, scored and published
-        start = await self.open_cycle(miners, current_block, cycle_asked_for_now)
+        start = await self.open_cycle(miners, current_block, cycle_asked_for_now, chain_stalled)
         if start is None:
             return
 
@@ -519,15 +530,30 @@ class Validator:
                 await self.snapshot_backup.save_store_to_redis()
 
     async def open_cycle(
-        self, miners: list[bittensor.NeuronInfo], current_block: int, cycle_asked_for_now: bool
+        self,
+        miners: list[bittensor.NeuronInfo],
+        current_block: int,
+        cycle_asked_for_now: bool,
+        chain_stalled: bool = False,
     ) -> WaveStart | None:
         # A missing rented list skips this cycle and leaves a forced request pending.
         job_block = (current_block // settings.BLOCKS_FOR_JOB) * settings.BLOCKS_FOR_JOB
-        if not cycle_asked_for_now and job_block == self.last_completed_job_block:
+        if not cycle_asked_for_now and not chain_stalled and job_block == self.last_completed_job_block:
             # Wait for the next bucket, without counting a restored cycle as warm-up.
             self.last_job_run_blocks = job_block
+            # the restored round started at its job block: after a restart on a stopped chain the next is due by that
+            job_block_time = await self.subtensor_client.get_time_from_block(job_block)
+            self.last_round_started_at = (
+                time.time()
+                if job_block_time == "Unknown"
+                else datetime.strptime(job_block_time, "%Y-%m-%d %H:%M:%S").timestamp()
+            )
             return None
-        job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
+        if chain_stalled:
+            # the job block is the last round's: its time as id again would make the backend drop this round
+            job_batch_id = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
         digests_read_at = time.time()
         default_image_digests = await self.fetch_default_image_digests_or_empty()
@@ -565,9 +591,11 @@ class Validator:
             miners=len(miners),
             current_block=current_block,
             job_batch_id=job_batch_id,
+            chain_stalled=chain_stalled,
         )
 
         self.last_job_run_blocks = current_block
+        self.last_round_started_at = time.time()
         start_a_new_wave()
         if cycle_asked_for_now:
             # Cleared here and not at the read: every return above this line means no
