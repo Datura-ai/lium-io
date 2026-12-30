@@ -6725,9 +6725,9 @@ async def test_the_vulkan_icd_is_registered_before_the_create_replies(
     ],
     ids=["without the lowest UUID", "with the lowest UUID", "whole server", "whole executor, lowest UUID in another", "server list empty"],
 )
-@pytest.mark.parametrize(("ram_rc", "gpu_count_rc"), [(0, 0), (1, 0), (0, 1)])
+@pytest.mark.parametrize(("ram_rc", "gpu_count_rc", "server_rc"), [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)])
 async def test_a_pod_without_the_servers_lowest_uuid_gpu_gets_the_nvenc_library_before_the_create_replies(
-    docker_service, monkeypatch, pod_ssh_answers_on_create_path, pod_gpus, host_gpu_count, server_gpu_count, installs, ships_sshd, ram_rc, gpu_count_rc
+    docker_service, monkeypatch, pod_ssh_answers_on_create_path, pod_gpus, host_gpu_count, server_gpu_count, installs, ships_sshd, ram_rc, gpu_count_rc, server_rc
 ):
     from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD, SERVER_GPU_INFO_CMD, build_gpu_docker_config_for_executor
 
@@ -6737,7 +6737,7 @@ async def test_a_pod_without_the_servers_lowest_uuid_gpu_gets_the_nvenc_library_
         "cat /proc/meminfo": _make_ssh_command_result(ram_rc, "MemTotal: 67108864 kB\n"),
         "ls -1d /dev/nvidia[0-9]* 2>/dev/null | wc -l": _make_ssh_command_result(gpu_count_rc, str(host_gpu_count)),
         HOST_PROC_GPU_INFO_CMD: _make_ssh_command_result(stdout="".join(cards[-host_gpu_count:])),
-        SERVER_GPU_INFO_CMD: _make_ssh_command_result(stdout="".join(cards[:server_gpu_count])),
+        SERVER_GPU_INFO_CMD: _make_ssh_command_result(server_rc, "".join(cards[:server_gpu_count])),
     }
     ssh_client.run.side_effect = lambda command, **kwargs: reads.get(command, _make_ssh_command_result())
     monkeypatch.setattr(docker_service_module, "build_gpu_docker_config_for_executor", build_gpu_docker_config_for_executor)
@@ -6777,7 +6777,7 @@ async def test_a_pod_without_the_servers_lowest_uuid_gpu_gets_the_nvenc_library_
 
     assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
     assert client.run_specs[0].memory_gb == 1
-    assert len(installed) == installs
+    assert len(installed) == (0 if server_rc else installs)
 
 
 @pytest.mark.asyncio

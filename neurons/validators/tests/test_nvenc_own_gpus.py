@@ -3,6 +3,7 @@
 import ctypes
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -76,3 +77,18 @@ def test_the_pod_loads_the_library_only_when_it_can(tmp_path, library, loadable)
     ours = [f"{tmp_path}/lib/liblium-nvenc.so"] if loadable else []
     assert (tmp_path / "ld.so.preload").read_text().split() == ["/usr/lib/theirs.so", *ours]
     assert [str(path) for path in (tmp_path / "lib").iterdir()] == ours
+
+
+def test_overlapping_installs_leave_one_preload_entry(tmp_path):
+    library = build(tmp_path / "built.so").read_bytes()
+    script = docker_service._INSTALL_NVENC_LIBRARY.replace("/usr/local/lib", f"{tmp_path}/lib").replace(
+        "/etc/", f"{tmp_path}/"
+    )
+    script = 'grep() { command grep "$@" || { sleep 0.2; return 1; }; }\n' + script
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        installs = [pool.submit(subprocess.run, ["sh", "-c", script], input=library, timeout=10) for _ in range(2)]
+        assert [install.result().returncode for install in installs] == [0, 0]
+
+    installed = tmp_path / "lib/liblium-nvenc.so"
+    assert installed.read_bytes() == library
+    assert (tmp_path / "ld.so.preload").read_text().split() == [str(installed)]

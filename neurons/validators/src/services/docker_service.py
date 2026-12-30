@@ -5243,10 +5243,11 @@ _NVENC_LIBRARY_PATH = Path("/app/executor_setup/liblium-nvenc.so")
 # first: it has to end well and print nothing
 _INSTALL_NVENC_LIBRARY = """
 lib=/usr/local/lib/liblium-nvenc.so
-mkdir -p /usr/local/lib && cat > $lib.new && chmod 644 $lib.new || exit 1
-if ! said=$(LD_PRELOAD=$lib.new /bin/true 2>&1) || [ -n "$said" ]; then rm -f $lib.new; exit 1; fi
-mv -f $lib.new $lib
-grep -qsxF $lib /etc/ld.so.preload || printf '\\n%s\\n' $lib >> /etc/ld.so.preload
+mkdir -p /usr/local/lib && cat > $lib.$$ && chmod 644 $lib.$$ || exit 1
+if ! said=$(LD_PRELOAD=$lib.$$ /bin/true 2>&1) || [ -n "$said" ]; then rm -f $lib.$$; exit 1; fi
+mv -f $lib.$$ $lib
+# locked where the pod has flock: a retry may overlap the first install
+{ flock 9 2>/dev/null; grep -qsxF $lib /etc/ld.so.preload || printf '\\n%s\\n' $lib >&9; } 9>>/etc/ld.so.preload
 """
 
 

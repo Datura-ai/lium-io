@@ -723,6 +723,8 @@ async def query_gpu_minor_map_from_proc(
 async def has_lowest_uuid_gpu_of_server(ssh: asyncssh.SSHClientConnection, gpu_uuids: Sequence[str]) -> bool:
     """Raises ValueError when the server's list is empty: nobody knows then."""
     res = await ssh.run(SERVER_GPU_INFO_CMD, timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS)
+    if res.exit_status != 0:
+        raise RuntimeError(f"Server GPU query failed: exit_status={res.exit_status}")
     return min(_parse_uuid_minor_csv(res.stdout)) in gpu_uuids
 
 
