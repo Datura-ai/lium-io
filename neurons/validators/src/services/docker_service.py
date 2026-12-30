@@ -780,6 +780,9 @@ _PRERUN_HOST_PROBE_TIMEOUT_SECONDS = NVIDIA_SMI_TIMEOUT_SECONDS
 # DAH-3980: a forced rm of a few containers takes about a second; a hung dockerd must fail the
 # customer's create at the cleanup step instead of hanging it
 _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS = 60
+# DAH-9183: on datacenter GPUs an ended pod's processes can take over a minute to exit before
+# dockerd removes it. The extra two minutes are a margin, not a measured upper bound.
+_ENDED_POD_REMOVAL_TIMEOUT_SECONDS = 180
 # DAH-5392: bounds the backend's rental-active answers for a create's whole sweep of unlisted pods; no answer keeps the pod
 _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS = 15
 # a provider could leave thousands of stopped pod_<uuid> containers: one sweep asks about at most this many,
@@ -8018,7 +8021,10 @@ class DockerService:
             return False
 
         # one deadline for the whole customer cleanup: the steps after the first removal get what is left of it
-        cleanup_deadline = asyncio.get_running_loop().time() + _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS
+        fillers_only = all(name.startswith(FILLER_CONTAINER_PREFIX) for name in stale_containers)
+        cleanup_deadline = asyncio.get_running_loop().time() + (
+            _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS if fillers_only else _ENDED_POD_REMOVAL_TIMEOUT_SECONDS
+        )
         removed_at_once, listing_after = await self._remove_stale_containers_tolerantly(
             ssh_client, default_extra, stale_containers, targets, volumes_to_remove, cleanup_deadline,
             own_ids=list(listed_ids.values()),
@@ -8051,7 +8057,7 @@ class DockerService:
                 except TimeoutError as exc:
                     raise Exception(
                         "[clean_existing_containers] the volume rm after a replacement filler's removal did not "
-                        f"finish in {_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                        "finish in time"
                     ) from exc
             return False
         return removed_at_once and survivors == {}
@@ -8075,8 +8081,7 @@ class DockerService:
                 await self._rm_containers(ssh_client, ids, max_attempts=1, own_ids=ids)
         except TimeoutError as exc:
             raise Exception(
-                "[clean_existing_containers] docker rm -fv of a replacement filler did not finish in "
-                f"{_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                "[clean_existing_containers] docker rm -fv of a replacement filler did not finish in time"
             ) from exc
         except Exception as exc:
             logger.warning(
@@ -8095,7 +8100,7 @@ class DockerService:
         except TimeoutError as exc:
             raise Exception(
                 "[clean_existing_containers] the listing after a replacement filler's docker rm -fv did not "
-                f"finish in {_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                "finish in time"
             ) from exc
         self._confirm_fillers_removed(
             default_extra=default_extra,
@@ -8162,12 +8167,13 @@ class DockerService:
         """`docker rm -fv` for a customer create (DAH-3706): one attempt, then the host decides.
 
         DAH-3980: the rm, the listing and the volume rm travel as one command, bounded by
-        _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS; a timeout fails the create at the cleanup step.
+        ``cleanup_deadline``; a timeout fails the create at the cleanup step.
         A filler whose backend delete landed between the listing and the rm makes `docker rm -f` exit
         non-zero for a name that is already gone; retrying that 5x10 s would stall the customer's create
         for nothing. So on an rm error the listing decides: names already gone are not an error; names
-        still there get retry_ssh_command's attempts (and raise as before), and the volume rm runs again
-        after them. Those steps, the listings among them, share ``cleanup_deadline``; a timeout fails the
+        still there get another rm with each listing until the deadline when an ended pod was among them, or
+        retry_ssh_command's attempts for fillers alone. The volume rm runs again after them.
+        Those steps, the listings among them, share ``cleanup_deadline``; a timeout fails the
         create too. A listing that cannot be read even on its own re-raises the rm error. A
         listed ID is looked for by that ID: a same-name container created since is not a stale one.
         ``own_ids`` are marked as ours when a command carrying their `rm` is sent.
@@ -8177,13 +8183,10 @@ class DockerService:
         fillers_only = bool(stale_containers) and all(
             name.startswith(FILLER_CONTAINER_PREFIX) for name in stale_containers
         )
+        now = asyncio.get_running_loop().time()
         # a volume rm cut short would be left on the host: only a removal without one is settled early
-        rm_timeout = (
-            _FILLER_ONLY_RM_TIMEOUT_SECONDS
-            if fillers_only and not volumes_to_remove
-            else _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS
-        )
-        rm_deadline = min(cleanup_deadline, asyncio.get_running_loop().time() + rm_timeout)
+        rm_timeout = _FILLER_ONLY_RM_TIMEOUT_SECONDS if fillers_only and not volumes_to_remove else cleanup_deadline - now
+        rm_deadline = min(cleanup_deadline, now + rm_timeout)
         started = time.monotonic()
         timeout_error: TimeoutError | None = None
         rm_stderr = None
@@ -8224,7 +8227,7 @@ class DockerService:
                     ssh_client, default_extra, stale_containers, targets, timeout_error, cleanup_deadline
                 )
             raise Exception(
-                f"[clean_existing_containers] docker rm -fv did not finish in {_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                f"[clean_existing_containers] docker rm -fv did not finish in {rm_timeout:.0f} s"
             ) from timeout_error
         if rm_exit_status == 0:
             return CustomerContainerRemoval(True, listing_after)
@@ -8257,10 +8260,16 @@ class DockerService:
                             }),
                         ),
                     )
-                    await self._rm_containers(
-                        ssh_client, still_present, own_ids=[i for i in own_ids if i in still_present]
-                    )
-                    listing_after = await self._list_all_containers(ssh_client)
+                    retry_ids = [container_id for container_id in own_ids if container_id in still_present]
+                    if not fillers_only:
+                        listing_after = await self._listing_once_gone(
+                            _MarkOwnRemovalsOnSubmit(ssh_client, retry_ids), still_present, cleanup_deadline
+                        )
+                        if listing_after is None:
+                            raise rm_error
+                    else:
+                        await self._rm_containers(ssh_client, still_present, own_ids=retry_ids)
+                        listing_after = await self._list_all_containers(ssh_client)
                 if volumes_to_remove:
                     await self._remove_volumes(ssh_client, volumes_to_remove)
         except TimeoutError as exc:
@@ -8270,8 +8279,7 @@ class DockerService:
                     ssh_client, default_extra, stale_containers, targets, exc, cleanup_deadline
                 )
             raise Exception(
-                "[clean_existing_containers] the steps after a failed docker rm -fv did not finish in "
-                f"{_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                "[clean_existing_containers] the steps after a failed docker rm -fv did not finish in time"
             ) from exc
         return CustomerContainerRemoval(False, listing_after)
 
