@@ -292,6 +292,8 @@ def build_rented_executor_not_listed_event(
 
 # The executor's answer to an upload signed more than UPLOAD_NONCE_MAX_AGE_SECONDS (600) away from its own clock.
 STALE_UPLOAD_NONCE = "Stale upload nonce"
+# The executor's answer when it does not know the key that signed the request, as outdated node software does.
+UNKNOWN_VALIDATOR_KEY = "Invalid validator signature"
 # The miner writes a node's answer as "HTTP <status>: <text>". The executor serves POST /upload_ssh_key at its root
 # and never answers it 404, so a 404 comes from some other server on that address and port, not from the executor.
 NO_EXECUTOR_API_ANSWER = "HTTP 404:"
@@ -333,6 +335,13 @@ def build_executor_unreachable_by_miner_event(
                 "The node's clock is more than 10 minutes off, so it reads the validator's signed request as "
                 "stale. Turn on time sync on the machine (`timedatectl set-ntp true`, or chrony/ntpd) and check "
                 "that `timedatectl status` shows the clock synchronized."
+            )
+        elif UNKNOWN_VALIDATOR_KEY in refusal:
+            remediation = (
+                "The node software is too old to know this validator. Run this once on the machine, with your own path "
+                "if it is different: `cd ~/compute-subnet/neurons/executor && git pull && docker compose pull "
+                "watchtower && docker compose up -d watchtower`. The node software then updates itself; pods keep "
+                "running."
             )
         else:
             remediation = (

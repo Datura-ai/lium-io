@@ -14,6 +14,7 @@ import pytest
 from helpers import build_context_config, build_services, build_state, make_context
 from services.liumd_exec_client import LiumdRefusal
 from services.executor_api_client import LiumdAnswer, LiumdUnavailable
+from services.liumd_spec_keys import ORIGINAL_KEYS
 from services.nvidia_devices import KernelGpuView
 from services.task import liumd_facts
 from services.task.checks import gpu_identity, machine_spec_scrape
@@ -21,10 +22,7 @@ from services.task.checks.machine_spec_scrape import MachineSpecScrapeCheck, nor
 from services.task.messages import MachineSpecMessages as Msg
 from protocol.vc_protocol.validator_requests import ValidationEvent
 from test_machine_spec_scrape_check import (
-    FERNET_TOKEN,
-    RAW_SPECS,
     DummySSHCommandRunner,
-    DummySSHService,
     make_command_result,
 )
 
@@ -141,16 +139,12 @@ def _answer(specs):
 def _ctx(runner, *, ssh=None, **config):
     return make_context(
         ssh=ssh,
-        services=build_services(ssh=DummySSHService(decrypted_data=RAW_SPECS)),
+        services=build_services(),
         config=build_context_config(
-            machine_scrape_source="scrape source",
-            machine_scrape_filename="scrape.sh",
-            obfuscation_keys={},
             **config,
         ),
-        state=build_state(remote_dir="/remote"),
+        state=build_state(),
         runner=runner,
-        encrypt_key="test-encrypt-key",
     )
 
 
@@ -294,7 +288,7 @@ async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
 async def test_an_unusable_liumd_document_fails_the_scrape(monkeypatch, outcome, reason):
     _liumd_on(monkeypatch)
     start = _start_reading(monkeypatch, outcome)
-    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+    runner = DummySSHCommandRunner(result=make_command_result(success=True))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
@@ -327,7 +321,7 @@ async def test_a_liumd_refusal_keeps_its_error_and_detail(monkeypatch):
         echoed=True, round_trip_ms=15,
     )
     _start_reading(monkeypatch, refusal)
-    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+    runner = DummySSHCommandRunner(result=make_command_result(success=True))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
@@ -346,7 +340,7 @@ async def test_a_slow_liumd_read_fails_with_timeout(monkeypatch):
 
     task = asyncio.ensure_future(slow())
     monkeypatch.setattr(liumd_facts, "start_liumd_facts", lambda ctx: task)
-    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+    runner = DummySSHCommandRunner(result=make_command_result(success=True))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner, machine_scrape_timeout=1))
 
@@ -364,7 +358,7 @@ async def test_an_unexpected_liumd_read_error_fails_the_scrape(monkeypatch):
 
     task = asyncio.ensure_future(boom())
     monkeypatch.setattr(liumd_facts, "start_liumd_facts", lambda ctx: task)
-    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+    runner = DummySSHCommandRunner(result=make_command_result(success=True))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
@@ -477,6 +471,20 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
     assert normalized["os"] == "Ubuntu 24.04 LTS"
     assert "vloopback_check" not in normalized
     assert raw == snapshot
+
+
+def test_the_traffic_keys_are_registered_in_the_liumd_spec_keys():
+    # the ssh and new-connection ones are liumd's: the pod bridge's counts from the executor's LIUM-SSH-COUNT chain
+    emitted = {
+        "each_net_rx_bytes",
+        "each_net_tx_bytes",
+        "each_ssh_rx_bytes",
+        "each_ssh_tx_bytes",
+        "each_new_connections",
+        "each_over_limit_connections",
+    }
+
+    assert emitted <= ORIGINAL_KEYS.keys()
 
 
 def test_normalization_maps_every_infiniband_port_key_liumd_emits():
@@ -648,7 +656,7 @@ async def test_a_missing_liumd_scrape_fails_in_every_mode(monkeypatch, mode):
     _liumd_on(monkeypatch)
     monkeypatch.setattr(machine_spec_scrape.settings, "VALIDATOR_LIUMD_EVIDENCE_MODE", mode)
     _start_reading(monkeypatch, LiumdUnavailable("not_supported", "exit 127: no liumd"))
-    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+    runner = DummySSHCommandRunner(result=make_command_result(success=True))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 

@@ -51,6 +51,7 @@ from services.image_flatten import flatten_wait_command
 from services.nvidia_devices import (
     HOST_PROC_GPU_INFO_CMD,
     LINK_GPUS_CMD,
+    SERVER_GPU_INFO_CMD,
     MissingRentedGpuError,
     build_gpu_docker_config_for_executor,
     shared_device_nodes_command,
@@ -155,7 +156,11 @@ def _ssh(*results):
 
 def _cmds(client) -> list[str]:
     # the DAH-4663 clock-lock safety net (`-rgc` before a create) is covered in test_gpu_clocks; these tests pin the probe order
-    return [c.args[0] for c in client.run.await_args_list if c.args and " -rgc " not in c.args[0]]
+    # SERVER_GPU_INFO_CMD runs beside the last steps (the NVENC library, test_docker_service)
+    return [
+        c.args[0] for c in client.run.await_args_list
+        if c.args and " -rgc " not in c.args[0] and c.args[0] != SERVER_GPU_INFO_CMD
+    ]
 
 
 # ------------------------------------------------------------------
@@ -711,6 +716,25 @@ async def test_customer_create_relists_after_any_other_removal(
         port_check_containers_command("miner"),
     ]
     assert svc.probe_volume_host.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pod_limit, created", [(5, True), (0.1, False)])
+async def test_an_ended_pod_gets_its_own_longer_removal_limit(svc_fixture, monkeypatch, pod_limit, created):
+    """DAH-9183: a Spot pod's processes can take over a minute to exit after a Secure renter took the node."""
+    monkeypatch.setattr(ds_module, "_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(ds_module, "_ENDED_POD_REMOVAL_TIMEOUT_SECONDS", pod_limit)
+    svc = svc_fixture
+    ssh_client = _wire_customer_create_over_the_host(
+        svc, monkeypatch, probe=_probe_with_containers("pod_x"), docker_rm_seconds=0.4
+    )
+
+    result = await _run_create_container(svc, _deploy_payload())
+
+    assert [cmd for cmd in _cmds(ssh_client) if "/usr/bin/docker rm -fv" in cmd]
+    assert (type(result).__name__ == "ContainerCreated") is created, getattr(result, "msg", "")
+    if not created:
+        assert result.failure_step == "container_cleanup"
 
 
 @pytest.mark.asyncio

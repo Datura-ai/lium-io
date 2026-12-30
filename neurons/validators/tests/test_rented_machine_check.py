@@ -14,7 +14,7 @@ import pytest
 from helpers import FakeRedis, build_context_config, build_services, build_state
 import neurons.validators.src.services.task.checks.rented_machine as rented_machine_module
 from neurons.validators.src.core.docker_utils import DockerCommand, _collect_host_context
-from neurons.validators.src.services.task.checks import MachineSpecScrapeCheck, UploadFilesCheck
+from neurons.validators.src.services.task.checks import MachineSpecScrapeCheck
 from neurons.validators.src.services.task.checks.rented_machine import (
     FOREIGN_POD_KEY_BODIES,
     RENTAL_STATE_UNKNOWN_MAX_HELD,
@@ -1487,6 +1487,24 @@ async def test_tenant_enforcement_remounts_a_running_pods_missing_encrypted_volu
         docker.restore_volume_mount_of_running_container.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_tenant_enforcement_asks_for_the_volume_path_again_after_a_lost_answer(context_factory):
+    ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
+    docker = AsyncMock()
+    docker.encrypted_volume_mount_missing.return_value = True
+    backend = DummyBackendClient(active=True, local_volume_path="/workspace")
+    answer = backend.get_pod_rental_active
+    backend.get_pod_rental_active = AsyncMock(side_effect=[None, await answer("pod-1")])
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    ctx = build_recovery_context(context_factory, ssh, docker, backend=backend, redis=_recovery_redis(lock, {}))
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is True, result.event
+    kwargs = docker.restore_volume_mount_of_running_container.await_args.kwargs
+    assert kwargs["local_volume_path"] == "/workspace"
+
+
 @pytest.mark.parametrize("probe_fits", [False, True])
 @pytest.mark.asyncio
 async def test_tenant_enforcement_mount_probe_comes_out_of_the_cycle_budget(context_factory, monkeypatch, probe_fits):
@@ -1642,19 +1660,18 @@ async def test_only_a_live_rental_without_its_gpu_link_is_started(context_factor
 
 
 @pytest.mark.parametrize("build", [PipelineFactory.build_checks, PipelineFactory.build_fast_path_checks])
-@pytest.mark.parametrize("fatal_check", [UploadFilesCheck, MachineSpecScrapeCheck])
 @pytest.mark.asyncio
-async def test_reboot_recovery_runs_even_when_upload_or_scrape_fails(context_factory, build, fatal_check):
+async def test_reboot_recovery_runs_even_when_scrape_fails(context_factory, build):
     ssh = _RebootedNodeSSH({"pod_pod-1": NO_LINK, "filler_job-1": NO_LINK})
     docker = AsyncMock()
     docker.recover_pod_after_stale_vloopback_mount.return_value = True
     ctx = _rebooted_node(context_factory, ssh, docker)
-    # Keep the factory order. The context has no upload directory and no validator key for the scrape.
-    checks = [check for check in build() if isinstance(check, (MissingGpuLinkCheck, fatal_check))]
+    # Keep the factory order. The context has no validator key for the scrape.
+    checks = [check for check in build() if isinstance(check, (MissingGpuLinkCheck, MachineSpecScrapeCheck))]
 
     ok, events, _ = await Pipeline(checks, AsyncMock()).run(ctx)
 
-    assert not ok and events[-1].check_id == fatal_check.check_id
+    assert not ok and events[-1].check_id == MachineSpecScrapeCheck.check_id
     assert events[0].what_we_saw["started_containers"] == ["pod_pod-1", "filler_job-1"]
 
 

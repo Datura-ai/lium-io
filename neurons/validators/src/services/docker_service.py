@@ -4,6 +4,7 @@ import contextvars
 import dataclasses
 import enum
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -137,7 +138,7 @@ from services.container_cleanup import (
     rented_list_unknown_reason,
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
-from services.node_host import node_owner, node_ssh_connect
+from services.node_host import COMMAND_OUTPUT_LIMIT, node_owner, node_ssh_connect
 from services.default_docker_image_digest_service import OCI_OR_DOCKER_MANIFEST_ACCEPT, fetch_image_digest
 from services.gpu_power_limit import (
     NVIDIA_SMI_TIMEOUT_SECONDS,
@@ -222,6 +223,7 @@ from services.loopback_plugin_setup import (
 from services.nvidia_devices import (
     COUNTED_HOST_GPU_LIST_CMD,
     build_gpu_docker_config_for_executor,
+    has_lowest_uuid_gpu_of_server,
     is_missing_gpu_link_error,
     link_gpus,
     parse_complete_counted_gpu_list,
@@ -374,6 +376,7 @@ LOG_STREAM_INTERVAL = 0.5  # 500ms — keeps build-log p95 emit→publish under 
 # at most 96 KiB once escaped.
 LOG_BATCH_MAX_BYTES = 512 * 1024
 LOG_LINE_MAX_CHARS = 16 * 1024
+LOG_QUEUE_MAX_LINES = 100_000  # not yet published; above it the newest line replaces the one before
 
 
 def log_batches(
@@ -789,6 +792,9 @@ _PRERUN_HOST_PROBE_TIMEOUT_SECONDS = NVIDIA_SMI_TIMEOUT_SECONDS
 # DAH-3980: a forced rm of a few containers takes about a second; a hung dockerd must fail the
 # customer's create at the cleanup step instead of hanging it
 _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS = 60
+# DAH-9183: on datacenter GPUs an ended pod's processes can take over a minute to exit before
+# dockerd removes it. The extra two minutes are a margin, not a measured upper bound.
+_ENDED_POD_REMOVAL_TIMEOUT_SECONDS = 180
 # DAH-5392: bounds the backend's rental-active answers for a create's whole sweep of unlisted pods; no answer keeps the pod
 _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS = 15
 # a provider could leave thousands of stopped pod_<uuid> containers: one sweep asks about at most this many,
@@ -3920,8 +3926,8 @@ async def require_rental_egress_rules(
             raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
-    # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
-    # refuses, with no second write and read here (the pre-start guard is the one place that writes and reads back)
+    # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; a confirmed miss
+    # refuses, with no second write and read in here: the create runs this once more itself
     if error is None and found is not None and (
         found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
     ):
@@ -5291,6 +5297,20 @@ _RUN_JUPYTER_PATHS = (
     Path("/app/executor_setup/run_jupyter.sh"),
     Path(__file__).resolve().parents[3] / "executor" / "run_jupyter.sh",
 )
+
+
+# built by the Dockerfile from assets/nvenc_own_gpus.c
+_NVENC_LIBRARY_PATH = Path("/app/executor_setup/liblium-nvenc.so")
+# a library the pod cannot load (other CPU, no glibc) would make every program print an error or crash, so it is tried
+# first: it has to end well and print nothing
+_INSTALL_NVENC_LIBRARY = """
+lib=/usr/local/lib/liblium-nvenc.so
+mkdir -p /usr/local/lib && cat > $lib.$$ && chmod 644 $lib.$$ || exit 1
+if ! said=$(LD_PRELOAD=$lib.$$ /bin/true 2>&1) || [ -n "$said" ]; then rm -f $lib.$$; exit 1; fi
+mv -f $lib.$$ $lib
+# locked where the pod has flock: a retry may overlap the first install
+{ flock 9 2>/dev/null; grep -qsxF $lib /etc/ld.so.preload || printf '\\n%s\\n' $lib >&9; } 9>>/etc/ld.so.preload
+"""
 
 
 def _jupyter_url(address: str, port: int, token: str) -> str:
@@ -7287,7 +7307,7 @@ class DockerService:
     ) -> tuple[bool, str]:
         """Run `command` over ssh, streaming its output to the pod log.
 
-        A step fails on stderr output or on the streamer's `timeout`. With
+        A step fails on stderr output, an output limit or the streamer's `timeout`. With
         `check_exit_status=True` it also fails on any non-zero exit status,
         or none at all (the process ended on a signal): a command killed
         silently (`timeout -k` sends SIGKILL, exit 137, nothing on stderr)
@@ -7354,17 +7374,25 @@ class DockerService:
         return status, error
 
     async def _stream_process_output(self, process, log_tag, check_exit_status: bool = False):
-        status = True
-        error = ''
+        errors = io.StringIO()  # one text, not a list: millions of short lines cost far more memory than their text
 
-        async for line in process.stdout:
-            await self.stream_log(line.strip(), "success", log_tag)
+        async def drain(stream, log_status):
+            async for line in stream:
+                if not line:  # asyncssh: the other stream has paused the channel; without a yield this spins forever
+                    await asyncio.sleep(0)
+                    continue
+                text = line.strip()
+                if log_status == "error":
+                    errors.write(text + "\n")
+                await self.stream_log(text, log_status, log_tag)
 
-        async for line in process.stderr:
-            status = False
-            error += line.strip() + "\n"
-            await self.stream_log(line.strip(), "error", log_tag)
+        await asyncio.gather(drain(process.stdout, "success"), drain(process.stderr, "error"))
+        if getattr(process, "output_limit_exceeded", False) is True:
+            await self.stream_log(COMMAND_OUTPUT_LIMIT, "error", log_tag)
+            return False, COMMAND_OUTPUT_LIMIT
 
+        error = errors.getvalue()
+        status = not error
         if check_exit_status:
             # Both streams are at EOF; the exit status arrives with the
             # channel close, so wait for it before reading.
@@ -8063,7 +8091,10 @@ class DockerService:
             return False
 
         # one deadline for the whole customer cleanup: the steps after the first removal get what is left of it
-        cleanup_deadline = asyncio.get_running_loop().time() + _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS
+        fillers_only = all(name.startswith(FILLER_CONTAINER_PREFIX) for name in stale_containers)
+        cleanup_deadline = asyncio.get_running_loop().time() + (
+            _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS if fillers_only else _ENDED_POD_REMOVAL_TIMEOUT_SECONDS
+        )
         removed_at_once, listing_after = await self._remove_stale_containers_tolerantly(
             ssh_client, default_extra, stale_containers, targets, volumes_to_remove, cleanup_deadline,
             own_ids=list(listed_ids.values()),
@@ -8096,7 +8127,7 @@ class DockerService:
                 except TimeoutError as exc:
                     raise Exception(
                         "[clean_existing_containers] the volume rm after a replacement filler's removal did not "
-                        f"finish in {_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                        "finish in time"
                     ) from exc
             return False
         return removed_at_once and survivors == {}
@@ -8120,8 +8151,7 @@ class DockerService:
                 await self._rm_containers(ssh_client, ids, max_attempts=1, own_ids=ids)
         except TimeoutError as exc:
             raise Exception(
-                "[clean_existing_containers] docker rm -fv of a replacement filler did not finish in "
-                f"{_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                "[clean_existing_containers] docker rm -fv of a replacement filler did not finish in time"
             ) from exc
         except Exception as exc:
             logger.warning(
@@ -8140,7 +8170,7 @@ class DockerService:
         except TimeoutError as exc:
             raise Exception(
                 "[clean_existing_containers] the listing after a replacement filler's docker rm -fv did not "
-                f"finish in {_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                "finish in time"
             ) from exc
         self._confirm_fillers_removed(
             default_extra=default_extra,
@@ -8207,12 +8237,13 @@ class DockerService:
         """`docker rm -fv` for a customer create (DAH-3706): one attempt, then the host decides.
 
         DAH-3980: the rm, the listing and the volume rm travel as one command, bounded by
-        _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS; a timeout fails the create at the cleanup step.
+        ``cleanup_deadline``; a timeout fails the create at the cleanup step.
         A filler whose backend delete landed between the listing and the rm makes `docker rm -f` exit
         non-zero for a name that is already gone; retrying that 5x10 s would stall the customer's create
         for nothing. So on an rm error the listing decides: names already gone are not an error; names
-        still there get retry_ssh_command's attempts (and raise as before), and the volume rm runs again
-        after them. Those steps, the listings among them, share ``cleanup_deadline``; a timeout fails the
+        still there get another rm with each listing until the deadline when an ended pod was among them, or
+        retry_ssh_command's attempts for fillers alone. The volume rm runs again after them.
+        Those steps, the listings among them, share ``cleanup_deadline``; a timeout fails the
         create too. A listing that cannot be read even on its own re-raises the rm error. A
         listed ID is looked for by that ID: a same-name container created since is not a stale one.
         ``own_ids`` are marked as ours when a command carrying their `rm` is sent.
@@ -8222,13 +8253,10 @@ class DockerService:
         fillers_only = bool(stale_containers) and all(
             name.startswith(FILLER_CONTAINER_PREFIX) for name in stale_containers
         )
+        now = asyncio.get_running_loop().time()
         # a volume rm cut short would be left on the host: only a removal without one is settled early
-        rm_timeout = (
-            _FILLER_ONLY_RM_TIMEOUT_SECONDS
-            if fillers_only and not volumes_to_remove
-            else _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS
-        )
-        rm_deadline = min(cleanup_deadline, asyncio.get_running_loop().time() + rm_timeout)
+        rm_timeout = _FILLER_ONLY_RM_TIMEOUT_SECONDS if fillers_only and not volumes_to_remove else cleanup_deadline - now
+        rm_deadline = min(cleanup_deadline, now + rm_timeout)
         started = time.monotonic()
         timeout_error: TimeoutError | None = None
         rm_stderr = None
@@ -8269,7 +8297,7 @@ class DockerService:
                     ssh_client, default_extra, stale_containers, targets, timeout_error, cleanup_deadline
                 )
             raise Exception(
-                f"[clean_existing_containers] docker rm -fv did not finish in {_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                f"[clean_existing_containers] docker rm -fv did not finish in {rm_timeout:.0f} s"
             ) from timeout_error
         if rm_exit_status == 0:
             return CustomerContainerRemoval(True, listing_after)
@@ -8302,10 +8330,16 @@ class DockerService:
                             }),
                         ),
                     )
-                    await self._rm_containers(
-                        ssh_client, still_present, own_ids=[i for i in own_ids if i in still_present]
-                    )
-                    listing_after = await self._list_all_containers(ssh_client)
+                    retry_ids = [container_id for container_id in own_ids if container_id in still_present]
+                    if not fillers_only:
+                        listing_after = await self._listing_once_gone(
+                            _MarkOwnRemovalsOnSubmit(ssh_client, retry_ids), still_present, cleanup_deadline
+                        )
+                        if listing_after is None:
+                            raise rm_error
+                    else:
+                        await self._rm_containers(ssh_client, still_present, own_ids=retry_ids)
+                        listing_after = await self._list_all_containers(ssh_client)
                 if volumes_to_remove:
                     await self._remove_volumes(ssh_client, volumes_to_remove)
         except TimeoutError as exc:
@@ -8315,8 +8349,7 @@ class DockerService:
                     ssh_client, default_extra, stale_containers, targets, exc, cleanup_deadline
                 )
             raise Exception(
-                "[clean_existing_containers] the steps after a failed docker rm -fv did not finish in "
-                f"{_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS} s"
+                "[clean_existing_containers] the steps after a failed docker rm -fv did not finish in time"
             ) from exc
         return CustomerContainerRemoval(False, listing_after)
 
@@ -10478,6 +10511,40 @@ class DockerService:
                 )
             )
 
+    async def install_nvenc_library_with_rental_docker(
+        self,
+        docker_client: RentalDockerSdkClient,
+        ssh_client: asyncssh.SSHClientConnection,
+        *,
+        gpu_uuids: list[str],
+        container_name: str,
+        log_extra: dict,
+    ) -> None:
+        """Lets NVENC and NVDEC work in a pod without the server's lowest-UUID GPU (assets/nvenc_own_gpus.c).
+
+        A pod that has that GPU works without the library. Best effort."""
+        try:
+            if await has_lowest_uuid_gpu_of_server(ssh_client, gpu_uuids):
+                return
+            await exec_logged_rental_docker_sdk_operation(
+                docker_client=docker_client,
+                operation="exec_install_nvenc_library",
+                exec_spec=ContainerExecSpec(
+                    container_name=container_name,
+                    argv=("sh", "-c", _INSTALL_NVENC_LIBRARY),
+                    stdin=_NVENC_LIBRARY_PATH.read_bytes(),
+                    idempotent=True,
+                ),
+                log_extra=log_extra,
+            )
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Failed to install the NVENC library",
+                    extra=get_extra_info({**log_extra, "container_name": container_name, "error": str(exc)}),
+                )
+            )
+
     async def install_open_ssh_server_and_start_ssh_service_with_rental_docker(
         self,
         docker_client: RentalDockerSdkClient,
@@ -11464,6 +11531,8 @@ class DockerService:
                 stdin_data=f"{jupyter_token}\n",
             )
 
+        if not status and error == COMMAND_OUTPUT_LIMIT:
+            raise Exception(error)
         # Only raise exception for actual errors, not warnings or info messages
         if not status and error and any(keyword.lower() in error.lower() for keyword in [
             "Error", "FATAL", "CRITICAL", "Traceback", "Exception",
@@ -12679,6 +12748,8 @@ class DockerService:
                 check_exit_status=True,
             )
             if not ok:
+                if err == COMMAND_OUTPUT_LIMIT:
+                    return CustomBuildOutcome(False, "build_egress_setup", err)
                 # Cannot guarantee egress filtering -> never run the build open.
                 logger.error(
                     _m(
@@ -12755,15 +12826,14 @@ class DockerService:
                     ),
                     exc_info=True,
                 )
-                # asyncssh reports output it cannot decode this way: the build did run
-                if isinstance(exc, asyncssh.ProtocolError) and "codec can't decode" in str(exc):
-                    return CustomBuildOutcome(False, "docker_build", "the build printed output that is not valid UTF-8")
                 # a TCP reset arrives as the socket's own error
                 if isinstance(exc, asyncssh.ConnectionLost | asyncssh.ProtocolError | ConnectionError):
                     return CustomBuildOutcome(False, "build_ssh_lost", CUSTOM_BUILD_SSH_LOST_REASON)
                 # the build never started, so the renter's Dockerfile is not the cause: docker_build would tell them so
                 return CustomBuildOutcome(False, "build_exec", "build command could not be run on the executor")
             if not ok:
+                if err == COMMAND_OUTPUT_LIMIT:
+                    return CustomBuildOutcome(False, "docker_build", err)
                 # A build that printed "process timed out" and failed carries BUILD_FAILED_RC= too;
                 # only the streamer's bare sentinel is a timeout.
                 if stream_timed_out(err):
@@ -12847,6 +12917,8 @@ class DockerService:
             finally:
                 export_reporter.cancel()
             if not ok:
+                if err == COMMAND_OUTPUT_LIMIT:
+                    return CustomBuildOutcome(False, "build_export", err)
                 if stream_timed_out(err):
                     return CustomBuildOutcome(False, "build_timeout", f"image export exceeded {export_timeout_s} s")
                 # The stderr here is the HOST daemon's `docker load` (paths, disk state), not the
@@ -13412,6 +13484,7 @@ class DockerService:
         removes_every_filler = payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL and not beside_fillers
         warnings = []
         vulkan_icd: asyncio.Task | None = None
+        nvenc_library: asyncio.Task | None = None
         local_volume = payload.local_volume
         external_volume_info = payload.external_volume_info
 
@@ -13889,6 +13962,23 @@ class DockerService:
                     )
                     # a failed connect or an early return must not leave the lookup running
                     connections.callback(digest_lookup.cancel)
+                # DAH-6855: on a connection of its own, so it runs beside the SSH connect and the host reads; its answer
+                # is judged at the rental_egress step, before any container, volume or image on the node is touched.
+                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked
+                check_rental_egress = partial(
+                    require_rental_egress_rules,
+                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                    executor_info,
+                    keypair,
+                    payload.miner_hotkey,
+                    edit=bool(local_volume),
+                )
+                early_egress_check: asyncio.Task[Callable[[], Awaitable[bool]] | None] | None = None
+                if not local_volume:
+                    early_egress_check = asyncio.create_task(check_rental_egress())
+                    # a create that ends before that step never awaits it: no "exception was never retrieved"
+                    early_egress_check.add_done_callback(lambda check: check.cancelled() or check.exception())
+                    connections.callback(early_egress_check.cancel)
                 ssh_client, docker_client = await self._connect_ssh_and_docker(
                     connections,
                     partial(
@@ -13994,6 +14084,7 @@ class DockerService:
                 # Read the host's real limits and decide fail-closed BEFORE any host side-effect —
                 # the edit-swap park, the stale-container/filler cleanup (an irreversible rm), the
                 # image pull, or the local volume — so a refusal leaves the host exactly as it was
+                # (only the idempotent rental egress rules may already be written)
                 # (review findings on PR #1531 and #1534: these probes sat after park and cleanup, so
                 # a failed probe could strand a host whose filler had already been removed).
                 #
@@ -14048,15 +14139,8 @@ class DockerService:
                 current_step = "rental_egress"
                 if synthetic_probe:
                     _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
-                try:
-                    executor_apply = await require_rental_egress_rules(
-                        partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
-                        executor_info,
-                        keypair,
-                        payload.miner_hotkey,
-                        edit=bool(local_volume),
-                    )
-                except _RentalEgressRulesMissing as missing:
+
+                async def hold_egress_miss(missing: _RentalEgressRulesMissing) -> None:
                     # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
                     from services.task.checks.rental_egress_guard import hold_create_miss
 
@@ -14065,6 +14149,27 @@ class DockerService:
                         (payload.miner_hotkey, executor_info.uuid, executor_info.address, executor_info.ssh_port),
                         missing.read,
                     )
+
+                try:
+                    try:
+                        executor_apply = await (early_egress_check or check_rental_egress())
+                    except _GUARD_REFUSALS as first:
+                        # it ran beside the Docker connect and the memory guard: a dockerd still coming back is unread,
+                        # and the guard's set-property can leave docker.service to be reloaded, which reads as a miss.
+                        # Both are done now, so the rules are written and read once more; a second refusal stands
+                        try:
+                            executor_apply = await check_rental_egress(
+                                edit=bool(local_volume) or isinstance(first, _RentalEgressRulesMissing)
+                            )
+                        except RentalEgressGuardRefused:
+                            raise first  # an unread retry clears nothing: a confirmed miss stays one
+                        except asyncio.CancelledError:
+                            # the rental probe cuts its create off at a deadline: nor does a retry that never ended
+                            if isinstance(first, _RentalEgressRulesMissing):
+                                await hold_egress_miss(first)
+                            raise
+                except _RentalEgressRulesMissing as missing:
+                    await hold_egress_miss(missing)
                     raise
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
                 profilers.append(ProfilerStep.since(ProfilerStepName.RENTAL_EGRESS, prev_timestamp))
@@ -15706,6 +15811,17 @@ class DockerService:
                     # a bootstrap that failed without a kill goes on (inherited soft failure); the final
                     # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
+                    # also a rental of the whole executor: the lowest UUID can be another executor's card on the server
+                    if payload.gpu_uuids and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL:
+                        nvenc_library = asyncio.create_task(
+                            self.install_nvenc_library_with_rental_docker(
+                                docker_client,
+                                ssh_client,
+                                gpu_uuids=payload.gpu_uuids,
+                                container_name=container_name,
+                                log_extra=default_extra,
+                            )
+                        )
                     current_step = "ssh_bootstrap"
                     if gets_no_key_and_no_sshd_of_ours:
                         pass
@@ -15851,6 +15967,8 @@ class DockerService:
                         # before the running check: a Vulkan app started right after readiness must see the GPU,
                         # and a container that stopped during the registration must not be reported created
                         await vulkan_icd
+                    if nvenc_library is not None:
+                        await nvenc_library
 
                     # A kill after the last bootstrap exec leaves nothing failed: with no Jupyter run by
                     # the validator, no environment and ships_sshd, no exec runs after the key step. Read
@@ -15901,6 +16019,8 @@ class DockerService:
                 except Exception as post_run_exc:
                     if vulkan_icd is not None:
                         await vulkan_icd  # best effort, never raises: let its exec end before cleanup removes the pod
+                    if nvenc_library is not None:
+                        await nvenc_library  # the same
                     exit_log_tail = await _exit_log_tail(
                         post_run_exc,
                         docker_client,
@@ -16436,6 +16556,8 @@ class DockerService:
 
     async def stream_log(self, log_msg:str, log_status: str, log_tag: str):
         async with self.lock:
+            if len(self.logs_queue) >= LOG_QUEUE_MAX_LINES:
+                self.logs_queue.pop()
             self.logs_queue.append(
                 {
                     "log_text": log_msg,

@@ -131,6 +131,10 @@ async def test_a_changed_set_under_a_live_rental_fails_without_stopping_the_rent
     assert "gpu_fingerprint_passed" not in idle.updates
     assert (rented.passed, rented.fatal) == (False, False)
     assert rented.updates == {**idle.updates, "gpu_fingerprint_passed": False}
+    # a rented node cannot be deleted, but its cards can be put back at once (GPU_MISSING asks for no removal)
+    if rented.event.reason_code == Msg.UUID_CHANGED.reason:
+        assert rented.event.remediation.startswith("Put in as many cards of the same model as before")
+        assert "wait until no rental is open on the node, then remove it" in rented.event.remediation
 
 
 @pytest.mark.asyncio

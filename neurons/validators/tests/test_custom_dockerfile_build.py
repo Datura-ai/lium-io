@@ -713,10 +713,6 @@ async def test_A6b_a_lost_node_connection_mid_build_says_so(svc, monkeypatch):
     [
         (OSError("exec failed"), (False, "build_exec", "build command could not be run on the executor")),
         (
-            asyncssh.ProtocolError("'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"),
-            (False, "docker_build", "the build printed output that is not valid UTF-8"),
-        ),
-        (
             asyncssh.ProtocolError("Channel not open"),
             (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry"),
         ),
@@ -725,7 +721,7 @@ async def test_A6b_a_lost_node_connection_mid_build_says_so(svc, monkeypatch):
             (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry"),
         ),
     ],
-    ids=["never_started", "ran_with_undecodable_output", "connection_broke", "tcp_reset"],
+    ids=["never_started", "connection_broke", "tcp_reset"],
 )
 @pytest.mark.asyncio
 async def test_A6c_only_a_build_that_never_ran_is_not_the_dockerfile(svc, monkeypatch, error, expected):
@@ -970,6 +966,16 @@ async def test_a_silent_build_or_export_keeps_its_timeout_when_the_channel_does_
     assert (ok, step) == (False, "build_timeout")
     process.close.assert_called_once()
     process.wait_closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase, step", [("egress", "build_egress_setup"), ("build", "docker_build"), ("export", "build_export")]
+)
+async def test_custom_build_reports_the_output_limit(svc, monkeypatch, phase, step):
+    reason = "Command output over the limit"
+    result = await _build(svc, monkeypatch, _make_esl(**{phase: (False, reason)}))
+    assert result == (False, step, reason)
 
 
 @pytest.mark.asyncio

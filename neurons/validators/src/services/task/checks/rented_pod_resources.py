@@ -9,7 +9,8 @@ import asyncssh
 from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
 
 from core.config import settings
-from services.host_memory_guard import apply_host_memory_guard
+from services.gpu_spec_table import UNIFIED_MEMORY_GPU_MODELS
+from services.host_memory_guard import apply_host_memory_guard, host_ram_reserve_kib
 from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
 
 from ..messages import RentedPodResourcesMessages as Msg
@@ -174,16 +175,23 @@ class HostRamReading:
     outside_pods_kb: int
     pods_limit_kb: int
     left_kb: int  # host RAM minus the rented pods' memory limits
-    over_left: bool
+    allowed_kb: int  # the larger of left_kb and the documented host reserve, plus that reserve again as the margin
+    over_allowed: bool
 
 
 def host_ram_outside_pods(specs: dict | None, pods: list[InspectedPod]) -> HostRamReading | None:
-    """The host memory outside the pod_/filler_ containers, judged against the host RAM the rented pods'
-    memory limits leave. Above it, a renter cannot reach the limit it was sold; on a partial rental the unrented share
-    is room the host may use. Only the kernel's unreclaimable figure (liumd) is judged: the scrape's other figures
-    count reclaimable kernel memory and the ZFS ARC. None (never a verdict) when that figure or total is missing or not
-    a number, no pod was read, or a pod has no memory limit.
+    """The host memory outside the pod_/filler_ containers, judged against what the host may use: the documented
+    reserve, or the host RAM the rented pods' memory limits leave when that is more (on a partial rental the unrented
+    share is room the host may use). An old pod's limit of nearly the whole host does not shrink the reserve. The
+    margin is the reserve once more: a host a few GiB over is no finding. Only the kernel's unreclaimable figure
+    (liumd) is judged: the scrape's other figures count reclaimable kernel memory and the ZFS ARC. None (never a
+    verdict) when that figure or total is missing or not a number, no pod was read, a pod has no memory limit, or the
+    GPU uses the host's RAM (GB10): the driver may not charge that memory to the pod, so the renter's own GPU memory
+    reads as the host's.
     """
+    gpus = ((specs or {}).get("gpu") or {}).get("details") or []
+    if any(gpu.get("name") in UNIFIED_MEMORY_GPU_MODELS for gpu in gpus):
+        return None
     memory = (specs or {}).get("host_memory")
     if not isinstance(memory, dict) or not pods or any(p.memory_bytes <= 0 for p in pods):
         return None
@@ -192,7 +200,9 @@ def host_ram_outside_pods(specs: dict | None, pods: list[InspectedPod]) -> HostR
     if type(total) is not int or type(outside) is not int or total <= 0:
         return None
     limit = sum(p.memory_bytes for p in pods) // 1024
-    return HostRamReading(total, outside, limit, total - limit, outside > total - limit)
+    reserve = int(host_ram_reserve_kib(total))
+    allowed = max(total - limit, reserve) + reserve
+    return HostRamReading(total, outside, limit, total - limit, allowed, outside > allowed)
 
 
 class RentedPodResourcesCheck:
@@ -200,7 +210,7 @@ class RentedPodResourcesCheck:
     cpuset/cpu.max, and flag a host that cut the renter below MIN_RENTAL_CPU_SHARE of its advertised
     cores (cpuset or quota), or its reachable memory below MIN_RENTAL_MEMORY_SHARE of the memory it was created
     with (RENTAL_MEMORY_GB_LABEL), by `docker update` or by writing the cgroup directly, and a host whose memory
-    outside the Lium containers exceeds the host RAM the rented pods' memory limits leave (the renter's RAM is not
+    outside the Lium containers is far above its reserve (see host_ram_outside_pods; the renter's RAM is not
     there; scored only with HOST_RAM_TAKEN_SCORE_ENABLED, logged otherwise).
 
     The validator never sets a cpuset and records the --cpus it deployed in an immutable label
@@ -277,7 +287,7 @@ class RentedPodResourcesCheck:
                 passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
             )
         # log-only until HOST_RAM_TAKEN_SCORE_ENABLED: the reading rides in what_we_saw for a node count first
-        if host_ram and host_ram.over_left and settings.HOST_RAM_TAKEN_SCORE_ENABLED:
+        if host_ram and host_ram.over_allowed and settings.HOST_RAM_TAKEN_SCORE_ENABLED:
             event = render_message(Msg.HOST_RAM_TAKEN, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=False, event=event, updates={**HOST_RAM_TAKEN_UPDATES, **verdicts})
         if any(PROC_FUSE_FINDING in o.findings for o in outcomes):

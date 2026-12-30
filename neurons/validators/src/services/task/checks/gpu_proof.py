@@ -20,6 +20,7 @@ import asyncssh
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services import executor_payload
+from services.redis_service import create_started_at_key
 
 from ..messages import GpuProofMessages as Msg
 from ..messages import render_message
@@ -54,6 +55,8 @@ MAX_BLOCKS = 1 << 20
 
 STEP_SECONDS = 60
 CARD_SECONDS = 90
+# how long the test runs on without knowing whether a rental has started
+RENT_ANSWER_SECONDS = 2
 # one SSH channel per card; OpenSSH allows 10 per connection
 MAX_CONCURRENT_CARDS = 8
 # what the rental probe, scoring and the rest of the run still need after this check
@@ -105,13 +108,16 @@ class GpuProofCheck:
         waves = math.ceil(len(cards) / MAX_CONCURRENT_CARDS)
         if task_seconds_left(ctx) < _RESERVE_SECONDS + waves * CARD_SECONDS:
             return "no time left"
+        # before the snapshot too: a create that ends while it is read is in neither the snapshot nor the pending marks
+        if await _rent_in_progress(ctx):
+            return "rent in progress"
         fresh = await ctx.services.backend.get_rented_executors_now()
         if fresh is None:
             return "rented state unknown"
         rented = fresh.executors.get(uuid)
         if rented is not None and rented.pods:
             return "rented"
-        if await redis.renting_in_progress(ctx.miner_hotkey, uuid):
+        if await _rent_in_progress(ctx):
             return "rent in progress"
         filler = _has_filler(ctx.state.rented_data, ctx) or _has_filler(fresh, ctx)
 
@@ -124,9 +130,13 @@ class GpuProofCheck:
 
         work = asyncio.ensure_future(asyncio.gather(*(one(card) for card in cards)))
         try:
-            # Redis is asked here, not in a task of its own: its client can lose a cancel, and the check would hang
             while not work.done():
-                if await redis.renting_in_progress(ctx.miner_hotkey, uuid):
+                asked = asyncio.ensure_future(_rent_in_progress(ctx))
+                await asyncio.wait({asked}, timeout=RENT_ANSWER_SECONDS)
+                if not asked.done():
+                    asked.cancel()  # not awaited: the Redis client can lose a cancel, and the check would hang
+                    return "stopped: rental state unknown"
+                if asked.result():
                     return "stopped: a rental started"
                 await asyncio.wait({work}, timeout=1)
             proofs = work.result()
@@ -152,6 +162,16 @@ class GpuProofCheck:
             )
         )
         return "measured"
+
+
+async def _rent_in_progress(ctx: Context) -> bool:
+    """A create that runs, or a renter's create of the last minutes: its stamp outlives the pending mark, which is gone
+    once the create is acknowledged, maybe before the rental data has the pod."""
+    redis, uuid = ctx.services.redis, ctx.executor.uuid
+    return (
+        await redis.renting_in_progress(ctx.miner_hotkey, uuid)
+        or await redis.get(create_started_at_key(ctx.miner_hotkey, uuid)) is not None
+    )
 
 
 @dataclass

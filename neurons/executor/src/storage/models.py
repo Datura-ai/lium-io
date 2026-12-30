@@ -23,6 +23,7 @@ class StorageEngine(StrEnum):
 class WorkspaceMode(StrEnum):
     PLAIN_VOLUME = "plain_volume"
     ENCRYPTED_RUNNING = "encrypted_running"
+    CONTAINER = "container"  # DAH-8883: a folder of the running pod outside its volume
     # `encrypted_bootstrap` (DAH-3274) is gone on purpose: it carried the pod's gocryptfs
     # passphrase in this spec and into the helper's `docker run -e`, i.e. onto the provider's
     # disk. An encrypted volume is restored through the running pod's own mount only.
@@ -106,8 +107,8 @@ class WorkspaceSpec:
             raise OperationSpecError(f"workspace.mode must be one of: {supported}") from error
 
         container_name = _optional_nullable_string(value, "container_name")
-        if mode is WorkspaceMode.ENCRYPTED_RUNNING and not container_name:
-            raise OperationSpecError("workspace.container_name is required for encrypted_running")
+        if mode is not WorkspaceMode.PLAIN_VOLUME and not container_name:
+            raise OperationSpecError(f"workspace.container_name is required for {mode.value}")
         bootstrap = value.get("bootstrap", False)
         if not isinstance(bootstrap, bool):
             raise OperationSpecError("workspace.bootstrap must be a boolean")
@@ -299,7 +300,8 @@ def _safe_identifier(value: str, key: str) -> str:
 
 
 def _absolute_path(value: str, key: str) -> PurePosixPath:
-    path = PurePosixPath(value)
+    # a leading "//" survives PurePosixPath and would not match a folder below "/"
+    path = PurePosixPath(re.sub("^/+", "/", value))
     if not path.is_absolute() or ".." in path.parts:
         raise OperationSpecError(f"{key} must be an absolute path without '..'")
     return path

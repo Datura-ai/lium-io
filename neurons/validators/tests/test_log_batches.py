@@ -26,6 +26,15 @@ def _service(redis) -> DockerService:
     )
 
 
+@pytest.mark.asyncio
+async def test_pending_logs_keep_the_first_line_and_the_latest_update(monkeypatch):
+    monkeypatch.setattr("services.docker_service.LOG_QUEUE_MAX_LINES", 3)
+    svc = _service(None)
+    for text in ("port ready", "building", "progress", "finished"):
+        await svc.stream_log(text, "success", "build")
+    assert [log["log_text"] for log in svc.logs_queue] == ["port ready", "building", "finished"]
+
+
 def test_a_batch_serializes_within_the_byte_budget_and_keeps_every_line_in_order():
     logs = [_log(f"{i:04d}" + "x" * 996) for i in range(1000)]
 

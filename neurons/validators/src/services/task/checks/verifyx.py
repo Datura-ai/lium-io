@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS = 100.0
 MIN_VERIFYX_EMA_UPLOAD_SPEED_MBPS = 10.0
 _SPEED_NEXT_STEP = "Improve the node's network link; the average recovers on the next cycles once speeds improve."
+# 1448 of the 1538 bytes a full Ethernet frame takes on the wire are data: 94 Mbps on a 100 Mbit/s port
+_DOWNLOAD_NEXT_STEP = (
+    "A 100 Mbit/s network port never passes, it measures about 94 Mbps: the machine needs a faster port. "
+    + _SPEED_NEXT_STEP
+)
 _EMA_KEYS = ("ema_verifyx_download_speed", "ema_verifyx_upload_speed")
 
 # A host can bring on a real Cloudflare 429 by flooding speed.cloudflare.com from its own IP just
@@ -493,7 +498,7 @@ class VerifyXCheck:
                     check_id=self.check_id,
                     remediation=(
                         f"Average download speed {shown(ema_download, 1, failed_below=True)} Mbps, "
-                        f"{MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS:.0f} Mbps required. {_SPEED_NEXT_STEP}"
+                        f"{MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS:.0f} Mbps required. {_DOWNLOAD_NEXT_STEP}"
                     ),
                     what={
                         "direction": "download",

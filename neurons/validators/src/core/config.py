@@ -509,9 +509,6 @@ class Settings(BaseSettings):
     GPU_KERNEL_COUNT_HOST_FALLBACK_ENFORCEMENT_ENABLED: bool = Field(
         env="GPU_KERNEL_COUNT_HOST_FALLBACK_ENFORCEMENT_ENABLED", default=False
     )
-    # The scrape mounts a size-limited vloopback volume the way a rental does and reports the verdict in
-    # its SCRAPE_OK event. Kill switch: off, the scrape skips the test (baked in by FileEncryptService).
-    VLOOPBACK_SCRAPE_CHECK_ENABLED: bool = Field(env="VLOOPBACK_SCRAPE_CHECK_ENABLED", default=True)
     # The all-cards GPU work-proof always runs; off, it runs in shadow (logs its verdict, fails no node). Kept until
     # the shadow readout of this build. Details: DAH-6978.
     MATMUL_ALLCARDS_ENFORCEMENT_ENABLED: bool = Field(
@@ -587,8 +584,9 @@ class Settings(BaseSettings):
     RENTED_POD_MEMORY_SCORE_ENABLED: bool = Field(
         env="RENTED_POD_MEMORY_SCORE_ENABLED", default=False
     )
-    # Zero a rented node's score when host memory outside Lium's containers exceeds the host RAM the rented
-    # pods' limits leave. Off: the reading is only logged in the check's what_we_saw, to count nodes before it scores.
+    # Zero a rented node's score when host memory outside Lium's containers is more than a whole host reserve above
+    # what the host may use (host_ram_outside_pods). Off: the reading is only logged in the check's what_we_saw, to
+    # count nodes before it scores.
     HOST_RAM_TAKEN_SCORE_ENABLED: bool = Field(env="HOST_RAM_TAKEN_SCORE_ENABLED", default=False)
     # a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
     # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.

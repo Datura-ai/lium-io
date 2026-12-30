@@ -2,7 +2,7 @@ import enum
 import posixpath
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Literal
 
 from datura.requests.base import BaseRequest
 from datura.requests.miner_requests import PodLog
@@ -201,19 +201,6 @@ class MinerJobRequestPayload(BaseModel):
     miner_coldkey: str
     miner_address: str
     miner_port: int
-
-
-class MinerJobEnryptedFiles(BaseModel):
-    encrypt_key: str
-    all_keys: dict
-    tmp_directory: str
-    machine_scrape_file_name: str
-    # DAH-2794: the same obfuscated source the binary was frozen from, so a pipeline that can
-    # deliver it over stdin needs no upload and one that cannot still has the binary.
-    machine_scrape_source: str
-    # DAH-5899: file_encrypt_service.ScrapeBinaryBuild; None when the binary is already in tmp_directory
-    machine_scrape_binary_build: Any = None
-    # score_file_name: str
 
 
 class ResourceType(BaseModel):
@@ -723,7 +710,8 @@ class ProfilerStepName(str, enum.Enum):
     # DAH-3246: the image-presence probe, once folded into DOCKER_PULL (whose value was ~0.4 s
     # of probe on a rental whose pull was skipped). Its own step from here on.
     DOCKER_IMAGE_INSPECT = "Docker image inspect step finished"
-    # DAH-6855: the rental egress rules written and read back, once part of the step after it
+    # DAH-6855: from the SSH connection on: the remaining host checks, then what is left of the rental egress check
+    # that runs beside them
     RENTAL_EGRESS = "Rental egress step finished"
     CUSTOM_DOCKER_BUILD = "Custom docker build step finished"
     DOCKER_PULL = "Docker pull step finished"

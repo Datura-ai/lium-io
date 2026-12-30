@@ -110,6 +110,7 @@ class FleetRedis:
 
     async def set(self, key, value, ex=None):
         self.store[key] = value
+        return True
 
     async def get_pending_pods(self, miner_hotkey, executor_uuid):
         return self.pending
@@ -425,7 +426,7 @@ _A_UNREAD_B_DOWN = "lium_net i=0 name=lium-rentals-pod_a\n" + network(
     1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000"
 )
 _A_UP_B_UNREAD = network(0, "lium-rentals-pod_a") + "lium_net i=1 name=lium-rentals-pod_b\n"
-_ONCE, _FAIL = Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
+_OK, _ONCE, _FAIL = Msg.OK.reason, Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
 
 
 @pytest.mark.parametrize(
@@ -469,6 +470,7 @@ async def test_a_probe_on_another_network_than_asked_judges_nothing(pod_ids, ran
 
 
 _C_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
+_IDLE_DOWN = _DOWN_ON["lium-rentals"]
 _A_ONLY_DOWN = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000")
 
 
@@ -497,6 +499,53 @@ async def test_each_network_is_judged_on_its_own_reading_this_cycle(steps, expec
             reachable.pop(0)
     assert [r.event.reason_code for r in results] == expected
     assert results[-1].passed
+
+
+@pytest.mark.parametrize(
+    "steps, expected",
+    [
+        ([(_IDLE_DOWN, ""), (_A_ONLY_DOWN, "a")], [_ONCE, _FAIL]),
+        ([(_IDLE_DOWN, ""), (network(0, "lium-rentals-pod_a"), "a"), (_A_ONLY_DOWN, "a")], [_ONCE, _OK, _ONCE]),
+        ([(_IDLE_DOWN, ""), (_A_DOWN, "ab")], [_ONCE, _ONCE]),
+    ],
+    ids=["second-in-a-row", "a-pass-in-between", "another-pod-passes"],
+)
+async def test_a_pods_network_goes_on_from_the_idle_bridges_count(steps, expected):
+    redis, results = FleetRedis(), []
+    with flags() as clock:
+        for answer, pod_ids in steps:
+            pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in pod_ids]
+            data = {"rented_data": rented(*pods)} if pods else {}
+            results += await cycles(clock, make_ctx(FakeRunner(answer), redis, **data), 1)
+    assert [r.event.reason_code for r in results] == expected
+
+
+async def test_a_pod_does_not_inherit_a_confirmed_idle_outage_past_the_gap():
+    redis = FleetRedis()
+    pod = RentedPod(pod_id="a", container_name="pod_a", status="RUNNING")
+    with flags() as clock:
+        idle = make_ctx(FakeRunner(DOWN, DOWN, ""), redis)
+        await cycles(clock, idle, 1)
+        last_failure = clock.now
+        confirmed, _ = await cycles(clock, idle, 2)  # the empty cycle updates "at" but leaves "seen" alone
+        clock.now = last_failure + module.STREAK_GAP_SECONDS + 1
+        (first,) = await cycles(clock, make_ctx(FakeRunner(_A_ONLY_DOWN), redis, rented_data=rented(pod)), 1)
+    assert confirmed.event.reason_code == _FAIL
+    assert first.passed and first.event.reason_code == _ONCE
+
+
+async def test_a_pods_pass_clears_the_idle_count_even_when_redis_refuses_the_write():
+    redis = FleetRedis()
+    pod = RentedPod(pod_id="a", container_name="pod_a", status="RUNNING")
+    with flags() as clock, patch.dict(module._UNSAVED, clear=True):
+        await cycles(clock, make_ctx(FakeRunner(DOWN), redis), 1)
+        runner = FakeRunner(network(0, "lium-rentals-pod_a"), _A_ONLY_DOWN, _A_ONLY_DOWN)
+        ctx = make_ctx(runner, redis, rented_data=rented(pod))
+        with patch.object(redis, "set", side_effect=ConnectionError("READONLY")):
+            (passed,) = await cycles(clock, ctx, 1)
+        first, second = await cycles(clock, ctx, 2)
+        assert not module._UNSAVED
+    assert [r.event.reason_code for r in (passed, first, second)] == [_OK, _ONCE, _FAIL]
 
 
 @pytest.mark.parametrize(
@@ -697,7 +746,7 @@ async def test_a_hold_carried_without_a_probe_is_saved_again():
     class Redis(FleetRedis):
         async def set(self, key, value, ex=None):
             saved.append((json.loads(value)["networks"], ex))
-            await super().set(key, value, ex)
+            return await super().set(key, value, ex)
 
     pod = RentedPod(pod_id=_STOPPED_ID, container_name=f"pod_{_STOPPED_ID}", status="REBOOT_FAILED")
     runner = FakeRunner(UP)
@@ -747,6 +796,21 @@ async def test_a_rental_no_longer_on_the_node_loses_its_outage_for_good(lookup, 
     assert errors == [] and len(runner.commands) == probes
 
 
+async def test_an_ended_rentals_count_stays_gone_when_the_cycle_is_cancelled_during_the_probe():
+    import asyncio
+
+    class CancelledRunner(FakeRunner):
+        async def run(self, cmd, **kwargs):
+            raise asyncio.CancelledError
+
+    redis = FleetRedis()
+    with pytest.raises(asyncio.CancelledError):
+        await run_with_a_stored_outage(redis, CancelledRunner(), lookup=_closed_lookup)
+    module._UNSAVED.clear()  # the validator restarted
+    result, errors, networks = await run_with_a_stored_outage(redis, FakeRunner(UP), lookup=_unanswered_lookup)
+    assert result.event.reason_code == _OK and errors == [] and networks == {}
+
+
 async def test_a_slow_lookup_never_discards_another_rentals_answer():
     other_id = "5d1f3c1e-0f0b-4c55-9f7a-2f6f0f6f7a11"
     other = f"lium-rentals-pod_{other_id}"
@@ -773,7 +837,7 @@ async def test_a_pass_whose_save_failed_still_ends_the_failure_streak():
         async def set(self, key, value, ex=None):
             if self.down:
                 raise ConnectionError("redis down")
-            await super().set(key, value, ex)
+            return await super().set(key, value, ex)
 
     redis = Redis()
     with flags():
@@ -788,6 +852,28 @@ async def test_a_pass_whose_save_failed_still_ends_the_failure_streak():
         assert (await cycle(DOWN)).passed  # the first failure after the pass, never the third in a row
         assert module._UNSAVED == {}
         assert not (await cycle(DOWN)).passed
+
+
+async def test_a_slow_redis_takes_no_time_from_the_probe_of_a_count_held_in_memory():
+    left = [module.command_timeout_seconds(1) + module._RESERVE_SECONDS + 3.0]
+
+    class SlowRedis(FleetRedis):
+        async def get(self, key):
+            left[0] -= 5
+            raise TimeoutError
+
+        async def set(self, key, value, ex=None):
+            left[0] -= 5
+            raise TimeoutError
+
+    runner = FakeRunner(UP)
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: left[0]):
+        ctx = make_ctx(runner, SlowRedis())
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        module._UNSAVED[key] = {"at": clock.now, "networks": {"lium-rentals": 2}, "seen": {"lium-rentals": clock.now}}
+        result = await ContainerOutboundCheck().run(ctx)
+        assert module._UNSAVED[key]["networks"] == {}
+    assert result.event.reason_code == _OK and not result.extra_events and len(runner.commands) == 1
 
 
 async def test_a_stalled_save_of_a_dropped_count_never_runs_past_the_task_budget():

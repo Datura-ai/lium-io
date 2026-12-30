@@ -292,7 +292,7 @@ async def test_the_first_failure_passes_saves_nothing_and_the_third_wave_fails_t
             for minutes, passed, template in (
                 (0, True, Msg.SLOW_ONCE),
                 (15, True, Msg.SLOW_ONCE),
-                (30, False, Msg.SLOW),
+                (29, False, Msg.SLOW),
                 (31, False, Msg.SLOW),
             ):
                 clock.now = start + minutes * 60

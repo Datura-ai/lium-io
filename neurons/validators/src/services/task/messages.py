@@ -109,64 +109,7 @@ class StartGpuMonitorMessages:
     )
 
 
-class UploadFilesMessages:
-    CONFIG_MISSING = MessageTemplate(
-        event="Upload configuration missing",
-        reason="UPLOAD_CONFIG_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing upload metadata in context",
-    )
-    UPLOAD_OK = MessageTemplate(
-        event="Validation files uploaded",
-        reason="UPLOAD_OK",
-        severity="info",
-        category="prep",
-        impact="Proceed to validation",
-    )
-    UPLOAD_SKIPPED = MessageTemplate(
-        event="Validation files not uploaded",
-        reason="UPLOAD_SKIPPED",
-        severity="info",
-        category="prep",
-        impact="Proceed to validation",
-    )
-    UPLOAD_FAILED = MessageTemplate(
-        event="Failed to upload validation files",
-        reason="UPLOAD_FAILED",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Check network connectivity, disk space on executor, and SSH permissions",
-    )
-
-
 class MachineSpecMessages:
-    REMOTE_DIR_MISSING = MessageTemplate(
-        event="Remote directory not set",
-        reason="MISSING_REMOTE_DIR",
-        severity="error",
-        category="prep",
-        impact="Cannot locate scrape script",
-        remediation="Internal error - UploadFilesCheck must run before MachineSpecScrapeCheck",
-    )
-    CONFIG_MISSING = MessageTemplate(
-        event="Machine scrape configuration missing",
-        reason="SCRAPE_CONFIG_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing scrape configuration in context",
-    )
-    DECRYPT_MISSING = MessageTemplate(
-        event="SSH service unavailable",
-        reason="SCRAPE_DECRYPT_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing SSH service in context",
-    )
     # What a validator before the split reported for every scrape failure below. Kept because the
     # backend still reads it from those validators.
     SCRAPE_FAILED = MessageTemplate(
@@ -849,9 +792,11 @@ class GpuFingerprintMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Ensure every GPU of the node stays attached and visible. A node that comes back with the same "
-        "number of GPUs, all of them other cards, is verified again on its own. So is a node with no rental that has "
-        "all its GPUs and more of the same model.",
+        remediation="Put in as many cards of the same model as before and make sure every GPU is visible. You can "
+        "replace any or all of them: the node is verified again automatically and keeps its ID. When no rental is "
+        "open, the same applies if you kept all the original GPUs and added more of the same model. If you "
+        "replace GPUs and change the count at the same time, wait until no rental is open on the node, then remove "
+        "it and add it again.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
     # scores again on the first cycle that shows the full set.
@@ -3368,6 +3313,7 @@ class RentalVerificationMessages:
         ),
         remediation=(
             "Do not stop or remove Lium default-job (filler_*) containers. "
+            "After a stop, leave the machine on: the node comes back by itself, usually within an hour. "
             "Incentive resumes once a default job runs undisturbed. "
             "Contact Lium support if this container was not stopped by you."
         ),
@@ -3925,8 +3871,8 @@ class RentedPodResourcesMessages:
         category="policy",
         impact="Score set to 0",
         remediation=(
-            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host's RAM "
-            "less the rented pods' memory limits (see host_ram, in kB), so a renter cannot get the memory it "
+            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host may use "
+            "(outside_pods_kb above allowed_kb in host_ram), so a renter cannot get the memory it "
             "rented. Stop them or move them off this machine."
         ),
     )

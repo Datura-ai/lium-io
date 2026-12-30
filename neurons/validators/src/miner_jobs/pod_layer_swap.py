@@ -206,6 +206,13 @@ def layer_of(info):
     return {**layer, "id": info["Id"], "ino": os.stat(layer["dir"]).st_ino, "image_layers": lowers[1:]}
 
 
+def own_volumes(info):
+    """The volumes Docker made for the image's VOLUME paths or a mount without a source, by path. The name is
+    64 hex digits, like the validator's ANON_VOLUME_NAME_PATTERN: its node check removes such a volume once no container has it."""
+    return {m["Destination"]: m for m in info.get("Mounts") or ()
+            if m["Type"] == "volume" and re.fullmatch("[0-9a-f]{64}", m["Name"])}
+
+
 def drop_layer(layer):
     """A layer Docker lost track of: a power cut can lose a container's record but not its directory."""
     if "link" not in layer:
@@ -243,7 +250,8 @@ def open_in_sysbox():
 
 def wait_free(*layers):
     """Docker says exited before Sysbox has given every file its owner back, and an exchange or a repair meanwhile leaves
-    wrong owners. A layer is free when its container is stopped and sysbox-mgr has nothing open in it, three times."""
+    wrong owners. A layer is free when its container is stopped and sysbox-mgr has nothing open in it or in the volumes
+    Docker made for that container, three times."""
     deadline = time.monotonic() + FILES_TIMEOUT
     reads = 0
     while True:
@@ -252,7 +260,9 @@ def wait_free(*layers):
             if info is not None and running(info):
                 raise Refused("container_running", layer["id"], retry=True)
         paths = open_in_sysbox()
-        busy = [x["dir"] for x in layers if any(p.startswith(x["dir"][len(HOST):] + "/") for p in paths)]
+        # the volumes too: B's start changes the same files' owners. The gate's case `large` prints what the wait costs
+        busy = [x["dir"] for x in layers if any(p.startswith(x["dir"][len(HOST):] + "/")
+                                                or any(name in p for name in x.get("volumes", ())) for p in paths)]
         reads = 0 if busy else reads + 1
         if reads == FREE_READS:
             break
@@ -336,6 +346,8 @@ class LayerSwap:
                                "-quit", timeout=FILES_TIMEOUT)
             if too_long.stdout:
                 raise Refused("path_too_long", f"with the layer's own path a file has {PATH_MAX} bytes or more")
+        # by name, which is part of the path with every driver: Docker gives no Source for a volume a plugin made
+        layer["volumes"] = [volume["Name"] for volume in own_volumes(info).values()]
         self.save(decision="PREPARED", name=names[0], token=token, a=layer, b=None, creating=False,
                   restart=info["HostConfig"].get("RestartPolicy") or {"Name": "no"}, sysbox=under_sysbox(info))
         return {"container": container, "image": info["Image"],
@@ -359,6 +371,15 @@ class LayerSwap:
         if config["Labels"].get(TOKEN_LABEL) != self.journal["token"]:
             raise Refused("token")
         host = {**config["HostConfig"], "RestartPolicy": {"Name": "no"}, "StorageOpt": old["HostConfig"].get("StorageOpt")}
+        volumes = own_volumes(old)
+        # Docker deletes these with A unless B has them too, and B would get new empty ones. Only these, not VolumesFrom:
+        # that would also bring back a Volume the renter detaches with this recreate.
+        # A mount without a source asks for a new empty volume (a Sysbox pod's capped /var/lib/docker): A's replaces it
+        host["Mounts"] = [m for m in host.get("Mounts") or () if m.get("Source") or m["Target"] not in volumes]
+        binds = host.get("Binds") or []
+        taken = {bind.split(":")[1] for bind in binds} | {mount["Target"] for mount in host["Mounts"]}
+        host["Binds"] = [*binds, *(f"{volume['Name']}:{path}:nocopy" for path, volume in volumes.items()
+                                    if path not in taken)]
         self.save(creating=True)
         created = docker("POST", f"/v{version}/containers/create", {**config, "Image": old["Image"], "HostConfig": host},
                          timeout=FILES_TIMEOUT, name=self.staging)
