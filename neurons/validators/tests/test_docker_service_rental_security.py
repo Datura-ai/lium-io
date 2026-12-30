@@ -1,9 +1,11 @@
 import asyncio
+import io
 import json
 import logging
 import re
 import shlex
 import subprocess
+import tarfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -1506,7 +1508,7 @@ async def test_an_emptied_workspace_gets_the_images_files_before_the_second_crea
             result = await super().run(command, *args, **kwargs)
             if "mkdir -p .lium-image-volumes" in command:
                 return SimpleNamespace(exit_status=0, stdout="workspace-empty\n", stderr="")
-            if " tar -xpf -" in command:
+            if "tar -xpf -" in command:
                 return SimpleNamespace(exit_status=fill_exit, stdout="", stderr="")
             return result
 
@@ -1521,7 +1523,7 @@ async def test_an_emptied_workspace_gets_the_images_files_before_the_second_crea
 
     first = client.run_container.await_args_list[0].args[0]
     workspace = first.volumes[0]
-    (fill,) = [command for command in ssh_client.commands if " tar -xpf -" in command]
+    (fill,) = [command for command in ssh_client.commands if "tar -xpf -" in command]
     assert f"-w {workspace.target} {first.image} true" in fill and f'cp "$c":{workspace.target}/. -' in fill
     assert f"-v {workspace.source}:/v " in fill and 'rm -fv "$c"' in fill
     assert client.run_container.await_count == 2 - fill_exit
@@ -1575,6 +1577,7 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
     [
         # what an emptied workspace keeps: the directories a nested path is mounted on. Our folders stay (a parked pod's)
         (["%2Fd/a/b/"], ["workspace-empty", "%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
+        ([".image-files/half"], ["workspace-empty", "%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
         (["%2Fd/a/b/", "../mine"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
         # an empty directory of the renter's own is theirs
         (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
@@ -1588,7 +1591,7 @@ def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files
         path = ours / name
         (path if name.endswith("/") else path.parent).mkdir(parents=True, exist_ok=True)
         if not name.endswith("/"):
-            (tmp_path / "mine").write_text("mine")
+            path.write_text("mine")
     folders = {path: f".lium-image-volumes/{path.replace('/', '%2F')}" for path in ("/d", "/d/a/b")}
 
     done = subprocess.run(
@@ -1598,6 +1601,32 @@ def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files
 
     assert [line.removeprefix(".lium-image-volumes/") for line in done.stdout.splitlines()] == printed
     assert sorted(str(path.relative_to(ours)) for path in ours.rglob("*")) == sorted(left)
+
+
+@pytest.mark.parametrize(
+    "stream, whole",
+    [("all", True), ("no mark", False), ("cut after the first file", False), ("cut in a file", False), ("nothing", False)],
+)
+def test_an_emptied_workspace_is_filled_with_all_of_the_images_files_or_none(tmp_path, stream, whole):
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w") as tar:
+        for name in ("./", "./.profile", "./a b/", "./a b/-x"):
+            member = tarfile.TarInfo(name)
+            member.type, member.mode = (tarfile.DIRTYPE, 0o755) if name.endswith("/") else (tarfile.REGTYPE, 0o640)
+            member.size = 0 if name.endswith("/") else 600
+            tar.addfile(member, io.BytesIO(b"x" * member.size))
+    archive = packed.getvalue()
+    # "./" is one block, a file a header and two blocks
+    end = {"all": None, "no mark": None, "cut after the first file": 2048, "cut in a file": 1300, "nothing": 0}[stream]
+    sent = archive[:end] + (docker_service_module._IMAGE_FILES_MARK.encode() if stream == "all" else b"")
+    (tmp_path / ".lium-image-volumes/%2Fd").mkdir(parents=True)
+
+    done = subprocess.run(["sh", "-c", docker_service_module._FILL_WORKSPACE_SCRIPT], cwd=tmp_path, input=sent)
+
+    assert (done.returncode == 0) is whole
+    left = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*"))
+    files = [".profile", "a b", "a b/-x"] if whole else []
+    assert left == sorted([".lium-image-volumes", ".lium-image-volumes/%2Fd", *files])
 
 
 @pytest.mark.asyncio

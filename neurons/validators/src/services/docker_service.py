@@ -5293,6 +5293,26 @@ def pod_seccomp_profile() -> str:
 _DIND_STOP_ATTEMPTS = 3
 
 
+# Fills an emptied workspace (the working directory) from a tar stream on stdin. busybox tar takes a stream cut off
+# between two files as whole, so the sender ends a whole one with a mark; without it nothing leaves the stage. The
+# stage can't be the folder of a path: those start with %2F.
+_IMAGE_FILES_STAGE = ".lium-image-volumes/.image-files"
+_IMAGE_FILES_MARK = "lium-all-image-files-sent"
+_FILL_WORKSPACE_SCRIPT = f"""tmp=$(mktemp -d) && mkfifo $tmp/copy && mkdir {_IMAGE_FILES_STAGE} || exit 1
+tail -c {len(_IMAGE_FILES_MARK)} $tmp/copy > $tmp/end &
+tee $tmp/copy | {{ tar -xpf - -C {_IMAGE_FILES_STAGE} && touch $tmp/unpacked; cat >/dev/null; }}
+wait
+if [ -e $tmp/unpacked ] && [ "$(tr -d '\\0' < $tmp/end)" = {_IMAGE_FILES_MARK} ]; then
+  cd {_IMAGE_FILES_STAGE} && for file in * .[!.]* ..?*; do
+    if [ -e "$file" ] || [ -L "$file" ]; then mv "./$file" ../../ || exit 1; fi
+  done
+  cd ../.. && rmdir {_IMAGE_FILES_STAGE}
+else
+  rm -rf {_IMAGE_FILES_STAGE}
+  exit 1
+fi"""
+
+
 def _image_volume_folders_script(folders: dict[str, str]) -> str:
     """Makes the folder of each VOLUME path (``{path: folder}``) in the workspace volume and prints the empty ones.
 
@@ -5300,7 +5320,7 @@ def _image_volume_folders_script(folders: dict[str, str]) -> str:
     who empties the workspace cannot remove that one, and Docker copies the image's files only into an empty folder.
     So an outer folder that holds nothing else is emptied first. A workspace with only empty folders of ours is reported
     (``workspace-empty``); the folders stay, a failed edit's previous container still mounts them."""
-    lines = ["if [ -d .lium-image-volumes ]; then"]
+    lines = ["if [ -d .lium-image-volumes ]; then", f"rm -rf {_IMAGE_FILES_STAGE}"]
     for outer, folder in folders.items():
         mountpoints = set()
         for inner in folders:
@@ -6098,8 +6118,9 @@ class DockerService:
                 f"c=$(timeout 300 /usr/bin/docker create --pull never --network none -w {shlex.quote(workspace)} "
                 f"{shlex.quote(image)} true) || exit 4; "
                 f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null && "
-                f'timeout 300 /usr/bin/docker cp "$c":{shlex.quote(workspace)}/. - | '
-                f"timeout 300 /usr/bin/docker run --rm -i --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} tar -xpf -; "
+                f'{{ timeout 300 /usr/bin/docker cp "$c":{shlex.quote(workspace)}/. - && printf {_IMAGE_FILES_MARK}; }} | '
+                f"timeout 300 /usr/bin/docker run --rm -i --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
+                f"sh -c {shlex.quote(_FILL_WORKSPACE_SCRIPT)}; "
                 'done=$?; timeout 60 /usr/bin/docker rm -fv "$c" >/dev/null; exit $done',
                 check=False,
             )
