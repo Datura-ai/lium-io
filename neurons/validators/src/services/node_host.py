@@ -473,7 +473,7 @@ def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.Clie
     )
 
 
-MAX_COMMAND_OUTPUT = 32 * 1024 * 1024  # characters of one command, stdout and stderr together; ours print far less
+MAX_COMMAND_OUTPUT = 32 * 1024 * 1024  # UTF-8 bytes of one command, stdout and stderr together; ours print far less
 COMMAND_OUTPUT_LIMIT = "Command output over the limit"
 
 
@@ -492,7 +492,7 @@ class _BoundedProcess(asyncssh.SSHClientProcess):
         self.output_limit = MAX_COMMAND_OUTPUT
 
     def data_received(self, data, datatype) -> None:
-        self.received += len(data)
+        self.received += len(data if isinstance(data, bytes) else data.encode("utf-8", "replace"))
         if self.received <= self.output_limit:
             super().data_received(data, datatype)
         elif not self.output_limit_exceeded:

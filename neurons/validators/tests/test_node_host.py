@@ -883,6 +883,7 @@ async def test_each_inspector_reply_has_its_own_output_budget(monkeypatch):
     from services import inspector_validation_service as inspector
 
     monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT", 64)
+    monkeypatch.setattr(inspector, "MAX_COMMAND_OUTPUT", 64)
     monkeypatch.setattr(inspector, "sha256_from_path", lambda path: "checksum")
     monkeypatch.setattr(inspector.InspectorValidator, "load_library", lambda path: None)
     service = inspector.InspectorValidationService(response_max_bytes=128, stderr_capture_max_bytes=0)
@@ -890,6 +891,7 @@ async def test_each_inspector_reply_has_its_own_output_budget(monkeypatch):
     async def handle(process):
         for _ in range(2):
             await process.stdin.readline()
+            process.stderr.write(b"w" * 50)
             process.stdout.write(b'{"ok":true,"result":"' + b"x" * 80 + b'"}\n')
         process.exit(0)
 
@@ -917,17 +919,28 @@ async def test_streamer_drains_stderr_while_stdout_is_open(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_streamer_keeps_only_the_end_of_a_long_stderr(monkeypatch):
-    from services import docker_service
-
-    monkeypatch.setattr(docker_service, "STDERR_KEPT_LINES", 3)
+async def test_a_failed_jupyter_launch_is_seen_before_a_long_stderr(monkeypatch):
+    from services.docker_service import DockerService
 
     async def handle(process):
-        process.stderr.write(b"\n" * 2048 + b"BUILD_FAILED_RC=1\n")
+        process.stderr.write(b"FATAL first\n" + b"warning\n" * 10_001)
         process.exit(0)
 
     async with _command_connection(monkeypatch, handle) as ssh:
-        result = await docker_service.DockerService(None, None, None).execute_and_stream_logs(
+        status, error = await DockerService(None, None, None).execute_and_stream_logs(
             ssh, "noisy", "build", "Building", raise_exception=False
         )
-    assert result == (False, "\n\nBUILD_FAILED_RC=1\n")
+    assert not status and error == "FATAL first\n" + "warning\n" * 10_001
+
+
+@pytest.mark.asyncio
+async def test_the_output_limit_counts_bytes(monkeypatch):
+    monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT", 8)
+
+    async def handle(process):
+        process.stdout.write("\u20ac".encode() * 3)
+        process.exit(0)
+
+    async with _command_connection(monkeypatch, handle) as ssh:
+        with pytest.raises(node_host.CommandOutputLimitError):
+            await ssh.run("euros")

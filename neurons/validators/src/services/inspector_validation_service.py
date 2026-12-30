@@ -25,6 +25,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 
 from core.config import settings
 from services import executor_payload
+from services.node_host import MAX_COMMAND_OUTPUT
 from core.utils import _m, get_extra_info
 
 if TYPE_CHECKING:
@@ -609,7 +610,7 @@ class InspectorValidationService:
     async def _send_message(self, process, payload: dict[str, Any]) -> str:
         cmd = str(payload.get("cmd", ""))
         if hasattr(process, "output_limit"):
-            process.output_limit = process.received + self.response_max_bytes + self.stderr_capture_max_bytes
+            process.output_limit = process.received + self.response_max_bytes + MAX_COMMAND_OUTPUT
         process.stdin.write(json.dumps(payload) + "\n")
         line = await self._read_response_line(process, cmd)
 
