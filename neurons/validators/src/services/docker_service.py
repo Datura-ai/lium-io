@@ -5293,46 +5293,14 @@ def pod_seccomp_profile() -> str:
 _DIND_STOP_ATTEMPTS = 3
 
 
-# Fills an emptied workspace (the working directory) from a tar stream on stdin. busybox tar takes a stream cut off
-# between two files as whole, so the sender ends a whole one with a mark; without it nothing leaves the stage. The
-# stage can't be the folder of a path: those start with %2F. As after Docker's own first copy, the workspace has the
-# image directory's owner and mode, and an image's own .lium-image-volumes is merged into ours: ours are empty here, and
-# a rename replaces an empty folder. A file in the place of a folder is refused before anything is moved. The stream
-# holds the directory itself, not only what is in it: busybox tar sets no mode on a folder that is already there.
-_IMAGE_FILES_STAGE = ".lium-image-volumes/.image-files"
-_IMAGE_FILES_MARK = "lium-all-image-files-sent"
-_FILL_WORKSPACE_SCRIPT = f"""tmp=$(mktemp -d) && mkfifo $tmp/copy && mkdir {_IMAGE_FILES_STAGE} || exit 1
-tail -c {len(_IMAGE_FILES_MARK)} $tmp/copy > $tmp/end &
-tee $tmp/copy | {{ tar -xpf - -C {_IMAGE_FILES_STAGE} && touch $tmp/unpacked; cat >/dev/null; }}
-wait
-move() {{
-  chown "$(stat -c %u:%g "$1")" "$2" && chmod "$(stat -c %a "$1")" "$2" || exit 1
-  for file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-    if [ -e "$file" ] || [ -L "$file" ]; then mv "$file" "$2/" || exit 1; fi
-  done
-  rmdir "$1"
-}}
-files=$(find {_IMAGE_FILES_STAGE} -mindepth 1 -maxdepth 1)
-own=$files/.lium-image-volumes
-if [ -e $tmp/unpacked ] && [ "$(tr -d '\\0' < $tmp/end)" = {_IMAGE_FILES_MARK} ] &&
-  [ -z "$(find "$own" -maxdepth 1 ! -type d '(' -name '%2F*' -o -name .lium-image-volumes ')' 2>/dev/null)" ]; then
-  rm -rf "$own/.image-files"
-  if [ -d "$own" ]; then move "$own" .lium-image-volumes; fi
-  move "$files" . && rmdir {_IMAGE_FILES_STAGE}
-else
-  rm -rf {_IMAGE_FILES_STAGE}
-  exit 1
-fi"""
-
-
 def _image_volume_folders_script(folders: dict[str, str]) -> str:
     """Makes the folder of each VOLUME path (``{path: folder}``) in the workspace volume and prints the empty ones.
 
     A path inside another one (/data/sub in /data) is mounted on a directory Docker makes in the outer folder. A renter
     who empties the workspace cannot remove that one, and Docker copies the image's files only into an empty folder.
-    So an outer folder that holds nothing else is emptied first. A workspace with only empty folders of ours is reported
-    (``workspace-empty``); the folders stay, a failed edit's previous container still mounts them."""
-    lines = ["if [ -d .lium-image-volumes ]; then", f"rm -rf {_IMAGE_FILES_STAGE}"]
+    So an outer folder that holds nothing else is emptied first; the folder itself stays, a failed edit's previous
+    container still mounts it."""
+    lines = []
     for outer, folder in folders.items():
         mountpoints = set()
         for inner in folders:
@@ -5347,10 +5315,6 @@ def _image_volume_folders_script(folders: dict[str, str]) -> str:
             )
     names = " ".join(shlex.quote(folder) for folder in folders.values())
     lines += [
-        # by name: an empty folder of the renter's own beside ours is theirs
-        '[ "$(ls -A)" != .lium-image-volumes ] || find .lium-image-volumes -mindepth 1 '
-        f"| grep -qvxF -e {names.replace(' ', ' -e ')} || echo workspace-empty",
-        "fi",
         f"mkdir -p {names} || exit 1",
         f'for folder in {names}; do [ -n "$(ls -A "$folder")" ] || echo "$folder"; done',
     ]
@@ -5877,9 +5841,8 @@ class DockerService:
                     if before_flatten_retry is not None:
                         # a delete that landed meanwhile has removed the volume: the helper would make it anew
                         await before_flatten_retry()
-                    workspace = next(mount.target for mount in run_spec.volumes if mount.source == local_volume)
                     mounts, empty_folders = await self._image_volume_mounts(
-                        ssh_client, local_volume, exc.targets, default_extra, image=run_spec.image, workspace=workspace
+                        ssh_client, local_volume, exc.targets, default_extra
                     )
                     image_volumes_mounted = True
                     run_spec = dataclasses.replace(run_spec, volumes=(*run_spec.volumes, *mounts))
@@ -6086,19 +6049,11 @@ class DockerService:
                 raise
 
     async def _image_volume_mounts(
-        self,
-        ssh_client: asyncssh.SSHClientConnection,
-        local_volume: str,
-        targets: list[str],
-        default_extra: dict,
-        *,
-        image: str,
-        workspace: str,
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, targets: list[str], default_extra: dict
     ) -> tuple[list[VolumeMount], list[str]]:
         """The image's own VOLUME paths as folders of the pod's workspace volume, made here: they share its size.
         Docker copies the image's files into a folder that is still empty, as it does for a new volume. Returned with
-        the folders that are empty. A workspace with only our own empty folders in it gets the image's files here: to
-        Docker it is not empty, and without the folders a failed edit's previous container could not start again."""
+        the folders that are empty."""
         mounts = [
             VolumeMount(source=local_volume, target=target, subpath=f".lium-image-volumes/{quote(target, safe='')}")
             for target in targets
@@ -6124,23 +6079,6 @@ class DockerService:
             )
             raise RentalDockerOperationError("could not make the image's VOLUME folders in the pod's workspace volume")
         answer = str(made.stdout or "").splitlines()
-        if "workspace-empty" in answer:
-            # `-w` makes the path when the image has none; the container is never started
-            filled = await ssh_client.run(
-                f"c=$(timeout 300 /usr/bin/docker create --pull never --network none -w {shlex.quote(workspace)} "
-                f"{shlex.quote(image)} true) || exit 4; "
-                f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null && "
-                f'{{ timeout 300 /usr/bin/docker cp -L "$c":{shlex.quote(workspace)} - && printf {_IMAGE_FILES_MARK}; }} | '
-                f"timeout 300 /usr/bin/docker run --rm -i --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
-                f"sh -c {shlex.quote(_FILL_WORKSPACE_SCRIPT)}; "
-                'done=$?; timeout 60 /usr/bin/docker rm -fv "$c" >/dev/null; exit $done',
-                check=False,
-            )
-            if filled.exit_status:
-                logger.warning(
-                    _m("Emptied workspace not filled", extra=get_extra_info({**default_extra, "error": filled.stderr}))
-                )
-                raise RentalDockerOperationError("could not copy the image's files into the pod's emptied workspace volume")
         return mounts, [mount.subpath for mount in mounts if mount.subpath in answer]
 
     async def _empty_image_volume_folders(
