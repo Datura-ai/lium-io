@@ -26,7 +26,6 @@ from services.container_cleanup import ContainerCleanup
 from services.executor_connectivity.models import DindLogCause
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExecutorImageReport, ExpectedImageSnapshot
-from services.file_encrypt_service import ScrapeBinaryBuild
 from services.inspector_validation_service import InspectorValidationService
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationResult, ValidationService
@@ -166,9 +165,7 @@ class ContextServices:
 @dataclass(frozen=True)
 class ContextConfig:
     compute_rest_app_url: str
-    machine_scrape_filename: str
     machine_scrape_timeout: int
-    obfuscation_keys: Any
     # DAH-2380: per-cycle snapshot of default cache-template image_ref -> bare digest,
     # fetched from Docker Hub at job-cycle start. Empty => digest check skips (fail-open).
     default_docker_image_digests: dict[str, str]
@@ -183,11 +180,6 @@ class ContextConfig:
     port_private_key: str | None = None
     port_public_key: str | None = None
     job_batch_id: str | None = None
-    # DAH-2794: obfuscated scrape source, piped to the executor's interpreter over stdin.
-    # None => the legacy path, where the scrape is a binary uploaded by UploadFilesCheck.
-    machine_scrape_source: str | None = None
-    # DAH-5899: builds the cycle's binary on the first stdin failure; None => it is already built
-    machine_scrape_binary_build: ScrapeBinaryBuild | None = None
     # DAH-3011: True only for a never-validated executor's first, unscored verification
     # (set in PipelineFactory.build_context). The capability
     # matmul and VerifyX right-size their probes and the bandwidth gate is deferred to the first
@@ -205,9 +197,6 @@ class MemoryHealthRead:
 
 @dataclass(frozen=True)
 class ContextState:
-    upload_local_dir: str | None = None
-    upload_remote_dir: str | None = None
-    remote_dir: str | None = None
     specs: dict[str, Any] = field(default_factory=dict)
     gpu_model: str | None = None
     gpu_count: int | None = None
@@ -360,7 +349,6 @@ class Context(BaseModel):
     runner: SSHCommandRunner
     verified: dict = {}
     settings: dict = {}
-    encrypt_key: str | None = None
     # Already decrypted: pod recovery re-runs the rental start path, which opens its own
     # connection to the host rather than reusing `ssh`.
     executor_ssh_private_key: str | None = None

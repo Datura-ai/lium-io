@@ -13,13 +13,12 @@ from services.check_requests import OPEN_CHECK_REQUESTS_HASH, CheckRequestReason
 from services.miner_service import MinerService
 from services.node_check_locks import NodeOfMiner
 from services.task.models import JobResult
-from test_express_lane import (  # noqa: F401  (job_files_root is autouse)
+from test_express_lane import (
     _Harness,
     _job_result,
     _Neuron,
     _portal_executor,
     _rented_executor,
-    job_files_root,
 )
 from test_express_recheck_wave import WAVE_BATCH, _Stand
 

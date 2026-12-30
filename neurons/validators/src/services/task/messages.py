@@ -109,64 +109,7 @@ class StartGpuMonitorMessages:
     )
 
 
-class UploadFilesMessages:
-    CONFIG_MISSING = MessageTemplate(
-        event="Upload configuration missing",
-        reason="UPLOAD_CONFIG_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing upload metadata in context",
-    )
-    UPLOAD_OK = MessageTemplate(
-        event="Validation files uploaded",
-        reason="UPLOAD_OK",
-        severity="info",
-        category="prep",
-        impact="Proceed to validation",
-    )
-    UPLOAD_SKIPPED = MessageTemplate(
-        event="Validation files not uploaded",
-        reason="UPLOAD_SKIPPED",
-        severity="info",
-        category="prep",
-        impact="Proceed to validation",
-    )
-    UPLOAD_FAILED = MessageTemplate(
-        event="Failed to upload validation files",
-        reason="UPLOAD_FAILED",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Check network connectivity, disk space on executor, and SSH permissions",
-    )
-
-
 class MachineSpecMessages:
-    REMOTE_DIR_MISSING = MessageTemplate(
-        event="Remote directory not set",
-        reason="MISSING_REMOTE_DIR",
-        severity="error",
-        category="prep",
-        impact="Cannot locate scrape script",
-        remediation="Internal error - UploadFilesCheck must run before MachineSpecScrapeCheck",
-    )
-    CONFIG_MISSING = MessageTemplate(
-        event="Machine scrape configuration missing",
-        reason="SCRAPE_CONFIG_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing scrape configuration in context",
-    )
-    DECRYPT_MISSING = MessageTemplate(
-        event="SSH service unavailable",
-        reason="SCRAPE_DECRYPT_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing SSH service in context",
-    )
     # What a validator before the split reported for every scrape failure below. Kept because the
     # backend still reads it from those validators.
     SCRAPE_FAILED = MessageTemplate(

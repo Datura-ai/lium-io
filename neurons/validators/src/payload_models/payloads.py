@@ -2,7 +2,7 @@ import enum
 import posixpath
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Literal
 
 from datura.requests.base import BaseRequest
 from datura.requests.miner_requests import PodLog
@@ -201,19 +201,6 @@ class MinerJobRequestPayload(BaseModel):
     miner_coldkey: str
     miner_address: str
     miner_port: int
-
-
-class MinerJobEnryptedFiles(BaseModel):
-    encrypt_key: str
-    all_keys: dict
-    tmp_directory: str
-    machine_scrape_file_name: str
-    # DAH-2794: the same obfuscated source the binary was frozen from, so a pipeline that can
-    # deliver it over stdin needs no upload and one that cannot still has the binary.
-    machine_scrape_source: str
-    # DAH-5899: file_encrypt_service.ScrapeBinaryBuild; None when the binary is already in tmp_directory
-    machine_scrape_binary_build: Any = None
-    # score_file_name: str
 
 
 class ResourceType(BaseModel):

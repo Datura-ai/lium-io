@@ -8,7 +8,7 @@ was p50 21.4 / p90 63.5 min over 175 onboardings, floor 8.2 min (RECOVERY report
 This lane runs beside Validator.sync() in the same process. Every tick it reads the portal's bulk
 executor snapshot, picks the executors assigned to this validator that registered after the first
 cycle since start began and that no cycle has published yet, and runs the SAME pipeline the cycle
-runs — same job files, digests and image snapshot, same checks, as a first pass (DAH-3011) — on
+runs — same digests and image snapshot, same checks, as a first pass (DAH-3011) — on
 each one, alone, then publishes the result spec-only (scored_at stays None, so the backend creates
 the executor row but writes no incentive ledger row) under that cycle's job_batch_id, so its
 prod_executors row lands on the cycle's time. The next scored cycle overwrites it as today.
@@ -21,7 +21,6 @@ that appeared since its first answer to the snapshot.
 
 import asyncio
 import logging
-import os
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Container, Iterator
@@ -31,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 
 import bittensor
 from clients.validator_portal_api import PortalExecutor, ValidatorPortalAPI, start_owner_hotkeys_read
-from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
+from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodSshObservation
 from services.check_requests import (
@@ -131,9 +130,8 @@ def _cycle_batch_id_or_clock(cycle_batch_id: str) -> str:
 @dataclass
 class CycleInputs:
     """What the cycle prepared for its wave. The express lane reuses it verbatim, so an express
-    verification is the cycle's pipeline with the cycle's job files, digests and image snapshot."""
+    verification is the cycle's pipeline with the cycle's digests and image snapshot."""
 
-    encrypted_files: MinerJobEnryptedFiles
     default_image_digests: dict[str, str]
     executor_image_snapshot: ExpectedImageSnapshot | None
     # The cycle's own job_batch_id. The backend parses it into the prod_executors row's time, and
@@ -232,8 +230,7 @@ class ExpressLane:
         self.backend_client = backend_client
         self.subtensor_client = subtensor_client
         # None until the first cycle since start has completed: that cycle publishes every
-        # executor of every miner that answered and produces the job files, so nothing runs
-        # before it.
+        # executor of every miner that answered, so nothing runs before it.
         self.cycle_inputs = cycle_inputs
         self.portal_api = portal_api
         # The validator's read-only registry digest fetch (no rollout state is touched by it)
@@ -247,9 +244,6 @@ class ExpressLane:
         # Given up on this process's watch (MAX_ATTEMPTS without the miner returning them); the
         # normal cycle owns them from here. In memory on purpose: a restart may try again.
         self._left_to_cycle: set[str] = set()
-        # Job-files directory -> running verifications reading it. The validator keeps these
-        # directories when it prepares the next cycle's files (FileEncryptService).
-        self._directories_in_use: Counter[str] = Counter()
         # Self-hosted miner hotkey -> {executor id: when this lane first saw it listed}. None for
         # what the miner's first answer listed: known before this lane looked, the cycle's.
         self._self_hosted: dict[str, dict[str, datetime | None]] = {}
@@ -276,10 +270,6 @@ class ExpressLane:
         self._listed_nodes: dict[str, NodeOfMiner] = {}
         # executor id of a host whose reports resumed -> job_batch_id of the wave its check was requested in
         self._returned_hosts: dict[str, str | None] = {}
-
-    def directories_in_use(self) -> set[str]:
-        """Job-files directories a running express verification still reads."""
-        return {path for path, count in self._directories_in_use.items() if count > 0}
 
     def find_listed_node(self, executor_id: str) -> NodeOfMiner | None:
         return self._listed_nodes.get(executor_id)
@@ -663,7 +653,7 @@ class ExpressLane:
         )
 
     async def _launch(self, chosen: list[_Pending]) -> int:
-        """Start one verification per chosen executor on the cycle's current job files.
+        """Start one verification per chosen executor on the cycle's current inputs.
 
         Returns how many were started.
         """
@@ -679,26 +669,10 @@ class ExpressLane:
             )
             return 0
 
-        # Read the inputs again, after the last await: a cycle that started during the awaits
-        # above replaced them and removed the earlier job-files directory (nothing held it yet).
-        # The validator's prep is synchronous and there is no await between here and the holds
-        # below, so the directory these inputs name is the current one and each hold keeps it
-        # until its verification ends.
+        # Read the inputs again, after the last await: a cycle that started during the awaits above replaced them.
         inputs = self.cycle_inputs()
         if inputs is None:
             return 0
-        directory = inputs.encrypted_files.tmp_directory
-        if not os.path.isdir(directory):
-            # Something outside the validator removed the current cycle's files. A verification
-            # without them fails as if the node had; skip the tick instead.
-            logger.warning(
-                _m(
-                    "[express] Job files directory is missing, skipping this tick",
-                    extra=get_extra_info({"directory": directory}),
-                )
-            )
-            return 0
-
         launched = 0
         wave_results = self.miner_service.wave_results
         for pending in chosen:
@@ -734,7 +708,6 @@ class ExpressLane:
             )
             if pending.requested:
                 self._recheck_runs[pending.executor.id] += 1
-            self._directories_in_use[directory] += 1
             task = asyncio.create_task(self._verify(pending, pending.lease, miner, inputs, rented_data))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -752,7 +725,6 @@ class ExpressLane:
         # this task's Redis commands (and its children's) use the express slot, not the wave's queue
         EXPRESS_REDIS_SLOT.set(True)
         executor_id = pending.executor.id
-        directory = inputs.encrypted_files.tmp_directory
         # Counted against the node once the outcome is the node's (below); a verification the
         # validator itself spoiled is retried without spending one of MAX_ATTEMPTS.
         attempt = pending.attempts + 1
@@ -775,7 +747,7 @@ class ExpressLane:
 
         try:
             payload = MinerJobRequestPayload(
-                # The cycle whose job files this run uses, even when the next cycle starts
+                # The cycle whose inputs this run uses, even when the next cycle starts
                 # before it publishes: that cycle's wave may publish the node under its own id.
                 job_batch_id=_cycle_batch_id_or_clock(inputs.job_batch_id),
                 miner_hotkey=miner.hotkey,
@@ -791,7 +763,6 @@ class ExpressLane:
             job = await asyncio.wait_for(
                 self.miner_service.request_job_to_miner(
                     payload=payload,
-                    encrypted_files=inputs.encrypted_files,
                     rented_data=rented_data,
                     default_docker_image_digests=inputs.default_image_digests,
                     executor_image_snapshot=inputs.executor_image_snapshot,
@@ -802,19 +773,6 @@ class ExpressLane:
                 ),
                 timeout=job_timeout,
             )
-            if not os.path.isdir(directory):
-                # The hold keeps this directory across cycles, so it went away by another hand.
-                # The pipeline reports a missing upload (UploadFilesCheck, the scrape's binary
-                # fallback) as the node's failure; the node did nothing. Discard, retry later.
-                logger.warning(
-                    _m(
-                        "[express] Job files were removed during the verification, result discarded",
-                        extra=get_extra_info({**extra, "directory": directory}),
-                    )
-                )
-                record_run(ExpressRunOutcome.ERROR, "job files removed")
-                pending.not_before = time.monotonic() + RETRY_SECONDS
-                return
             pending.attempts = attempt
             # Only this executor's own result: a miner-level failure comes back under the
             # failed-miner sentinel uuid and a manual rental elsewhere on the miner is not ours.
@@ -853,9 +811,6 @@ class ExpressLane:
                     await self._end_recheck(pending)
             pending.lease = None
             self.miner_service.release_node_check(lease)
-            self._directories_in_use[directory] -= 1
-            if self._directories_in_use[directory] <= 0:
-                del self._directories_in_use[directory]
 
     async def _publish(
         self,

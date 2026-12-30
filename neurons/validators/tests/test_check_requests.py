@@ -22,12 +22,11 @@ from services.check_requests import (
     background_writes,
 )
 from services.task.availability import AvailabilityErrorCode
-from test_express_lane import (  # noqa: F401  (job_files_root is autouse)
+from test_express_lane import (
     _Harness,
     _job_result,
     _Neuron,
     _portal_executor,
-    job_files_root,
 )
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]

@@ -49,7 +49,7 @@ _REDIS_ERRORS: tuple[type[BaseException], ...] = (redis.exceptions.RedisError, O
 MAX_PORTS = 32
 MAX_PORT_TEXT_LENGTH = 64
 _RETRY_DELIVERY = "notify_failed"
-# machine_scrape.get_infiniband_ports' error when the last RDMA device is gone: with a baseline, every port is lost
+# the scrape's error when the last RDMA device is gone: with a baseline, every port is lost
 NO_DEVICES_ERROR = "lists no devices"
 
 

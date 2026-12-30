@@ -25,14 +25,13 @@ from services.task.checks import rental_probe
 from services.task.checks.rented_pod_ssh import ConnectOutcome
 from services.task.models import JobResult
 from services.task.service import HeldReset, TaskService
-from test_express_lane import (  # noqa: F401  (job_files_root is autouse)
+from test_express_lane import (
     _cycle_inputs,
     _Harness,
     _job_result,
     _Neuron,
     _portal_executor,
     _rented_executor,
-    job_files_root,
 )
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
@@ -123,7 +122,6 @@ class _Stand:
                     miner_address="192.0.2.10",
                     miner_port=8091,
                 ),
-                encrypted_files=self.harness.inputs.encrypted_files,
                 rented_data=rented,
                 default_docker_image_digests={},
             )

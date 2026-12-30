@@ -23,12 +23,11 @@ from services.telemetry_registry import (
     TelemetryRegistry,
     latest_report_key,
 )
-from test_express_lane import (  # noqa: F401
+from test_express_lane import (
     _Harness,
     _Neuron,
     _portal_executor,
     _rented_executor,
-    job_files_root,
 )
 from test_incentive_flow import _run_sync_with_jobs
 from test_telemetry_registry import TEST_ACL_HASH, checked_node, redis_socket, report  # noqa: F401
