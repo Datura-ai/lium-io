@@ -916,6 +916,10 @@ class TenantEnforcementCheck:
                                 failure=None, ssh_pub_keys=[], container_state=ContainerState.UNKNOWN
                             )
                         pod_read = reread
+                    if pod_read.main_process_exited:
+                        return _DownedPodOutcome(
+                            failure=None, ssh_pub_keys=[], container_state=ContainerState.UNKNOWN
+                        )
                     pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys or []
                     container_finished_at = diagnostics.get("container_finished_at")
                     if pod_running and isinstance(container_finished_at, str):

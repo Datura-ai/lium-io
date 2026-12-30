@@ -2601,10 +2601,10 @@ def _host_mount_read(container: str, plaintext_path: str | None) -> str:
     type name it, not where the link points. Read from the host, so it needs no `docker exec`."""
     return (
         f"p=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {shlex.quote(container)}) && "
-        f"{{ {{ [ \"$p\" = 0 ] || {{ {MAIN_PROCESS_EXITED}; }}; }} && echo unmounted || {{ [ -r /proc/$p/mountinfo ] && awk -v m={shlex.quote((plaintext_path or '').rstrip('/'))} "
+        f"{{ {{ [ \"$p\" = 0 ] || {{ {MAIN_PROCESS_EXITED}; }}; }} && echo unmounted || {{ t=$(cat /proc/$p/mountinfo) && [ -n \"$t\" ] && printf '%s\\n' \"$t\" | awk -v m={shlex.quote((plaintext_path or '').rstrip('/'))} "
         f"-v c={_LIUM_CIPHER_MOUNT} "
         "'{t=\"\"; s=\"\"; for (i = 7; i < NF; i++) if ($i == \"-\") {t=$(i+1); s=$(i+2); break}} "
-        "$5 == m || (t == \"fuse.gocryptfs\" && s == c) {f=1} END {print f ? \"mounted\" : \"unmounted\"}' /proc/$p/mountinfo; }; }"
+        "$5 == m || (t == \"fuse.gocryptfs\" && s == c) {f=1} END {print f ? \"mounted\" : \"unmounted\"}'; }; }"
     )
 
 

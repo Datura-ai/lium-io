@@ -1226,10 +1226,11 @@ async def test_tenant_enforcement_hands_recovery_the_backend_plaintext_path(cont
     assert recovery_kwargs["local_volume_path"] == "/workspace"
 
 
+@pytest.mark.parametrize("exited_again", [False, True])
 @pytest.mark.asyncio
-async def test_tenant_enforcement_reports_recovery_to_the_backend(context_factory):
-    # the renter has to learn their pod went down because the provider's host restarted
-    ssh = DummySSHClient(pod_running=False, ssh_keys=["ssh-rsa recovered"])
+async def test_tenant_enforcement_reports_recovery_to_the_backend(context_factory, exited_again):
+    # the renter has to learn their pod went down because the provider's host restarted; not of a pod that is no use yet
+    ssh = (NotEnteredPodSSHClient if exited_again else DummySSHClient)(pod_running=False, ssh_keys=["ssh-rsa recovered"])
     docker = AsyncMock()
 
     async def bring_pod_back_up(**kwargs):
@@ -1243,7 +1244,8 @@ async def test_tenant_enforcement_reports_recovery_to_the_backend(context_factor
     result = await TenantEnforcementCheck().run(ctx)
 
     assert result.passed is True
-    assert backend.host_reboot_recoveries == [("pod-1", ssh.container_finished_at)]
+    assert _pod_states(result)["pod-1"] == ("unknown" if exited_again else "running")
+    assert backend.host_reboot_recoveries == ([] if exited_again else [("pod-1", ssh.container_finished_at)])
 
 
 @pytest.mark.asyncio
@@ -1769,9 +1771,9 @@ class NotEnteredPodSSHClient(DummySSHClient):
         if "authorized_keys" in command:
             result.exit_status = 126
             result.stdout = "OCI runtime exec failed: process_linux.go:119: executing setns process caused: exit status 1"
-        elif "/proc/$p/mountinfo" in command:
+        elif "/proc/$p/task/" in command:
             result.exit_status = 0 if self.main_process_exited else 1
-        elif "{{json .State}}" in command:
+        elif "{{json .State}}" in command and self.pod_running:
             result.stdout = json.dumps({"Status": "running"})
         return result
 

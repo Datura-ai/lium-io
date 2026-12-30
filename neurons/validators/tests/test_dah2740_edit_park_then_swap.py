@@ -3302,7 +3302,7 @@ def test_the_mount_read_finds_the_encrypted_mount_wherever_the_workspace_resolve
     command = (
         commands[0]
         .replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", "echo 4242")
-        .replace("/proc/$p/mountinfo", f"{tmp_path}/proc/$p/mountinfo")
+        .replace("/proc/$p", f"{tmp_path}/proc/$p")
     )
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
 

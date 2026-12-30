@@ -11586,12 +11586,15 @@ async def test_recover_parked_retries_after_a_policy_failure_before_the_rename(d
 
 
 @pytest.mark.parametrize(
-    "start_error, expected_parked_again",
+    "start_error, expected_parked_again, listed",
     [
-        pytest.param(RuntimeError("gocryptfs remount failed"), True, id="remount_failure_parks_again"),
+        pytest.param(RuntimeError("gocryptfs remount failed"), True, "pod_pod-1__prev", id="remount_failure_parks_again"),
+        # its exit time is now after the host's boot: only the parked name lets the next cycle find it
+        pytest.param(RuntimeError("gocryptfs remount failed"), True, "pod_pod-1", id="own_start_failed_parks"),
         pytest.param(
             RuntimeError("VolumeDriver.Mount: cannot create mount point dir /mnt/vloopback/v: file exists"),
             False,
+            "pod_pod-1__prev",
             id="stale_mount_error_keeps_the_name",
         ),
         pytest.param(
@@ -11600,22 +11603,28 @@ async def test_recover_parked_retries_after_a_policy_failure_before_the_rename(d
                 "device or resource busy"
             ),
             False,
+            "pod_pod-1__prev",
             id="stale_cgroup_error_keeps_the_name",
         ),
     ],
 )
 @pytest.mark.asyncio
 async def test_recover_parked_stops_and_parks_again_when_the_start_fails(
-    docker_service, monkeypatch, start_error, expected_parked_again
+    docker_service, monkeypatch, start_error, expected_parked_again, listed
 ):
+    async def start(**kwargs):
+        if kwargs.get("own_start_ran") is not None:
+            kwargs["own_start_ran"].set()
+        raise start_error
+
     kwargs, ssh_client, _start, stop, _repair = _parked_recovery(
-        docker_service, monkeypatch, "c0ffee pod_pod-1__prev\n", start=AsyncMock(side_effect=start_error)
+        docker_service, monkeypatch, f"c0ffee {listed}\n", start=AsyncMock(side_effect=start)
     )
 
-    assert await docker_service.recover_parked_pod_container(**kwargs) is False
+    assert await docker_service.recover_parked_pod_container(**kwargs, start_stopped=True) is False
 
     stop.assert_awaited_once()
-    expected = ["/usr/bin/docker rename c0ffee pod_pod-1"]
+    expected = ["/usr/bin/docker rename c0ffee pod_pod-1"] if listed != "pod_pod-1" else []
     if expected_parked_again:
         expected.append("/usr/bin/docker rename c0ffee pod_pod-1__prev")
     assert _renames(ssh_client) == expected
@@ -11653,23 +11662,6 @@ async def test_recover_parked_never_stops_a_pod_it_did_not_start(docker_service,
 
     stop.assert_not_awaited()
     assert not any(command.endswith("__prev") for command in _renames(ssh_client))
-
-
-@pytest.mark.asyncio
-async def test_recover_parked_parks_a_pod_whose_own_start_failed(docker_service, monkeypatch):
-    # its exit time is now after the host's boot: only the parked name lets the next cycle find it
-    async def start(**kwargs):
-        kwargs["own_start_ran"].set()
-        raise RuntimeError("gocryptfs remount failed")
-
-    kwargs, ssh_client, _start, stop, _repair = _parked_recovery(
-        docker_service, monkeypatch, "c0ffee pod_pod-1\n", start=AsyncMock(side_effect=start)
-    )
-
-    assert await docker_service.recover_parked_pod_container(**kwargs, start_stopped=True) is False
-
-    stop.assert_awaited_once()
-    assert _renames(ssh_client) == ["/usr/bin/docker rename c0ffee pod_pod-1__prev"]
 
 
 @pytest.mark.asyncio
@@ -12469,17 +12461,25 @@ async def test_encrypted_volume_mount_missing_when_docker_refuses_the_exec(
 
 
 @pytest.mark.asyncio
-async def test_a_mount_that_cannot_be_read_is_logged_with_dockers_answer(monkeypatch):
-    # DAH-9149: a Reboot was refused for it, and nothing said why
+async def test_an_unreadable_mount_of_a_running_process_is_unknown_and_logged(monkeypatch):
+    # DAH-9149: never "unmounted", or an edit would bring a mounted pod back without its volume
     logged = Mock()
     monkeypatch.setattr(docker_service_module.logger, "warning", logged)
     swap = docker_service_module._EditSwap(Mock(), "pod_pod-1", {})
     swap.plaintext_path = "/root"
-    swap._run = AsyncMock(return_value=_make_ssh_command_result(1, "", "No such container: pod_pod-1"))
+    host = f"docker() {{ echo {os.getpid()}; }}; pgrep() {{ :; }}; cat() {{ echo 'read failed' >&2; return 1; }}; "
+
+    async def run(command, **_):
+        done = subprocess.run(
+            ["sh", "-c", host + command.replace("/usr/bin/docker", "docker")], capture_output=True, text=True, timeout=10
+        )
+        return _make_ssh_command_result(done.returncode, done.stdout, done.stderr)
+
+    swap._run = run
 
     assert await swap._plaintext_mounted("pod_pod-1") is None
     extra = logged.call_args.args[0].extra
-    assert (extra["exit_status"], extra["stderr"]) == (1, "No such container: pod_pod-1")
+    assert extra["exit_status"] == 1 and "read failed" in extra["stderr"]
 
 
 @pytest.mark.asyncio
