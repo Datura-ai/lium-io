@@ -13131,11 +13131,19 @@ class DockerService:
             # outlasts the timeout the log stays, and the check measures nothing
             await ssh_client.run(f"rm -f {log}")
 
+        low = False
+
+        async def read_disk() -> None:
+            nonlocal low
+            low = await _image_disk_is_low(ssh_client)
+
         # The delete waits for this. A node too busy to answer in time keeps the download: its own watch reads the disk.
-        async with asyncio.timeout(15):
-            _, low = await asyncio.gather(hand_over(), _image_disk_is_low(ssh_client))
-        if low:
-            await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=5)
+        try:
+            async with asyncio.timeout(15):
+                await asyncio.gather(hand_over(), read_disk())
+        finally:
+            if low:
+                await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=5)
 
     def _explain_container_killed_during_bootstrap(
         self,

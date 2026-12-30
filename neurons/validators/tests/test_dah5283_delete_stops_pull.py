@@ -130,6 +130,25 @@ async def test_a_node_too_busy_to_answer_keeps_the_download(monkeypatch):
     assert END_KEPT_PULL not in commands
 
 
+@pytest.mark.asyncio
+async def test_a_stalled_handoff_still_ends_the_download_on_a_full_disk(monkeypatch):
+    """DAH-8833 review: the handoff ran out of time after the disk had already been read as low."""
+    timeout = asyncio.timeout
+    monkeypatch.setattr(asyncio, "timeout", lambda _: timeout(0.1))
+    monkeypatch.setattr("services.docker_service._image_disk_is_low", AsyncMock(return_value=True))
+    ssh_client = Mock(run=AsyncMock(side_effect=_stalls_unless_it_ends_the_pull))
+
+    with pytest.raises(TimeoutError):
+        await DockerService._leave_pull(ssh_client, Mock(aclose=AsyncMock()), _payload())
+
+    assert ssh_client.run.await_args.args[0] == END_KEPT_PULL
+
+
+async def _stalls_unless_it_ends_the_pull(command, **_):
+    if command != END_KEPT_PULL:
+        await asyncio.sleep(30)
+
+
 @pytest.mark.parametrize(
     ("running", "free_gb", "used_gb", "goes_on"),
     [
