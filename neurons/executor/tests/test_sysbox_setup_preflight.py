@@ -8,6 +8,7 @@ on PATH and the files it reads (/proc/modules, /etc/os-release, /etc/docker/daem
 under a fixture SYSBOX_SETUP_HOST_ROOT. The check functions are sourced with SYSBOX_SETUP_LIB=1.
 """
 
+import json
 import os
 import re
 import shutil
@@ -143,13 +144,15 @@ STUBS = {
     # records "<seconds> <command>" in .stub-docker/timeouts, then runs the command
     "timeout": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/timeouts"\nshift\nexec "$@"\n',
     "systemctl": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/systemctl"\n',
-    # `ip route` gives the default route; `ip route get X` routes X via it unless STUB_IP_LOCAL names X (a local subnet)
+    # `ip route` gives the default route; `ip route get X` routes X via it unless X matches STUB_IP_LOCAL (a local subnet);
+    # `ip route show root NET` names a route inside NET when NET matches STUB_IP_PART
     "ip": textwrap.dedent(
         """\
         #!/bin/bash
         case "$1 $2" in
             "route ") echo "default via 192.0.2.1 dev eth0" ;;
-            "route get") if [ "${STUB_IP_LOCAL:-}" = "$3" ]; then echo "$3 dev br0 src $3"; else echo "$3 via 192.0.2.1 dev eth0"; fi ;;
+            "route get") if [[ "$3" =~ ^(${STUB_IP_LOCAL:-none}) ]]; then echo "$3 dev br0 src $3"; else echo "$3 via 192.0.2.1 dev eth0"; fi ;;
+            "route show") if [[ "$4" =~ ^(${STUB_IP_PART:-none}) ]]; then echo "${4%.0.0/16}.16.0/20 dev eth0"; fi ;;
         esac
         """
     ),
@@ -953,14 +956,53 @@ def test_seed_leaves_daemon_json_alone_without_containers(tmp_path):
     assert not (tmp_path / "root/etc/docker/daemon.json").exists()
 
 
-def test_seed_stops_when_the_sysbox_subnet_is_a_local_network(tmp_path):
+# (local for `ip route get`, partly local, bip and pool the setup writes)
+@pytest.mark.parametrize(
+    ("local", "part", "bip", "pool"),
+    [
+        (r"192\.0", "", "172.31.2.1/24", "198.51.100.0/24"),
+        (r"198\.51", "", "192.0.2.1/24", "172.31.100.0/24"),
+        (r"192\.0|198\.51", r"172\.31", "172.30.2.1/24", "172.29.100.0/24"),
+    ],
+    ids=["bip_taken", "pool_taken", "both_taken_and_part_of_the_first_free_one"],
+)
+def test_seed_takes_a_free_subnet_when_the_sysbox_one_is_a_local_network(tmp_path, local, part, bip, pool):
     result = run_check(
         tmp_path,
         SEED,
-        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": "198.51.100.0"},
+        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": local, "STUB_IP_PART": part},
+        with_jq=True,
+    )
+    assert result.rc == 0, result.output
+    text = _daemon_json(tmp_path)
+    assert all(key.search(text) for key in SYSBOX_NET_KEYS), text
+    config = json.loads(text)
+    assert (config["bip"], config["default-address-pools"]) == (bip, [{"base": pool, "size": 24}])
+
+
+@pytest.mark.parametrize(
+    ("local", "owner", "added"),
+    [
+        (r"192\.0", {"default-address-pools": [{"base": "172.31.0.0/16", "size": 24}]}, {"bip": "172.30.2.1/24"}),
+        (r"192\.0|198\.51", {"bip": "203.0.113.1/24"}, {"default-address-pools": [{"base": "172.31.100.0/24", "size": 24}]}),
+    ],
+)
+def test_seed_chooses_only_the_missing_subnet_outside_the_owner_ranges(tmp_path, local, owner, added):
+    env = {"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": local}
+    files = {"etc/docker/daemon.json": json.dumps(owner)}
+    result = run_check(tmp_path, SEED, env=env, files=files, with_jq=True)
+    assert result.rc == 0, result.output
+    assert json.loads(_daemon_json(tmp_path)) == {**owner, **added}
+
+
+def test_seed_stops_when_no_subnet_is_free(tmp_path):
+    result = run_check(
+        tmp_path,
+        SEED,
+        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": r"[0-9]"},
         files={"etc/docker/daemon.json": "{}"},
         with_jq=True,
     )
     assert result.rc == 1
-    assert "overlaps a local network" in result.output
+    assert "No free subnet for Docker" in result.output
     assert _daemon_json(tmp_path) == "{}"
