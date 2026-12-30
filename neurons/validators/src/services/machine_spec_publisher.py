@@ -139,6 +139,9 @@ class MachineSpecPublisher:
         # DAH-8886: JobResult.run_id of the newest delivered check of each node, and of the newest delivered with a score
         self.newest_published_run_id: dict[NodeOfMiner, int] = {}
         self.newest_scored_run_id: dict[NodeOfMiner, int] = {}
+        # executors (lower case) that passed their last check, by the last published cycle and the express checks
+        # after it; None until the first cycle since start is published
+        self.passing_executor_ids: set[str] | None = None
         # one report of a node at a time; a lock nobody holds or waits for is dropped
         self._publish_locks: WeakValueDictionary[NodeOfMiner, asyncio.Lock] = WeakValueDictionary()
 
@@ -169,6 +172,24 @@ class MachineSpecPublisher:
                 or result.run_id <= self.newest_scored_run_id.get(node, 0)
             )
         )
+
+    def note_cycle_results(self, publication: dict[str, list[JobResult]], withheld_executor_ids: set[str]) -> None:
+        # the whole set anew: a node without a result is not passing, one with a withheld result keeps the benefit of the doubt
+        passing_executor_ids = set(withheld_executor_ids)
+        for miner_hotkey, results in publication.items():
+            for result in results:
+                node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+                is_older_than_express_check = self._express_passed_after_miner_answer(result, miner_hotkey) or (
+                    result.run_id is not None and result.run_id < self.newest_published_run_id.get(node, 0)
+                )
+                passed = (
+                    node.executor_id in self.express_published
+                    if is_older_than_express_check
+                    else result.score > 0 or result.job_score > 0
+                )
+                if passed:
+                    passing_executor_ids.add(node.executor_id)
+        self.passing_executor_ids = passing_executor_ids
 
     async def publish_machine_specs(
         self,
@@ -281,6 +302,10 @@ class MachineSpecPublisher:
                 self.express_published[node.executor_id] = result.job_batch_id
                 self.express_published_miner[node.executor_id] = miner_hotkey
                 self.express_passed_at[node.executor_id] = time.monotonic()
+                if self.passing_executor_ids is not None:
+                    self.passing_executor_ids.add(node.executor_id)
+            elif receivers and is_express_run and self.passing_executor_ids is not None:
+                self.passing_executor_ids.discard(node.executor_id)
             # review 4510532986: recorded only once published, so a failed publish leaves the backend's list in place
             published_key = (miner_hotkey, node.executor_id)
             if remember_availability and result.availability_errors is not None:
