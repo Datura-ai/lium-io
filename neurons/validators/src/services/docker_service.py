@@ -22,7 +22,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache, partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, NamedTuple, TypeVar
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -5293,6 +5293,37 @@ def pod_seccomp_profile() -> str:
 _DIND_STOP_ATTEMPTS = 3
 
 
+def _image_volume_folders_script(folders: dict[str, str]) -> str:
+    """Makes the folder of each VOLUME path (``{path: folder}``) in the workspace volume and prints the empty ones.
+
+    A path inside another one (/data/sub in /data) is mounted on a directory Docker makes in the outer folder. A renter
+    who empties the workspace cannot remove that one, and Docker copies the image's files only into an empty folder.
+    So an outer folder that holds nothing else is emptied first, and so is a workspace with only empty folders of ours."""
+    lines = ["if [ -d .lium-image-volumes ]; then"]
+    for outer, folder in folders.items():
+        mountpoints = set()
+        for inner in folders:
+            if inner.startswith(f"{outer}/"):
+                path = PurePosixPath(inner[len(outer) + 1 :])
+                mountpoints |= {f"{folder}/{part}" for part in (path, *path.parents[:-1])}
+        if mountpoints:
+            deepest_first = [shlex.quote(path) for path in sorted(mountpoints, reverse=True)]
+            lines.append(
+                f"find {shlex.quote(folder)} -mindepth 1 2>/dev/null | grep -qvxF -e {' -e '.join(deepest_first)} "
+                f"|| rmdir {' '.join(deepest_first)} 2>/dev/null"
+            )
+    names = " ".join(shlex.quote(folder) for folder in folders.values())
+    lines += [
+        # rmdir takes only empty ones
+        '[ "$(ls -A)" != .lium-image-volumes ] || rmdir .lium-image-volumes/* .lium-image-volumes 2>/dev/null',
+        '[ -n "$(ls -A)" ] || { echo workspace-empty; exit 0; }',
+        "fi",
+        f"mkdir -p {names} || exit 1",
+        f'for folder in {names}; do [ -n "$(ls -A "$folder")" ] || echo "$folder"; done',
+    ]
+    return "\n".join(lines)
+
+
 class DockerService:
     def __init__(
         self,
@@ -5771,6 +5802,7 @@ class DockerService:
         remaps = 0
         own_leftover_removed = False
         image_volumes_mounted = False
+        empty_folders: list[str] = []  # of the image's VOLUME paths: Docker fills them at the create
         if run_spec.network:
             run_spec.network_id = await self._guard_pod_network_before_start(
                 docker_client=docker_client,
@@ -5799,13 +5831,23 @@ class DockerService:
                 # another create's labelled container under the pod's name: kept, resumed or not
                 raise _SameNameContainerKept(str(exc)) from exc
             except Exception as exc:
+                if (
+                    empty_folders
+                    and created_container_id(exc) is None
+                    and "no space left on device" in str(exc).lower()
+                ):
+                    # Docker copies an image's files only into an empty folder: half a copy would stay half for good
+                    await self._empty_image_volume_folders(ssh_client, local_volume, empty_folders, default_extra)
                 if isinstance(exc, UncoveredImageVolumes) and local_volume and not image_volumes_mounted:
-                    image_volumes_mounted = True
                     await clear_failed_container(exc, "IMAGE_VOLUME_RETRY_RM_FAILED")
                     if before_flatten_retry is not None:
                         # a delete that landed meanwhile has removed the volume: the helper would make it anew
                         await before_flatten_retry()
-                    mounts = await self._image_volume_mounts(ssh_client, local_volume, exc.targets, default_extra)
+                    mounts, empty_folders = await self._image_volume_mounts(
+                        ssh_client, local_volume, exc.targets, default_extra
+                    )
+                    # none: the workspace is empty again, so the next run fills it from the image and is refused once more
+                    image_volumes_mounted = bool(mounts)
                     run_spec = dataclasses.replace(run_spec, volumes=(*run_spec.volumes, *mounts))
                     attempt += 1
                     continue
@@ -6011,18 +6053,21 @@ class DockerService:
 
     async def _image_volume_mounts(
         self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, targets: list[str], default_extra: dict
-    ) -> list[VolumeMount]:
+    ) -> tuple[list[VolumeMount], list[str]]:
         """The image's own VOLUME paths as folders of the pod's workspace volume, made here: they share its size.
-        Docker copies the image's files into a folder that is still empty, as it does for a new volume."""
+        Docker copies the image's files into a folder that is still empty, as it does for a new volume. Returned with
+        the folders that are empty; no mounts when only our own empty folders were left in the workspace: they are gone
+        then, and Docker fills the workspace itself from the image at the next create."""
         mounts = [
             VolumeMount(source=local_volume, target=target, subpath=f".lium-image-volumes/{quote(target, safe='')}")
             for target in targets
         ]
+        script = _image_volume_folders_script({mount.target: mount.subpath for mount in mounts})
         volume = shlex.quote(local_volume)
         command = (
             f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "  # a run would make a deleted one anew
-            f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v {ALPINE_HELPER_IMAGE} "
-            f"mkdir -p {' '.join(shlex.quote(f'/v/{mount.subpath}') for mount in mounts)}"
+            f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
+            f"sh -c {shlex.quote(script)}"
         )
         made = await ssh_client.run(command, check=False)
         # an edit's first mount of the volume since the old container stopped: repaired once, as the pod's own start is
@@ -6037,7 +6082,26 @@ class DockerService:
                 _m("Image volume folders not made", extra=get_extra_info({**default_extra, "error": made.stderr}))
             )
             raise RentalDockerOperationError("could not make the image's VOLUME folders in the pod's workspace volume")
-        return mounts
+        answer = str(made.stdout or "").splitlines()
+        if "workspace-empty" in answer:
+            return [], []
+        return mounts, [mount.subpath for mount in mounts if mount.subpath in answer]
+
+    async def _empty_image_volume_folders(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, folders: list[str], default_extra: dict
+    ) -> None:
+        """Takes a cut-off copy out of folders that were empty before the create; the folders stay."""
+        volume = shlex.quote(local_volume)
+        emptied = await ssh_client.run(
+            f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+            f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
+            f"find {' '.join(shlex.quote(folder) for folder in folders)} -mindepth 1 -delete",
+            check=False,
+        )
+        if emptied.exit_status:
+            logger.warning(
+                _m("Image volume folders not emptied", extra=get_extra_info({**default_extra, "error": emptied.stderr}))
+            )
 
     async def _flatten_rental_image(
         self,
