@@ -944,6 +944,16 @@ async def _build(svc, monkeypatch, esl):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase, step", [("egress", "build_egress_setup"), ("build", "docker_build"), ("export", "build_export")]
+)
+async def test_custom_build_reports_the_output_limit(svc, monkeypatch, phase, step):
+    reason = "Command output over the limit"
+    result = await _build(svc, monkeypatch, _make_esl(**{phase: (False, reason)}))
+    assert result == (False, step, reason)
+
+
+@pytest.mark.asyncio
 async def test_a_build_exec_killed_with_its_dind_is_an_interrupted_build(
     svc, monkeypatch
 ):

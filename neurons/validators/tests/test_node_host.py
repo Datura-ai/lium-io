@@ -5,6 +5,7 @@ import socket
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 
 import aiohttp
 import asyncssh
@@ -795,23 +796,8 @@ class _OpenServer(asyncssh.SSHServer):
         return False
 
 
-@pytest.mark.asyncio
-async def test_command_output_is_decoded_leniently_and_bounded(monkeypatch):
-    from services.docker_service import DockerService
-
-    monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT_BYTES", 5_000_000)
-
-    async def handle(process):
-        try:
-            if process.command == "flood":
-                while True:
-                    process.stdout.write(b"x" * 65536)
-                    await process.stdout.drain()
-            process.stdout.write(b"caf\xe9\n" if process.command == "latin-1" else b"fine\n")
-            process.exit(0)
-        except (asyncssh.Error, OSError):
-            pass  # the client ended the flood
-
+@asynccontextmanager
+async def _command_connection(monkeypatch, handle):
     server = await asyncssh.listen(
         "127.0.0.1",
         0,
@@ -827,16 +813,104 @@ async def test_command_output_is_decoded_leniently_and_bounded(monkeypatch):
             asyncio.timeout(20),
             node_host.node_ssh_connect("127.0.0.1", port, known_hosts=None, username="root") as ssh,
         ):
-            latin = await ssh.run("latin-1")
-            flood = await ssh.run("flood")
-            streamed = await DockerService(None, None, None).execute_and_stream_logs(
-                ssh, "flood", "build", "Building", raise_exception=False
-            )
-            fine = await ssh.run("fine", check=True)
+            yield ssh
     finally:
         server.close()
 
+
+@pytest.mark.asyncio
+async def test_command_output_is_decoded_leniently_and_bounded(monkeypatch):
+    from services.docker_service import DockerService
+
+    monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT", 5_000_000)
+
+    async def handle(process):
+        try:
+            if process.command == "flood":
+                while True:
+                    process.stdout.write(b"x" * 65536)
+                    await process.stdout.drain()
+            process.stdout.write(b"caf\xe9\n" if process.command == "latin-1" else b"fine\n")
+            process.exit(0)
+        except (asyncssh.Error, OSError):
+            pass  # the client ended the flood
+
+    async with _command_connection(monkeypatch, handle) as ssh:
+        latin = await ssh.run("latin-1")
+        with pytest.raises(node_host.CommandOutputLimitError):
+            await ssh.run("flood")
+        streamed = await DockerService(None, None, None).execute_and_stream_logs(
+            ssh, "flood", "build", "Building", raise_exception=False
+        )
+        fine = await ssh.run("fine", check=True)
+
     assert (latin.exit_status, latin.stdout) == (0, "caf\ufffd\n")
-    assert flood.exit_status is None and 0 < len(flood.stdout) <= 5_000_000
     assert streamed == (False, "Command output over the limit")
     assert fine.stdout == "fine\n"
+
+
+@pytest.mark.asyncio
+async def test_checked_inventory_requires_the_whole_listing(monkeypatch):
+    row = b"/pod_a abc true no 1G 0 \n"
+    monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT", len(row))
+
+    async def handle(process):
+        process.stdout.write(row)
+        process.stdout.write(b"/pod_b def true no 2G 0 \n")
+        process.exit(0)
+
+    async with _command_connection(monkeypatch, handle) as ssh:
+        with pytest.raises(node_host.CommandOutputLimitError):
+            await ssh.run("inventory", check=True)
+
+
+@pytest.mark.asyncio
+async def test_the_output_limit_counts_both_streams(monkeypatch):
+    monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT", 5)
+
+    async def handle(process):
+        process.stdout.write(b"xxxx")
+        process.stderr.write(b"xx")
+        process.exit(0)
+
+    async with _command_connection(monkeypatch, handle) as ssh:
+        with pytest.raises(node_host.CommandOutputLimitError):
+            await ssh.run("both")
+
+
+@pytest.mark.asyncio
+async def test_each_inspector_reply_has_its_own_output_budget(monkeypatch):
+    from services import inspector_validation_service as inspector
+
+    monkeypatch.setattr(node_host, "MAX_COMMAND_OUTPUT", 64)
+    monkeypatch.setattr(inspector, "sha256_from_path", lambda path: "checksum")
+    monkeypatch.setattr(inspector.InspectorValidator, "load_library", lambda path: None)
+    service = inspector.InspectorValidationService(response_max_bytes=128, stderr_capture_max_bytes=0)
+
+    async def handle(process):
+        for _ in range(2):
+            await process.stdin.readline()
+            process.stdout.write(b'{"ok":true,"result":"' + b"x" * 80 + b'"}\n')
+        process.exit(0)
+
+    async with _command_connection(monkeypatch, handle) as ssh:
+        async with ssh.create_process("inspector") as process:
+            for cmd in ("handshake-reply", "execute"):
+                assert await service._send_message(process, {"cmd": cmd}) == "x" * 80
+
+
+@pytest.mark.asyncio
+async def test_streamer_drains_stderr_while_stdout_is_open(monkeypatch):
+    from services.docker_service import DockerService
+
+    async def handle(process):
+        process.stderr.write(b"warning\n" * 2048)
+        process.stdout.write(b"finished\n")
+        process.exit(0)
+
+    service = DockerService(None, None, None)
+    async with _command_connection(monkeypatch, handle) as ssh:
+        async with ssh.create_process("warnings", window=4096) as process:
+            status, error = await service._stream_process_output(process, "build")
+    assert not status and error == "warning\n" * 2048
+    assert any(log["log_text"] == "finished" for log in service.logs_queue)

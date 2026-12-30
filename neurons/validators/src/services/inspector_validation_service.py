@@ -608,6 +608,8 @@ class InspectorValidationService:
 
     async def _send_message(self, process, payload: dict[str, Any]) -> str:
         cmd = str(payload.get("cmd", ""))
+        if hasattr(process, "output_limit"):
+            process.output_limit = process.received + self.response_max_bytes + self.stderr_capture_max_bytes
         process.stdin.write(json.dumps(payload) + "\n")
         line = await self._read_response_line(process, cmd)
 

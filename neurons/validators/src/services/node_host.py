@@ -473,23 +473,38 @@ def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.Clie
     )
 
 
-MAX_COMMAND_OUTPUT_BYTES = 32 * 1024 * 1024  # of one command, stdout and stderr together; our commands print far less
+MAX_COMMAND_OUTPUT = 32 * 1024 * 1024  # characters of one command, stdout and stderr together; ours print far less
+COMMAND_OUTPUT_LIMIT = "Command output over the limit"
+
+
+class CommandOutputLimitError(asyncssh.Error):
+    """The command ended before all of its output could be read."""
 
 
 class _BoundedProcess(asyncssh.SSHClientProcess):
-    """Ends a command printing more than MAX_COMMAND_OUTPUT_BYTES: what came until then, and no exit status."""
+    """A command with a shared stdout and stderr budget."""
 
     received = 0
     output_limit_exceeded = False
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.output_limit = MAX_COMMAND_OUTPUT
+
     def data_received(self, data, datatype) -> None:
         self.received += len(data)
-        if self.received <= MAX_COMMAND_OUTPUT_BYTES:
+        if self.received <= self.output_limit:
             super().data_received(data, datatype)
         elif not self.output_limit_exceeded:
             self.output_limit_exceeded = True
-            logger.warning(_m("Command output over the limit, ended", extra=get_extra_info({"limit": MAX_COMMAND_OUTPUT_BYTES})))
+            logger.warning(_m("Command output over the limit, ended", extra=get_extra_info({"limit": self.output_limit})))
             self.channel.abort()
+
+    async def wait(self, check: bool = False, timeout: float | None = None) -> asyncssh.SSHCompletedProcess:
+        result = await super().wait(check, timeout)
+        if self.output_limit_exceeded:
+            raise CommandOutputLimitError(0, COMMAND_OUTPUT_LIMIT)
+        return result
 
 
 def _bounded(connection):
