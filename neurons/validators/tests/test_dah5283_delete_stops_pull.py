@@ -113,13 +113,30 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
     assert (END_KEPT_PULL in commands[: commands.index("build")]) == joins
 
 
+@pytest.mark.asyncio
+async def test_a_node_too_busy_to_answer_keeps_the_download(monkeypatch):
+    """DAH-8833: the disk read outlasted the handoff's time, and the download it had just saved was ended."""
+    timeout = asyncio.timeout
+    monkeypatch.setattr(asyncio, "timeout", lambda _: timeout(0.1))
+    monkeypatch.setattr("services.docker_service._image_disk_is_low", lambda _: asyncio.sleep(30))
+    ssh_client, docker = Mock(run=AsyncMock()), Mock(aclose=AsyncMock())
+
+    with pytest.raises(TimeoutError):
+        await DockerService._leave_pull(ssh_client, docker, _payload())
+
+    docker.aclose.assert_awaited_once()
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert commands[-1].startswith(f"rm -f {KEPT_PULL_LOG}")
+    assert END_KEPT_PULL not in commands
+
+
 @pytest.mark.parametrize(
     ("running", "free_gb", "used_gb", "goes_on"),
     [
         (_WATCH_KEPT_PULL, 101, 900, True),  # its own shell is no speed check
         (f"{KEPT_PULL} renter/lium_dl_net:verifyx-worker", 101, 900, True),  # nor is an image's name
         ("python /root/app/src/verifyx_executor.py --seed 1", 101, 900, False),
-        ("/usr/local/bin/liumd run", 101, 900, False),
+        ("/usr/local/bin/liumd run", 101, 900, True),  # reads facts every cycle; its VerifyX step has the worker below
         ("/usr/local/bin/liumd verifyx-worker", 101, 900, False),
         (download_speed_command(False), 101, 900, False),
         ("sshd", 99, 100, False),

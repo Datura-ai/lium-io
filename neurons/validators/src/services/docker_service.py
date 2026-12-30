@@ -3656,11 +3656,11 @@ class _InflightCreateRegistry:
 # Redis if the two ever land in different processes.
 inflight_creates = _InflightCreateRegistry()
 
-# DAH-8833: ends a kept pull ($p) while a speed check runs on the node (VerifyX over SSH or liumd, the container
+# DAH-8833: ends a kept pull ($p) while a speed check runs on the node (VerifyX over SSH or liumd's worker, the container
 # download probe; before its sample each waits for that end, END_KEPT_PULL) or past the limits of `_image_disk_is_low`:
 # the executor container's `/` is on Docker's disk. The pattern matches neither its own shell nor an image's name.
 _WATCH_KEPT_PULL = (
-    "while kill -0 $p && ! pgrep -f 'verifyx_executor.py --see[d]|liumd ru[n]| verifyx-worke[r]|lium_dl_net nam[e]' && "
+    "while kill -0 $p && ! pgrep -f 'verifyx_executor.py --see[d]| verifyx-worke[r]|lium_dl_net nam[e]' && "
     "df -P -B1 / | awk 'NR==2 "
     f"{{ok = $4 >= {DPHN_CACHE_LISTING_FLOOR_GB * 1024**3} && $3*100 <= {MAX_DISK_UTILIZATION_PERCENT}*($3+$4)}} "
     "END {exit !ok}'; do sleep 1; done; kill $p"
@@ -13105,28 +13105,28 @@ class DockerService:
         """
         if payload.workload_kind == WorkloadKind.FILLER or payload.docker_username:
             return await docker_client.aclose()
-        low = True
-        try:
-            async with asyncio.timeout(15):  # the delete waits for this
-                try:
-                    _kept_pulls[executor_key(payload)] = payload.docker_image
-                    log = executor_payload.KEPT_PULL_LOG + secrets.token_hex(4)
-                    pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
-                    # it has joined once it lists the layers; it is gone when a speed check runs
-                    await ssh_client.run(
-                        f"nohup sh -c {shlex.quote(pull)} >{log} 2>&1 </dev/null & "
-                        f"for i in $(seq 40); do sleep 0.2; kill -0 $! && ! grep -q 'fs layer' {log} || break; done"
-                    )
-                finally:
-                    await docker_client.aclose()
-                # a speed check that starts meanwhile waits for this (END_KEPT_PULL); when the close above fails or
-                # outlasts the timeout the log stays, and the check measures nothing
-                await ssh_client.run(f"rm -f {log}")
-                # only now: ours would run on beside a speed check for as long as this read takes
-                low = await _image_disk_is_low(ssh_client)
-        finally:
-            if low:
-                await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=5)
+
+        async def hand_over() -> None:
+            try:
+                _kept_pulls[executor_key(payload)] = payload.docker_image
+                log = executor_payload.KEPT_PULL_LOG + secrets.token_hex(4)
+                pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
+                # it has joined once it lists the layers; it is gone when a speed check runs
+                await ssh_client.run(
+                    f"nohup sh -c {shlex.quote(pull)} >{log} 2>&1 </dev/null & "
+                    f"for i in $(seq 40); do sleep 0.2; kill -0 $! && ! grep -q 'fs layer' {log} || break; done"
+                )
+            finally:
+                await docker_client.aclose()
+            # a speed check that starts meanwhile waits for this (END_KEPT_PULL); when the close above fails or
+            # outlasts the timeout the log stays, and the check measures nothing
+            await ssh_client.run(f"rm -f {log}")
+
+        # The delete waits for this. A node too busy to answer in time keeps the download: its own watch reads the disk.
+        async with asyncio.timeout(15):
+            _, low = await asyncio.gather(hand_over(), _image_disk_is_low(ssh_client))
+        if low:
+            await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=5)
 
     def _explain_container_killed_during_bootstrap(
         self,

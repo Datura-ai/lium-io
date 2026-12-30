@@ -200,8 +200,13 @@ if [ -n "$own" ] && [ -z "${UPDATER_STAGING:-}" ]; then
     docker tag "$(docker inspect --format '{{.Image}}' "$own" 2>/dev/null)" daturaai/compute-subnet-executor-runner:latest || true
 fi
 
-# Clean docker images
-docker image prune -f
+# Remove our own replaced images and nameless ones. Not `docker image prune`: it also takes an image pulled by digest,
+# which has no tag, and the next pod on this node would download it again. The executor removes unused ones on a low disk.
+docker image ls --filter dangling=true --no-trunc --format '{{.Repository}} {{.ID}}' | while read -r repo image; do
+    case "$repo" in
+        "<none>" | daturaai/compute-subnet-executor* | daturaai/lium-watchtower*) docker image rm "$image" >/dev/null 2>&1 && echo "Removed unused image $repo $image" ;;
+    esac
+done || true
 
 while true
 do
