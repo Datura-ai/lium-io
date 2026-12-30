@@ -1532,10 +1532,11 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
     )
 
     assert isinstance(result, FailedContainerRequest)
-    commands = [command for command in ssh_client.commands if command.endswith("-mindepth 1 -delete")]
+    commands = [command for command in ssh_client.commands if "-mindepth 1 -delete" in command]
     assert len(commands) == emptied
     assert all(" ps -q --filter volume=" in command.split(" run --rm ")[0] for command in commands)
-    assert all("find .lium-image-volumes/%2Fbig -mindepth" in command for command in commands)
+    emptying = "'find .lium-image-volumes/%2Fbig -mindepth 1 -delete && touch .lium-image-volumes/%2Fbig@emptied'"
+    assert all(command.endswith(emptying) for command in commands)
 
 
 @pytest.mark.parametrize(
@@ -1569,6 +1570,31 @@ def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files
     assert sorted(str(path.relative_to(ours)) for path in ours.rglob("*")) == sorted(left)
 
 
+@pytest.mark.parametrize("whole_workspace, refilled", [(True, True), (False, False)])
+def test_an_emptied_workspace_gets_the_image_files_after_the_container_was_started_again(
+    tmp_path, whole_workspace, refilled
+):
+    folders = {path: f".lium-image-volumes/{path.replace('/', '%2F')}" for path in ("/d", "/d/sub")}
+    outer, inner = (tmp_path / folder for folder in folders.values())
+
+    def run(**kwargs):
+        script = docker_service_module._image_volume_folders_script(folders, **kwargs)
+        done = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
+        return folders["/d"] in done.stdout.splitlines()
+
+    (outer / "sub").mkdir(parents=True)  # what is left: the directory Docker mounts the nested path on
+    if not whole_workspace:
+        inner.mkdir()
+    for _ in range(2):  # a second stop and start changes nothing
+        run(for_start=True)
+        assert (outer / "sub").is_dir() and inner.is_dir()
+
+    assert run() is refilled  # Docker copies the image's files into an empty folder
+    (outer / "sub").mkdir(exist_ok=True)
+    assert run() is False  # the renter emptied only the outer path afterwards: it stays as left
+    assert sorted(path.name for path in outer.parent.iterdir()) == ["%2Fd", "%2Fd%2Fsub"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_status, repaired", [(0, "volume_x"), (3, None)])
 async def test_the_folders_a_stopped_container_mounts_are_made_again(docker_service, exit_status, repaired):
@@ -1590,7 +1616,7 @@ async def test_the_folders_a_stopped_container_mounts_are_made_again(docker_serv
 
     assert await docker_service._repair_stale_mountpoint_of_container_volume(ssh_client, "cid", {}) == repaired
     (made,) = [command for command in commands if " mkdir " in command]
-    assert "-v volume_x:/v " in made and made.endswith(f"mkdir -p {folder}")
+    assert "-v volume_x:/v " in made and f"mkdir -p {folder} || exit 1" in made
 
 
 @pytest.mark.asyncio

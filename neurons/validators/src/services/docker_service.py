@@ -5300,17 +5300,21 @@ def pod_seccomp_profile() -> str:
 
 _DIND_STOP_ATTEMPTS = 3
 _IMAGE_VOLUMES_DIR = ".lium-image-volumes"  # in the pod's workspace volume
+# beside a folder that waits for the image's files; quote() writes an "@" of a path as %40, so no folder has this name
+_AWAITS_IMAGE_FILES = "@emptied"
 
 
-def _image_volume_folders_script(folders: dict[str, str]) -> str:
+def _image_volume_folders_script(folders: dict[str, str], *, for_start: bool = False) -> str:
     """Makes the folder of each VOLUME path (``{path: folder}``) in the workspace volume and prints the empty ones.
 
     A path inside another one (/data/sub in /data) is mounted on a directory Docker makes in the outer folder. A renter
     who empties the workspace cannot remove that one, and Docker copies the image's files only into an empty folder.
     So an outer folder that holds nothing else is emptied first, but only when the innermost paths' own folders are gone
     too: a renter who emptied just the outer path left those. The folder itself stays, a failed edit's previous container
-    still mounts it."""
-    lines = []
+    still mounts it.
+    ``for_start``: for a stopped container's own start, at which Docker copies nothing. It makes the inner folders again,
+    so the outer one is marked for the next create, which empties it and takes the mark away."""
+    lines = [f"mkdir -p {_IMAGE_VOLUMES_DIR}"]
     for outer, folder in folders.items():
         mountpoints, innermost = set(), []
         for inner in folders:
@@ -5321,11 +5325,17 @@ def _image_volume_folders_script(folders: dict[str, str]) -> str:
                     innermost.append(shlex.quote(folders[inner]))
         if mountpoints:
             deepest_first = [shlex.quote(path) for path in sorted(mountpoints, reverse=True)]
+            mark = shlex.quote(folder + _AWAITS_IMAGE_FILES)
+            left_by_renter = f"[ -e {' ] || [ -e '.join(innermost)} ]"
+            if not for_start:
+                left_by_renter = f"{{ [ ! -e {mark} ] && {{ {left_by_renter}; }}; }}"
             lines.append(
-                f"[ -e {' ] || [ -e '.join(innermost)} ] || "
+                f"{left_by_renter} || "
                 f"find {shlex.quote(folder)} -mindepth 1 2>/dev/null | grep -qvxF -e {' -e '.join(deepest_first)} "
-                f"|| rmdir {' '.join(deepest_first)} 2>/dev/null"
+                f"|| {f'touch {mark}' if for_start else 'rmdir ' + ' '.join(deepest_first)} 2>/dev/null"
             )
+    if not for_start:
+        lines.append(f"rm -f {_IMAGE_VOLUMES_DIR}/*{_AWAITS_IMAGE_FILES}")
     names = " ".join(shlex.quote(folder) for folder in folders.values())
     lines += [
         f"mkdir -p {names} || exit 1",
@@ -6097,14 +6107,17 @@ class DockerService:
     async def _empty_image_volume_folders(
         self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, folders: list[str], default_extra: dict
     ) -> None:
-        """Takes a cut-off copy out of folders that were empty before the create; the folders stay. Nothing is taken
+        """Takes a cut-off copy out of folders that were empty before the create; the folders stay, marked for the next
+        create: the previous container's start makes directories in them again. Nothing is taken
         when a container runs on the volume: another create for the pod has started it, and the files can be the renter's."""
         volume = shlex.quote(local_volume)
+        names = " ".join(shlex.quote(folder) for folder in folders)
+        marks = " ".join(shlex.quote(folder + _AWAITS_IMAGE_FILES) for folder in folders)
         emptied = await ssh_client.run(
             f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
             f"running=$(timeout 60 /usr/bin/docker ps -q --filter volume={volume}) && [ -z \"$running\" ] || exit 4; "
             f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
-            f"find {' '.join(shlex.quote(folder) for folder in folders)} -mindepth 1 -delete",
+            f"sh -c {shlex.quote(f'find {names} -mindepth 1 -delete && touch {marks}')}",
             check=False,
         )
         if emptied.exit_status:
@@ -18135,17 +18148,17 @@ class DockerService:
             mounts = json.loads(inspected.stdout or "null") or ()
         except ValueError:  # Docker's answer was cut off or is an error
             return []
-        folders: dict[str, list[str]] = {}
+        folders: dict[str, dict[str, str]] = {}
         for mount in mounts:
             subpath = (mount.get("VolumeOptions") or {}).get("Subpath") or ""
             if subpath.startswith(f"{_IMAGE_VOLUMES_DIR}/"):
-                folders.setdefault(mount["Source"], []).append(shlex.quote(subpath))
+                folders.setdefault(mount["Source"], {})[mount["Target"]] = subpath
         made = []
         for volume, subpaths in folders.items():
             result = await ssh_client.run(
                 f"timeout 60 /usr/bin/docker volume inspect {shlex.quote(volume)} >/dev/null || exit 3; "
                 f"timeout 60 /usr/bin/docker run --rm --network none -v {shlex.quote(volume)}:/v -w /v "
-                f"{ALPINE_HELPER_IMAGE} mkdir -p {' '.join(subpaths)}",
+                f"{ALPINE_HELPER_IMAGE} sh -c {shlex.quote(_image_volume_folders_script(subpaths, for_start=True))}",
                 check=False,
             )
             if not result.exit_status:
