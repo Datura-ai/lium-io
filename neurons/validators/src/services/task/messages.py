@@ -1609,7 +1609,9 @@ class NodeAccountMessages:
         category=AVAILABILITY_CATEGORY,
         impact="Verification failed; node hidden and not rentable while the mismatch stands (a running rental is "
         "kept)",
-        remediation="Point the node's hostname at the machine registered under this account, or register the node again.",
+        remediation="Point the node's hostname at the machine registered under this account. If it already is, the "
+        "server's SSH host key has changed: in the portal, use Edit Address to replace the hostname with the server's "
+        "public IP, then Edit Address again to put the hostname back.",
     )
     # DAH-6539: the address leads to a machine set up for another account
     BINDING_MISMATCH = MessageTemplate(
