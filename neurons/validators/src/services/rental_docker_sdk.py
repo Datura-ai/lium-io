@@ -1310,17 +1310,18 @@ class RentalDockerSdkClient:
             ) from retry_exc
 
     async def _reopen_transport(self, *, operation: str, first_error: Exception) -> bool:
-        """Close the dead SSH session under the API client and open a new one.
+        """Open a new SSH session under the API client in place of the old one.
 
         Returns False when the client has no rental adapter to re-open (a test double, a non-SSH
-        client) — the retry then runs on whatever connection docker-py hands out.
+        client) — the retry then runs on whatever connection docker-py hands out — or when the
+        adapter kept its open session because the new login was refused.
         """
         adapter = getattr(self._api_client, "_custom_adapter", None)
         reopen = getattr(adapter, "reopen_transport", None)
         if not callable(reopen):
             return False
         try:
-            await _in_docker_thread(reopen)
+            return await _in_docker_thread(reopen) is not False
         except Exception as exc:
             raise RentalDockerTransportNotReopened(
                 f"Docker SDK {operation} failed on a dropped SSH transport and the transport could "
@@ -1330,7 +1331,6 @@ class RentalDockerSdkClient:
                 # re-open only times out), else the re-open's own error (a read timeout, then a reset while re-opening)
                 first_error if is_rental_docker_transport_drop(first_error) else exc
             )
-        return True
 
     async def remove_volume(self, *, volume_name: str, force: bool = False) -> None:
         await self._call_api(
@@ -2375,6 +2375,8 @@ def _build_rental_ssh_http_adapter_class(
         hijacked = False
 
         def connect(self):
+            import paramiko
+
             transport = self.ssh_transport
             if transport is None or not transport.is_active():
                 raise RentalDockerTransportDropped(
@@ -2392,7 +2394,17 @@ def _build_rental_ssh_http_adapter_class(
                     "the SSH session returned no channel for the Docker API"
                 )
             channel.settimeout(self.timeout)
-            channel.exec_command("docker system dial-stdio")
+            # paramiko waits for the exec's acknowledgement with no deadline; closing the channel ends the wait
+            deadline = threading.Timer(_DOCKER_SSH_REOPEN_TIMEOUT_SECONDS, channel.close)
+            deadline.start()
+            try:
+                channel.exec_command("docker system dial-stdio")
+            except paramiko.SSHException as exc:
+                raise RentalDockerTransportDropped(
+                    "the SSH session did not start the Docker API command on its channel"
+                ) from exc
+            finally:
+                deadline.cancel()
             self.sock = channel
             self.hijacked = False
 
@@ -2508,13 +2520,29 @@ def _build_rental_ssh_http_adapter_class(
                 self.pools[self.ssh_host] = pool
             return pool
 
-        def reopen_transport(self) -> None:
-            """Drop every pool (their channels sit on the dead transport), close the SSH session
-            and open a new one with the same key and known_hosts; the next call gets a live channel."""
+        def reopen_transport(self) -> bool:
+            """Drop every pool (their channels sit on the dead transport), open a new SSH session with the
+            same key and known_hosts and close the old one; the next call gets a live channel.
+
+            A call can also time out on a session that is still open. When the new login is refused (the
+            executor removes the uploaded key 15 min after its upload), that session stays in use: False."""
+            import paramiko
+
             with self.pools.lock:
                 self.pools.clear()
-            self.ssh_client.close()
-            self._connect()
+            session = self.ssh_client.get_transport()
+            try:
+                self._connect()
+            except paramiko.AuthenticationException:
+                if session is None or not session.is_active():
+                    raise
+                self.ssh_client.close()  # the refused login's transport
+                self.ssh_client._transport, session = session, None
+                return False
+            finally:
+                if session is not None:
+                    session.close()
+            return True
 
     RentalSSHHTTPAdapter.__name__ = "RentalSSHHTTPAdapter"
     return RentalSSHHTTPAdapter
