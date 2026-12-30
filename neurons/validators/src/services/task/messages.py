@@ -816,7 +816,8 @@ class SpecChangeMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Keep GPU configuration stable between checks.",
+        remediation="Keep GPU configuration stable between checks. If you added GPUs or took some out, wait: the node is "
+        "verified with them in its next checks.",
     )
     SPEC_MODEL_CHANGED = MessageTemplate(
         event="Other GPUs of another model",
@@ -848,8 +849,10 @@ class GpuFingerprintMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Put in as many cards of the same model as before, the old ones or others: the node is verified "
-        "again and keeps its ID. To list another number of GPUs, wait until no rental is open on the node, then remove "
+        remediation="Put in as many cards of the same model as before and make sure every GPU is visible. You can "
+        "replace any or all of them: the node is verified again automatically and keeps its ID. When no rental is "
+        "open, the same applies if you kept all the original GPUs and added more of the same model. If you "
+        "replace GPUs and change the count at the same time, wait until no rental is open on the node, then remove "
         "it and add it again.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
