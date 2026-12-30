@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from services.redis_service import create_started_at_key
 from services.task.checks import gpu_proof as module
 from services.task.checks.gpu_proof import GpuProofCheck
 
@@ -121,7 +122,7 @@ class FakeNode:
         self.answer(self.list + b"".join(self.passes[i] for i in picks))
 
 
-async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting=(False,), first_pass=False, cards=2, open_seconds=0.2, poll=None):
+async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting=(False,), first_pass=False, cards=2, open_seconds=0.2, poll=None, created=(None,)):
     """The check's result, its GPU_PROOF_SHADOW fields (None: nothing logged) and the fake cards."""
     nodes: list[FakeNode] = []
 
@@ -130,9 +131,16 @@ async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting
         nodes.append(FakeNode(cheat))
         return nodes[-1]
 
-    renting = list(renting)
+    renting, created = list(renting), list(created)
+    created_key = create_started_at_key("miner-hotkey", EXECUTOR.uuid)
+
+    async def get(key):
+        if key != created_key:
+            return stamp
+        return created.pop(0) if len(created) > 1 else created[0]
+
     services = build_services()
-    services.redis.get = AsyncMock(return_value=stamp)
+    services.redis.get = get
     services.redis.set = AsyncMock()
     services.redis.renting_in_progress = AsyncMock(side_effect=poll or (lambda *_: renting.pop(0) if len(renting) > 1 else renting[0]))
     services.backend.get_rented_executors_now = AsyncMock(return_value=fresh)
@@ -201,6 +209,10 @@ async def test_beside_a_filler_the_memory_is_not_filled():
         {"fresh": RENTED},
         {"fresh": None},
         {"renting": [True]},
+        {"renting": [False, True]},
+        # acknowledged already: the pending mark is gone and the snapshot does not have the pod yet
+        {"created": ["1"]},
+        {"created": [None, "1"]},
         {"stamp": str(9e12)},
         {"stamp": None},
         {"cards": 0},
@@ -211,8 +223,9 @@ async def test_nothing_runs_on_the_node(why_not):
     assert logged is None and not nodes
 
 
-async def test_it_stops_when_a_rental_starts():
-    result, logged, nodes, _ = await run("silent work", renting=[False, False, True])
+@pytest.mark.parametrize("started", [{"renting": [False, False, False, True]}, {"created": [None, None, None, "1"]}])
+async def test_it_stops_when_a_rental_starts(started):
+    result, logged, nodes, _ = await run("silent work", **started)
     assert logged is None and nodes and all(node.closed for node in nodes)
     assert result.event.what_we_saw["reason"] == "stopped: a rental started"
 
@@ -223,7 +236,7 @@ async def test_it_stops_when_the_rental_state_does_not_answer():
     async def poll(*_):
         nonlocal asked
         asked += 1
-        if asked > 2:
+        if asked > 3:
             await asyncio.sleep(60)
         return False
 
