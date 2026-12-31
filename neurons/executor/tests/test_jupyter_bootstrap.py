@@ -131,3 +131,22 @@ def test_the_previous_jupyter_on_the_port_is_stopped_before_the_new_one_starts(t
         for process in started:
             process.kill()
             process.wait()
+
+
+@pytest.mark.parametrize("old, unreadable", [("10", "20"), ("20", "10")])
+def test_a_process_whose_open_files_cannot_be_read_does_not_hide_the_previous_jupyter(tmp_path: Path, old: str, unreadable: str) -> None:
+    # Arrange: a copy of /proc with the old Jupyter on 8888 and, before or after it, a Jupyter without a readable fd directory
+    for pid in (old, unreadable):
+        (tmp_path / "proc" / pid).mkdir(parents=True)
+        (tmp_path / "proc" / pid / "cmdline").write_text("python3\0/opt/jupyter-env/bin/jupyter-lab\0--port=8888\0")
+    (tmp_path / "proc" / old / "fd").mkdir()
+    (tmp_path / "proc" / old / "fd" / "3").symlink_to("socket:[777]")
+    (tmp_path / "proc" / "net").mkdir()
+    (tmp_path / "proc" / "net" / "tcp").write_text("0: 00000000:22B8 00000000:0000 0A 0:0 0:0 0 0 0 777 1\n")
+    functions = (Path(__file__).parents[1] / "run_jupyter.sh").read_text().split('# Parse command line arguments\nparse_arguments "$@"')[0]
+    stubs = f'\nsleep() {{ :; }}\nkill() {{ echo "$*" >> killed; rm -r proc/{old}; }}\n'
+    # Act
+    subprocess.run(["/bin/sh", "-c", functions.replace("/proc/", "./proc/") + stubs + "stop_previous_jupyter\n"],
+                   check=True, timeout=10, cwd=tmp_path)
+    # Assert
+    assert (tmp_path / "killed").read_text() == f"-s TERM {old}\n"

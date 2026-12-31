@@ -205,9 +205,10 @@ detect_shell() {
     fi
 }
 
-# The ports, in hex, on which the process of this /proc directory listens
+# The ports, in hex, on which the process of this /proc directory listens; fails if its open files cannot be read
 listening_ports() {
-    sockets=$(ls -l "$1/fd" 2>/dev/null)
+    sockets=$(ls -l "$1/fd" 2>/dev/null) || true  # a file closed while ls reads fails it too, the rest is still good
+    case "$sockets" in *" -> "*) ;; *) return 1 ;; esac
     cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | while read -r _ address _ state _ _ _ _ _ inode _; do
         [ "$state" = 0A ] || continue
         case "$sockets" in *"socket:[$inode]"*) echo "${address##*:}" ;; esac
@@ -222,7 +223,7 @@ stop_previous_jupyter() {
         pids=$(for cmdline in $(grep -ls '/opt/jupyter-env/bin/[j]upyter' /proc/[0-9]*/cmdline); do
             # the program Python runs, not a renter's process that only names this path
             tr '\0' '\n' < "$cmdline" | sed -n 2p | grep -qxE '/opt/jupyter-env/bin/jupyter(-lab)?' || continue
-            ports=$(listening_ports "${cmdline%/cmdline}")
+            ports=$(listening_ports "${cmdline%/cmdline}") || continue
             if [ -n "$ports" ]; then
                 echo "$ports" | grep -qx "$hex_port" || continue
             else
