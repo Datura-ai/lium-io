@@ -49,8 +49,8 @@ UPLOAD_ENDPOINTS: tuple[tuple[str, str], ...] = (("cf_up", "https://speed.cloudf
 _UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS)
 # DAH-7387: the specs keys that carry the node's last slow download and upload inside a container, for the listing
 SPECS_KEYS = {"download": "container_download_mbps", "upload": "container_upload_mbps"}
-# a fetch this long is mostly transfer; in a shorter one the lookup and the connection setup make a fast node read slow
-SLOW_DOWNLOAD_SECONDS = 5
+# Under this the node is what is slow. Above it the far end can be: Hugging Face held unrelated nodes to one same speed.
+SLOW_MBPS = 27
 # A 16 MiB fetch far from the endpoint is mostly ramp-up: one connection read 74 to 100 Mbps where four over 12 s read
 # 420 to 600 (two pods, 26 Dec). So a slow Hugging Face fetch is read again, longer and over several connections.
 LONG_READ_FROM_SECONDS = 2
@@ -469,7 +469,7 @@ def record_download(
         ("download", download, link_quiet and long_quiet),
         ("upload", max(uploads, default=None), link_quiet),
     ):
-        if speed is not None and (quiet or speed[1] < SLOW_DOWNLOAD_SECONDS):
+        if speed is not None and (quiet or speed[0] >= SLOW_MBPS):
             _UNSAVED_DOWNLOADS[_download_key(ctx.miner_hotkey, ctx.executor.uuid, direction)] = speed
 
 
@@ -491,7 +491,7 @@ async def slow_download_mbps(
         logger.warning(
             _m("Container download: Redis read or save failed", extra={"executor_uuid": executor_uuid}), exc_info=True
         )
-    if last is None or last[1] < SLOW_DOWNLOAD_SECONDS:
+    if last is None or last[0] >= SLOW_MBPS:
         return None
     return max(round(last[0], 1), 0.1)  # the backend reads 0 as unknown
 
