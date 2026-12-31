@@ -5,6 +5,7 @@ kept; a rented node is judged after its pod states are read and a downed pod is 
 """
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from helpers import build_context_config, build_services, build_state
@@ -16,6 +17,7 @@ from neurons.validators.src.services.task.checks.rented_machine import TenantEnf
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages
 from neurons.validators.src.services.task.pipeline import ParallelStage
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
+from neurons.validators.src.services.task.result_handler import ResultHandler
 from test_rented_machine_check import (
     DummyBackendClient,
     DummyScoreCalculator,
@@ -105,6 +107,26 @@ async def test_a_rented_node_passes_on_to_tenant_enforcement(context_factory):
     result = await ProviderMaintenanceCheck().run(_ctx(context_factory, START, rented_machine=POD))
 
     assert result.passed is True
+
+
+@pytest.mark.parametrize("owner, in_window", [(None, True), ("miner-hotkey", True), ("other-hotkey", False)])
+@pytest.mark.asyncio
+async def test_the_result_carries_the_window_the_check_read(context_factory, owner, in_window):
+    ctx = _ctx(context_factory, START)
+    ctx.state.rented_data.executor_owner_hotkeys = {EXECUTOR: owner} if owner else {}
+
+    check = await ProviderMaintenanceCheck().run(ctx)
+    result = await ResultHandler(redis_service=None, dry_run=True).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey=ctx.miner_hotkey, job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info={},
+        log_text="x",
+        success=check.passed,
+    )
+
+    assert check.passed is not in_window
+    assert result.is_in_maintenance is in_window
 
 
 @pytest.mark.parametrize("fast_path", [False, True])

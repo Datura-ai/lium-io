@@ -157,6 +157,7 @@ def _filler_flag(fillers_by_executor: dict | None) -> bool:
         payload["fillers_by_executor"] = fillers_by_executor
     context = SimpleNamespace(
         state=SimpleNamespace(rented_data=RentedExecutorsResponse.model_validate(payload)),
+        miner_hotkey="miner-hotkey",
     )
     return ResultHandler._is_filler_low_output(context, _executor("node-1"))
 
@@ -247,6 +248,7 @@ def test_result_handler_treats_missing_provider_discord_list_as_connected():
     context = SimpleNamespace(
         state=SimpleNamespace(rented_data=RentedExecutorsResponse.model_validate({"executors": {}})),
         executor=SimpleNamespace(uuid="executor-with-unknown-discord"),
+        miner_hotkey="miner-hotkey",
     )
 
     assert ResultHandler._get_provider_discord_connected(context) is True
@@ -262,6 +264,7 @@ def test_result_handler_reads_provider_discord_connected_executor_ids():
             )
         ),
         executor=SimpleNamespace(uuid="connected-executor"),
+        miner_hotkey="miner-hotkey",
     )
     disconnected_context = SimpleNamespace(
         state=SimpleNamespace(
@@ -271,6 +274,7 @@ def test_result_handler_reads_provider_discord_connected_executor_ids():
             )
         ),
         executor=SimpleNamespace(uuid="disconnected-executor"),
+        miner_hotkey="miner-hotkey",
     )
 
     assert ResultHandler._get_provider_discord_connected(connected_context) is True
