@@ -86,7 +86,8 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid,
     uuid = str(executor_uuid)
     if listed_under_another_miner(rented_data, uuid, miner_hotkey):
         # these entries are the other miner's node: this one gets the flags of a node on no list
-        rented_data = RentedExecutorsResponse(executors={}, provider_discord_connected_executor_ids=[])
+        sent = rented_data.provider_discord_connected_executor_ids is not None  # not sent stays unknown
+        rented_data = RentedExecutorsResponse(executors={}, provider_discord_connected_executor_ids=[] if sent else None)
     is_spot = bool(rented_data and executor_uuid in rented_data.spot_executor_ids)
     connected = rented_data.provider_discord_connected_executor_ids if rented_data else None
     is_on_spot_pay_list = bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids)

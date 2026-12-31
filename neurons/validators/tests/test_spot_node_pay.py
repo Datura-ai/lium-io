@@ -1698,6 +1698,18 @@ def test_the_tier_lists_and_the_algorithm_resolve_the_pay_flags(monkeypatch, lis
     assert resolved == expected_flags
 
 
+@pytest.mark.parametrize("listed_for", ["hk", "other-hk"])
+@pytest.mark.parametrize("sent, connected", [(None, (True, True)), ([], (False, False)), ([_EXECUTOR_ID], (True, False))])
+def test_a_discord_list_that_was_not_sent_leaves_every_miner_connected(sent, connected, listed_for):
+    reply = RentedExecutorsResponse(
+        executors={}, executor_owner_hotkeys={_EXECUTOR_ID: listed_for}, provider_discord_connected_executor_ids=sent
+    )
+
+    flags = rental_pay_flags(reply, _EXECUTOR_ID, "hk")
+
+    assert flags["provider_discord_connected"] is connected[listed_for != "hk"]
+
+
 @pytest.mark.parametrize(
     "fields, expected_tiers",
     [
