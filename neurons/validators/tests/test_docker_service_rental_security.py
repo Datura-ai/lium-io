@@ -1535,7 +1535,7 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
     commands = [command for command in ssh_client.commands if "-mindepth 1 -delete" in command]
     assert len(commands) == emptied
     assert all(" ps -q --filter volume=" in command.split(" run --rm ")[0] for command in commands)
-    emptying = "'find .lium-image-volumes/%2Fbig -mindepth 1 -delete && touch .lium-image-volumes/%2Fbig@emptied'"
+    emptying = "'find .lium-image-volumes/%2Fbig -mindepth 1 -delete && touch .lium-image-volumes/%2Fbig@'"
     assert all(command.endswith(emptying) for command in commands)
 
 
@@ -1548,8 +1548,8 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
         (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
         (["%2Fd/a/b/", "mine-empty/"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "mine-empty"]),
         ([], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
-        # of the marks only our own are taken away
-        (["%2Fd@emptied", "mine@emptied"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "mine@emptied"]),
+        # of the marks only this image's are taken away: another one can be a file of the renter's, or another image's
+        (["%2Fd@", "%2Fe@"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "%2Fe@"]),
         # only the outer path was emptied: the nested path still has its own folder, so /d stays as the renter left it
         (["%2Fd/a/b/", "%2Fd%2Fa%2Fb/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd%2Fa%2Fb"]),
     ],
@@ -1572,17 +1572,20 @@ def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files
     assert sorted(str(path.relative_to(ours)) for path in ours.rglob("*")) == sorted(left)
 
 
-@pytest.mark.parametrize("whole_workspace, refilled", [(True, True), (False, False)])
+@pytest.mark.parametrize(
+    "path, whole_workspace, refilled",
+    [("/d", True, True), ("/d", False, False), ("/" + "d" * 246, True, True)],  # the last: folder names of 249 and 255
+)
 def test_an_emptied_workspace_gets_the_image_files_after_the_container_was_started_again(
-    tmp_path, whole_workspace, refilled
+    tmp_path, path, whole_workspace, refilled
 ):
-    folders = {path: f".lium-image-volumes/{path.replace('/', '%2F')}" for path in ("/d", "/d/sub")}
+    folders = {name: f".lium-image-volumes/{name.replace('/', '%2F')}" for name in (path, f"{path}/sub")}
     outer, inner = (tmp_path / folder for folder in folders.values())
 
     def run(**kwargs):
         script = docker_service_module._image_volume_folders_script(folders, **kwargs)
         done = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
-        return folders["/d"] in done.stdout.splitlines()
+        return folders[path] in done.stdout.splitlines()
 
     (outer / "sub").mkdir(parents=True)  # what is left: the directory Docker mounts the nested path on
     if not whole_workspace:
@@ -1594,7 +1597,7 @@ def test_an_emptied_workspace_gets_the_image_files_after_the_container_was_start
     assert run() is refilled  # Docker copies the image's files into an empty folder
     (outer / "sub").mkdir(exist_ok=True)
     assert run() is False  # the renter emptied only the outer path afterwards: it stays as left
-    assert sorted(path.name for path in outer.parent.iterdir()) == ["%2Fd", "%2Fd%2Fsub"]
+    assert sorted(folder.name for folder in outer.parent.iterdir()) == [outer.name, inner.name]
 
 
 @pytest.mark.asyncio

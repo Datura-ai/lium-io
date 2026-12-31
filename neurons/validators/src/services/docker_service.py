@@ -5300,8 +5300,9 @@ def pod_seccomp_profile() -> str:
 
 _DIND_STOP_ATTEMPTS = 3
 _IMAGE_VOLUMES_DIR = ".lium-image-volumes"  # in the pod's workspace volume
-# beside a folder that waits for the image's files; quote() writes an "@" of a path as %40, so no folder has this name
-_AWAITS_IMAGE_FILES = "@emptied"
+# beside a folder that waits for the image's files; quote() writes an "@" of a path as %40, so no folder has this name.
+# One character: a path inside this one has a folder name at least 4 longer, so the mark is within the 255 of a name too
+_AWAITS_IMAGE_FILES = "@"
 
 
 def _image_volume_folders_script(folders: dict[str, str], *, for_start: bool = False) -> str:
