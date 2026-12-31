@@ -798,6 +798,8 @@ _POD_RENTAL_READS_AT_ONCE = 16
 _STUCK_FILLER_PROBE_TIMEOUT_SECONDS = 15
 # a filler the probe found not exiting may still be removed by dockerd before the cleanup deadline: re-list this often
 _STUCK_FILLER_RELIST_SECONDS = 3
+# more time for a killed filler that still blocks the rental-start power read
+_POWER_READ_FILLER_WAIT_SECONDS = 60
 # DAH-5019: a filler's rm takes 1-2 s, but on some hosts its killed processes take 12-60 s to exit (GPU teardown)
 # and dockerd waits for that; the customer needs only that they are exiting, so the settle step reads it this soon
 _FILLER_ONLY_RM_TIMEOUT_SECONDS = 5
@@ -8433,15 +8435,17 @@ class DockerService:
         return None
 
     async def _wait_for_exiting_fillers_gone(
-        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict
-    ) -> None:
+        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, more_seconds: float | None = None
+    ) -> bool:
         """DAH-8174: the fillers this create killed and let exit (DAH-5012/5019) hold the GPU until dockerd
         finishes them, so the rental-start power read races them; wait for them to leave the listing, within the
-        cleanup deadline the kill already had. Past it the create goes on as before."""
+        cleanup deadline the kill already had, or ``more_seconds`` from now. Past it the create goes on as before.
+        True if it waited and they are gone."""
         exiting = _exiting_fillers_of_create.get()
         if not exiting:
-            return
-        listing = await self._listing_once_gone(ssh_client, list(exiting), max(exiting.values()))
+            return False
+        deadline = max(exiting.values()) if more_seconds is None else asyncio.get_running_loop().time() + more_seconds
+        listing = await self._listing_once_gone(ssh_client, list(exiting), deadline)
         logger.info(
             _m(
                 "Waited for the killed fillers to exit before the rental-start power read",
@@ -8450,6 +8454,7 @@ class DockerService:
         )
         if listing is not None:
             exiting.clear()  # the create can wait twice (DAH-6249); the second wait has nothing left to wait for
+        return listing is not None
 
     @staticmethod
     async def _rm_containers(
@@ -15036,15 +15041,39 @@ class DockerService:
                     if not beside_fillers:
                         await self._wait_for_exiting_fillers_gone(ssh_client, default_extra)
                         current_step = "gpu_power_restore"  # the host's nvidia-smi, unless the state error below
+                        restore_power = partial(
+                            self._restore_gpu_power_for_uncapped_pod,
+                            ssh_client,
+                            payload,
+                            host_probe,
+                            default_extra,
+                            record_rental_start=payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL,
+                            executor_info=executor_info,
+                        )
                         try:
-                            await self._restore_gpu_power_for_uncapped_pod(
-                                ssh_client,
-                                payload,
-                                host_probe,
-                                default_extra,
-                                record_rental_start=payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL,
-                                executor_info=executor_info,
-                            )
+                            try:
+                                await restore_power()
+                            except GpuPowerRestoreStateError:
+                                raise
+                            except RuntimeError:
+                                # nvidia-smi hangs while our killed filler still frees the GPUs: not the host's fault
+                                async def restore_once_fillers_gone() -> bool:
+                                    gone = await self._wait_for_exiting_fillers_gone(
+                                        ssh_client, default_extra, _POWER_READ_FILLER_WAIT_SECONDS
+                                    )
+                                    if gone:
+                                        await restore_power()
+                                    return gone
+
+                                # a delete waits 30 s for this create: read later, our record would replace the next rental's
+                                if not await self._unless_cancelled_by_delete(
+                                    ssh_client,
+                                    payload,
+                                    default_extra,
+                                    restore_once_fillers_gone(),
+                                    settle_early_probes=settle_early_probes,
+                                ):
+                                    raise
                         except GpuPowerRestoreStateError:
                             current_step = "gpu_power_restore_state"  # our Redis, not the host's fault
                             raise
