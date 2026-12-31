@@ -312,7 +312,7 @@ GPU_COUNT_CUSTOM_PRICES: dict[str, dict[str, float | DefaultPrice]] = {
     "NVIDIA RTX A6000": {"*": 0, "1": D, "8": D},
     # RTX PRO 6000
     "RTX PRO 6000": {"*": 0, "1": D, "8": D},
-    # Idle pay follows renter demand (Fish, 31 Dec 2026): a lower rate for whole 8-card nodes, single cards keep theirs
+    # Idle pay follows renter demand: a lower rate for whole 8-card nodes, single cards keep theirs
     "NVIDIA GeForce RTX 4090 48GB": {"*": 0, "1": D, "8": 0.15},
     "NVIDIA RTX PRO 5000 Blackwell": {"*": 0, "1": D, "8": 0.17},
 }

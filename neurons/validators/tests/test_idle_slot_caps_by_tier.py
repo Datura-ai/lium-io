@@ -272,7 +272,7 @@ def test_rtx_pro_5000_idle_caps_are_five_single_cards_and_four_chassis():
     [(RTX_PRO_5000, 1, 0.47), (RTX_PRO_5000, 8, 0.17), (RTX_4090_48GB, 1, 0.42), (RTX_4090_48GB, 8, 0.15)],
 )
 def test_an_idle_8_card_node_of_these_models_has_its_own_rate(gpu_model: str, gpu_count: int, rate: float):
-    """USD per GPU-hour; single cards keep the model's rate (Fish, 31 Dec 2026)."""
+    """USD per GPU-hour; single cards keep the model's rate."""
     jobs = {"miner": [_make_pcc_job("node", gpu_model, gpu_count)]}
 
     _run_with_production_config(jobs)
