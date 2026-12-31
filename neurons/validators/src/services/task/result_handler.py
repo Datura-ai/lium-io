@@ -31,7 +31,7 @@ from core.utils import _m, get_extra_info
 from incentive.config import BASE_GPU_MAP
 
 from .checks.container_download_speed import SPECS_KEYS, slow_download_mbps
-from .checks.rental_owner import rental_of_this_node
+from .checks.rental_owner import listed_under_another_miner, rental_of_this_node
 from .checks.verifyx import hold_verifyx_ema, verifyx_ema_hold_reason
 from .event_report_fit import fit_event_report
 from .models import JobResult
@@ -80,9 +80,12 @@ def rental_gpu_count(rented_executor: RentedExecutor | None) -> int | None:
     return sum(pod_gpu_counts)
 
 
-def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid) -> dict[str, Any]:
+def rental_pay_flags(
+    rented_data: RentedExecutorsResponse | None, executor_uuid, miner_hotkey: str | None = None
+) -> dict[str, Any]:
     """The pay flags one rental list gives a node. A result and a row credited in its place (DAH-7118) both read
-    them here, so a credited row's flags come from the same list as its layout."""
+    them here, so a credited row's flags come from the same list as its layout. Without `miner_hotkey` no idle pay
+    floor is given: it is only for the miner the node is listed under."""
     uuid = str(executor_uuid)
     is_spot = bool(rented_data and executor_uuid in rented_data.spot_executor_ids)
     connected = rented_data.provider_discord_connected_executor_ids if rented_data else None
@@ -104,7 +107,11 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
         "provider_discord_connected": connected is None or uuid in connected,
         "default_job_owner": rented_data.get_default_job_owner(executor_uuid) if rented_data else None,
         "has_lium_filler": bool(rented_data and rented_data.get_filler_containers(executor_uuid)),
-        "idle_pay_floor_per_gpu_hour": rented_data.idle_pay_floor_by_executor.get(uuid) if rented_data else None,
+        "idle_pay_floor_per_gpu_hour": (
+            rented_data.idle_pay_floor_by_executor.get(uuid)
+            if rented_data and miner_hotkey and not listed_under_another_miner(rented_data, uuid, miner_hotkey)
+            else None
+        ),
         # DAH-7419: only the exact value the validator acts on counts; another, a null or a missing error_type does not
         "is_filler_low_output": bool(
             rented_data
@@ -256,7 +263,7 @@ class ResultHandler:
         gpu_model = reference_gpu_model(gpu_model, capacity_mb) or gpu_model
 
         rented_data = context.state.rented_data
-        pay_flags = rental_pay_flags(rented_data, executor_info.uuid)
+        pay_flags = rental_pay_flags(rented_data, executor_info.uuid, miner_info.miner_hotkey)
         is_spot = pay_flags["is_spot"]
         filler_revenue_per_gpu_hour = (
             rented_data.get_filler_revenue_per_gpu_hour(

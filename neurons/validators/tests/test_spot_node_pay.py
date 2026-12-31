@@ -1883,7 +1883,7 @@ def test_a_guaranteed_floor_pays_nothing_on_a_rented_or_excluded_node():
 
 
 def test_a_malformed_guaranteed_floor_is_dropped_and_never_fails_the_reply():
-    floors = {"node-1": 4.8, "node-2": "x", "node-3": -1, "node-4": None}
+    floors = {"node-1": 4.8, "node-2": "x", "node-3": -1, "node-4": None, "node-5": True, "node-6": 10**400}
 
     replies = [
         RentedExecutorsResponse.model_validate({"executors": {}, "idle_pay_floor_by_executor": value})
@@ -1891,3 +1891,25 @@ def test_a_malformed_guaranteed_floor_is_dropped_and_never_fails_the_reply():
     ]
 
     assert [reply.idle_pay_floor_by_executor for reply in replies] == [{"node-1": 4.8}, {}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner, floor", [("miner-hotkey", 8.0), ("another-miner", None)])
+async def test_a_guaranteed_floor_is_only_for_the_miner_the_node_is_listed_under(context_factory, owner, floor):
+    data = RentedExecutorsResponse(
+        executors={}, idle_pay_floor_by_executor={_EXECUTOR_ID: 8.0}, executor_owner_hotkeys={_EXECUTOR_ID: owner}
+    )
+
+    assert (await _handled(context_factory, data)).idle_pay_floor_per_gpu_hour == floor
+
+
+def test_a_guaranteed_floor_adds_nothing_to_the_free_gpus_of_a_partly_rented_node():
+    split = _node(
+        "split-1", is_rented=True, rented_gpu_count=4, supports_gpu_splitting=True, gpu_splitting_min_count=1,
+        idle_pay_floor_per_gpu_hour=1.2 * HOURLY_RATE,
+    )
+
+    incentive = _run([split], _split_config())
+
+    assert split.incentive_formula_inputs["unrented"]["effective_rate"] > 0
+    assert incentive._unbucketed_rental_cost == 0

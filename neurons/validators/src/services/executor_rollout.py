@@ -949,6 +949,8 @@ async def carry_renter_gpu_reset_results(
                     "pod_states": held.pod_states,
                     "check_started_at": held.check_started_at,
                     **{field: getattr(held, field) for field in _FRESH_PAY_FIELDS},
+                    # a node a renter has just taken is no longer idle: ordinary idle pay, no guaranteed floor
+                    "idle_pay_floor_per_gpu_hour": None if idle_for_the_cycle else held.idle_pay_floor_per_gpu_hour,
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held
                     ),
@@ -1004,7 +1006,7 @@ def _carried_row(
     """DAH-7118: the pass credited in this cycle's place: scored as in the cycle it came from, with the pay flags, ban
     lookup and filler averages of `rented_data` (the cycle-end list it takes its layout from), and this cycle's
     image report when its run read one. The renter GPU reset carry keeps its own fields (the held run's flags)."""
-    pay_flags = rental_pay_flags(rented_data, held.executor_info.uuid) if rented_data else {}
+    pay_flags = rental_pay_flags(rented_data, held.executor_info.uuid, miner_hotkey) if rented_data else {}
     return previous.model_copy(
         update={
             "executor_info": held.executor_info,

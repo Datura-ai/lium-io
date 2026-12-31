@@ -1,5 +1,6 @@
 import logging
 import math
+import sys
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -356,7 +357,8 @@ class RentedExecutorsResponse(BaseModel):
         return {
             str(executor_id): float(rate)
             for executor_id, rate in value.items()
-            if isinstance(rate, int | float) and rate > 0 and math.isfinite(rate)
+            # a bool is an int, and an int above the largest float fails float() and math.isfinite()
+            if isinstance(rate, int | float) and not isinstance(rate, bool) and 0 < rate <= sys.float_info.max
         }
 
     @field_validator("executor_configs", mode="before")
