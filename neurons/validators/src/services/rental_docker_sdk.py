@@ -2529,7 +2529,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _mounts([volume for volume in spec.volumes if volume.subpath], spec.driver_volumes, spec.cached_model),
+        "mounts": _mounts(spec.driver_volumes, spec.cached_model, [volume for volume in spec.volumes if volume.subpath]),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2649,7 +2649,7 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
 
 
 def _mounts(
-    folders: Sequence[VolumeMount], volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]
+    volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount], folders: Sequence[VolumeMount] = ()
 ) -> list | None:
     if not folders and not volumes and not files:
         return None
