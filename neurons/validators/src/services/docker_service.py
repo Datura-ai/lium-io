@@ -18892,7 +18892,7 @@ class DockerService:
 
         Retrying the same `rm -f` every 10 min failed 4 times in ticket-0287 and left the orphan
         holding the rental ports. Kill its init + shim over SSH (the executor runs pid: host,
-        privileged), then remove once more; a second failure propagates as before.
+        privileged), then remove once more; a second failure is raised with the first refusal.
         """
         try:
             return await self._force_remove_container(docker_client, payload, log)
@@ -18904,12 +18904,17 @@ class DockerService:
                 container_name=payload.container_name,
                 error=str(exc),
             )
-        killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
-        log.info("Killed the container's processes", result=(killed.stdout or "").strip())
-        if DockerCommand.processes_left(killed.stdout):
-            # removing the container now would confirm a delete while its processes still run on the host
-            raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
-        return await self._force_remove_container(docker_client, payload, log)
+            refusal = str(exc)
+        try:
+            killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
+            log.info("Killed the container's processes", result=(killed.stdout or "").strip())
+            if DockerCommand.processes_left(killed.stdout):
+                # removing the container now would confirm a delete while its processes still run on the host
+                raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
+            return await self._force_remove_container(docker_client, payload, log)
+        except Exception as exc:
+            # DAH-9270: the backend reads a bare dropped link as a node that never answered; dockerd did answer
+            raise RuntimeError(f"{refusal}; then: {exc}") from exc
 
     async def _reset_leftover_clock_locks_before_create(
         self, ssh_client, payload: ContainerCreateRequest, default_extra: dict
