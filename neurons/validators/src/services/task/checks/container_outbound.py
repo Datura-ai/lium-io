@@ -12,12 +12,14 @@ A network fails when it reaches none of OUTBOUND_TARGETS. That is a failed readi
 reaches a target and the fleet comparison does not show many nodes failing at once (then no verdict for anyone, and an
 error log alerts us). Failures are counted per network: READINGS_BEFORE_VERDICT failed readings in a row on the same
 network fail the node in the cycle that reads that network failing: an idle node fails the cycle; a rented node gets
-RentedThroughputCheck's failure (score 0) and its rental runs on. A probe that cannot start, or a cycle whose command
-returns no probe output (a dropped session), is no reading: it keeps each network's count and judges nothing.
+RentedThroughputCheck's failure (score 0) and its rental runs on. A pod inherits the idle bridge's count only within
+STREAK_GAP_SECONDS of the last idle failure. A probe that cannot start or a cycle whose command returns no probe
+output (a dropped session) keeps each network's count and judges nothing.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shlex
@@ -28,7 +30,6 @@ from core.config import settings
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.rental_docker_sdk import (
-    RENTAL_NETWORK_LABELS,
     RENTAL_NETWORK_MTU_OPTION,
     RENTAL_NETWORK_NAME,
     RENTAL_NETWORK_OPTIONS,
@@ -40,11 +41,18 @@ from ..messages import ContainerOutboundMessages as Msg
 from ..messages import OutboundInternetMessages, render_message
 from ..models import AVAILABILITY_CATEGORY
 from ..pipeline import CheckResult, Context
-from .container_download_speed import FLEET_WINDOW_SECONDS, _fleet_reads_slow, validator_reaches
+from .container_download_speed import (
+    ENSURE_RENTAL_NETWORK,
+    FLEET_WINDOW_SECONDS,
+    _docker_flags,
+    _fleet_reads_slow,
+    validator_reaches,
+)
 from .outbound_internet import EGRESS_NETWORK_MARKER, egress_probe_script, parse_egress_networks
 from .rental_owner import rental_of_this_node
 from .rented_gpu_drop import POD_STATUS_RUNNING
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
+from .stale_container_cleanup import pod_id_of_container
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -63,6 +71,9 @@ STREAK_GAP_SECONDS = 3600
 FLEET_KEY = "container_outbound"
 _REDIS_PREFIX = "container_outbound"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
+# readings whose save failed, by Redis key: newer than the stored ones, so a pass is never forgotten.
+# shortcut: a validator restart before the next save loses them, as it does any reading not saved
+_UNSAVED: dict[str, dict[str, Any]] = {}
 # cycle time kept for the checks after this one and the Redis save
 _RESERVE_SECONDS = 30
 _PROBE_SCRIPT = egress_probe_script(OUTBOUND_TARGETS)
@@ -80,15 +91,12 @@ def _prospective_bridge(i: int) -> str:
     session are removed first (a bridge still in use refuses removal). Sets $net to it and names the reading
     lium-rentals; a template still missing after its create, or a bridge that cannot be made, leaves the default
     bridge, a reading that judges nothing."""
-    options = " ".join(f"-o {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_OPTIONS.items())
-    template_labels = " ".join(f"--label {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_LABELS.items())
+    options = _docker_flags("-o", RENTAL_NETWORK_OPTIONS)
     mtu_format = shlex.quote('{{index .Options "' + RENTAL_NETWORK_MTU_OPTION + '"}}')
     return (
         f"/usr/bin/docker network ls -q --filter label={_PROBE_BRIDGE_LABEL} | xargs -r /usr/bin/docker network rm "
         f">/dev/null 2>&1; pnet=lium-outbound-net-$$-{i}; "
-        f"/usr/bin/docker network inspect {RENTAL_NETWORK_NAME} >/dev/null 2>&1 || /usr/bin/docker network create "
-        f"--driver bridge {options} {template_labels} {RENTAL_NETWORK_NAME} >/dev/null 2>&1; "
-        "net=bridge; shown=bridge; "
+        f"{ENSURE_RENTAL_NETWORK}; net=bridge; shown=bridge; "
         # only once the template exists: a probe bridge beside a missing one could take the template's subnet
         f"if mtu=$(/usr/bin/docker network inspect -f {mtu_format} {RENTAL_NETWORK_NAME} 2>/dev/null); then "
         "case \"$mtu\" in ''|*[!0-9]*) mtu=;; esac; "
@@ -162,17 +170,12 @@ class ContainerOutboundCheck:
             return self._result(ctx, Msg.SKIPPED, {"reason": "NO_OUTBOUND_INTERNET_CHECK_ENABLED is off"})
         networks = probed_networks(ctx)
         rental = rental_of_this_node(ctx)
-        if networks == [RENTAL_NETWORK_NAME] and rental is not None and rental.pods:
-            # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
-            # the pod's network, so a reading here would judge a renter's node on a network the renter does not use
-            pods = {p.pod_id: p.status for p in rental.pods}
-            return self._result(ctx, Msg.UNMEASURED, {"no_verdict": f"the rental's pods run on no network yet: {pods}"})
-        timeout = command_timeout_seconds(len(networks))
-        if task_seconds_left(ctx) < timeout + _RESERVE_SECONDS:
-            return self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
-
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
+        if state is None:
+            # a stored confirmed outage may exist: no probe (its pass could not clear it, its fail could not count) and
+            # no write; the run then keeps the backend's stored hold (REASONS_STATE_UNREAD)
+            return self._result(ctx, Msg.STATE_UNREAD, {"no_verdict": "the stored readings could not be read"})
         now = time.time()
         # each network's streak ages by its own last reading, never by another network's
         seen = {name: float(t) for name, t in (state.get("seen") or {}).items()}
@@ -182,6 +185,35 @@ class ContainerOutboundCheck:
             for name, n in (state.get("networks") or {}).items()
             if not (now - seen.get(name, at) > STREAK_GAP_SECONDS and int(n) < READINGS_BEFORE_VERDICT)
         }
+        pods = rental.pods if rental else []
+        own = list(dict.fromkeys(rental_network_for(p.docker_container_name) for p in pods if p.docker_container_name))
+        timeout = command_timeout_seconds(len(networks))
+        spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS
+        # confirmed outages on networks this cycle does not read: only their own pass or their rental's end clears them
+        counted_before = len(before)
+        stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
+        if len(before) < counted_before:  # saved before the probe: a cancelled cycle must not bring this count back
+            await self._save(ctx, key, {**state, "networks": before})
+        spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow lookup or save leaves no time to probe
+
+        async def unjudged(result: CheckResult, on: list[str]) -> CheckResult:
+            if counted_before:  # saved again, or a carried hold would expire
+                await self._save(ctx, key, {**state, "networks": before})
+            return self._keep_hold(ctx, result, on, before)
+
+        if networks == [RENTAL_NETWORK_NAME] and pods:
+            # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
+            # the pod's network, so a reading here would judge a renter's node on a network the renter does not use.
+            # A stopped pod's confirmed outage stays held on its own network: nothing has passed there yet
+            statuses = {p.pod_id: p.status for p in pods}
+            no_verdict = f"the rental's pods run on no network yet: {statuses}"
+            unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
+            return await unjudged(unmeasured, [*own, *stopped])
+        hold_on = list(dict.fromkeys([*networks, *own, *stopped]))
+
+        if spare < 0:
+            skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
+            return await unjudged(skipped, hold_on)
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
@@ -213,7 +245,7 @@ class ContainerOutboundCheck:
             # is no verdict and no streak
             if pod := await renter_pod_created_since_cycle_start(ctx):
                 what["no_verdict"] = f"a renter's create started during the probe: {pod}"
-                return self._result(ctx, Msg.UNMEASURED, what)
+                return await unjudged(self._result(ctx, Msg.UNMEASURED, what), hold_on)
         # per network: another pod's failure never extends this one's streak; a network with no reading keeps its count.
         # Each network's own reading counts even when another network gave none; a cycle where nobody is judged
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
@@ -221,11 +253,15 @@ class ContainerOutboundCheck:
         failures = dict(before)
         # one reading per asked network (the probed networks are distinct and a fallback reading is dropped above)
         verdicts = {name: reading["verdict"] for name, reading in readings}
+        if "ok" in verdicts.values():  # a rental's network works, so the idle bridge's failures are over
+            failures.pop(RENTAL_NETWORK_NAME, None)
+        idle_age = now - seen.get(RENTAL_NETWORK_NAME, at)
+        idle_count = failures.get(RENTAL_NETWORK_NAME, 0) if idle_age <= STREAK_GAP_SECONDS else 0
         for name, here in verdicts.items():
             if here == "ok":
                 failures.pop(name, None)
             elif here == "no_egress" and judged:  # a cycle that judges no failure still takes each pass
-                failures[name] = failures.get(name, 0) + 1
+                failures[name] = max(failures.get(name, 0), idle_count) + 1
                 seen[name] = now
         failing = [
             name
@@ -236,15 +272,66 @@ class ContainerOutboundCheck:
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
-        if judged or not state or failures != before:
+        if judged or not state or counted_before or failures != before:
             seen = {name: seen.get(name, at) for name in failures}
             await self._save(ctx, key, {"at": now, "networks": failures, "seen": seen})
 
         if failing:
             return self._failed(ctx, what)
-        if counted == "no_egress":
-            return self._result(ctx, Msg.NO_OUTBOUND_ONCE, what)
-        return self._result(ctx, Msg.OK if counted == "ok" else Msg.UNMEASURED, what)
+        message = Msg.NO_OUTBOUND_ONCE if counted == "no_egress" else Msg.OK if counted == "ok" else Msg.UNMEASURED
+        return self._keep_hold(ctx, self._result(ctx, message, what), hold_on, failures)
+
+    def _keep_hold(self, ctx: Context, result: CheckResult, networks: list[str], failures: dict[str, int]) -> CheckResult:
+        # A pass removed its own count above. Keep only current networks with a confirmed outage.
+        # Publish availability separately so a missing reading never changes the score or fails an idle run.
+        held = [name for name in networks if failures.get(name, 0) >= READINGS_BEFORE_VERDICT]
+        if held:
+            result.extra_events.append(render_message(
+                OutboundInternetMessages.NO_OUTBOUND_INTERNET,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={"held_networks": held, "reach_source": str(ReachSource.CONTAINER),
+                      "reach_target": str(ReachTarget.INTERNET)},
+                category=AVAILABILITY_CATEGORY,
+                impact="New rentals remain paused until the affected network passes an outbound check",
+            ))
+        return result
+
+    async def _stopped_pod_networks(
+        self, ctx: Context, before: dict[str, int], known: set[str], spare: float
+    ) -> list[str]:
+        """Stored confirmed pod networks outside ``known`` whose rental is still open on this node, whatever its pod's
+        status, or for which the backend gave no answer within ``spare`` seconds (unknown is never taken as ended).
+        The count of a rental that closed, was deleted or moved to another node is dropped from ``before``, so a later
+        lookup without an answer cannot hold the node on it."""
+        pod_ids = {
+            name: pod_id
+            for name, count in before.items()
+            if name not in known
+            and count >= READINGS_BEFORE_VERDICT
+            and (pod_id := pod_id_of_container(name.removeprefix(f"{RENTAL_NETWORK_NAME}-"))) is not None
+        }
+        if not pod_ids:
+            return []
+        # each lookup has its own deadline: a slow one never discards the answer another rental already got
+        lookups = [
+            asyncio.wait_for(ctx.services.backend.get_pod_rental_active(pod_id), timeout=spare)
+            for pod_id in pod_ids.values()
+        ]
+        records = await asyncio.gather(*lookups, return_exceptions=True)
+        stopped = []
+        for name, record in zip(pod_ids, records):
+            if record is None or isinstance(record, BaseException):
+                stopped.append(name)
+            elif (
+                record.rental_closed_at is not None
+                or (not record.active and record.status is None)  # the pod's record is gone
+                or record.executor_id not in (None, str(ctx.executor.uuid))
+            ):
+                before.pop(name)
+            else:
+                stopped.append(name)
+        return stopped
 
     def _failed(self, ctx: Context, what: dict[str, Any]) -> CheckResult:
         # the rental probe's egress failure: one reason code and one fix for providers, whichever check found it. Here
@@ -262,11 +349,10 @@ class ContainerOutboundCheck:
         )
         if rented:
             # exactly RentedThroughputCheck's failure: score 0 in calculate_scores, the rental keeps running
-            detail = "network: no outbound internet from a container on the pod's network"
             return CheckResult(
                 passed=False,
                 event=event,
-                updates={"rented_throughput_passed": False, "rented_throughput_slow_detail": detail},
+                updates={"rented_throughput_passed": False, "rented_outbound_failed": True},
             )
         return CheckResult(passed=False, event=event, fatal=True)
 
@@ -277,18 +363,30 @@ class ContainerOutboundCheck:
         except Exception:  # noqa: BLE001 — the window only loses this reading
             logger.warning(_m("Container outbound: fleet reading not recorded", extra=get_extra_info(ctx.default_extra)))
 
-    async def _load(self, ctx: Context, key: str) -> dict[str, Any]:
+    async def _load(self, ctx: Context, key: str) -> dict[str, Any] | None:
+        """The stored readings; {} when there are none, None when they could not be read (unknown, never empty)."""
+        if key in _UNSAVED:
+            return _UNSAVED[key]
         try:
-            raw = await ctx.services.redis.get(key)
+            # the read runs before the budget guard, so it gets only the time above the reserve
+            budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS)
+            raw = await asyncio.wait_for(ctx.services.redis.get(key), timeout=budget)
+        except Exception:  # noqa: BLE001 — includes the timeout
+            return None
+        try:
             data = json.loads(raw.decode() if isinstance(raw, bytes) else raw) if raw is not None else {}
-            return data if isinstance(data, dict) else {}
-        except Exception:  # noqa: BLE001 — no streak known: this reading starts one
+        except ValueError:  # a value that is no streak: this reading starts one and the save replaces it
             return {}
+        return data if isinstance(data, dict) else {}
 
     async def _save(self, ctx: Context, key: str, state: dict[str, Any]) -> None:
         try:
-            await ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS)
-        except Exception:  # noqa: BLE001
+            # the save may use half of the reserve, the checks after this one keep the rest
+            budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS / 2)
+            await asyncio.wait_for(ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS), timeout=budget)
+            _UNSAVED.pop(key, None)
+        except Exception:  # noqa: BLE001 — includes the timeout
+            _UNSAVED[key] = state
             logger.warning(_m("Container outbound: could not record the reading", extra=get_extra_info(ctx.default_extra)))
 
     def _result(self, ctx: Context, template, what: dict[str, Any]) -> CheckResult:

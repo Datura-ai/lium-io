@@ -243,6 +243,18 @@ def test_a_node_that_answered_with_a_stale_nonce_is_reported_as_refusing_and_nam
     assert event.what_we_saw["node_answer"] == "HTTP 401: Stale upload nonce"
 
 
+def test_a_node_that_does_not_know_the_validator_gets_the_update_command(flag_on):
+    msg = AcceptSSHKeyRequest(
+        executors=miner_returned(LISTED),
+        known_executor_ids=[LISTED, UNREACHABLE],
+        refused_executors={UNREACHABLE: 'HTTP 401: {"detail":"Invalid validator signature"}'},
+    )
+
+    [result] = build(msg, RentedExecutorsResponse(executors={}))
+
+    assert "docker compose up -d watchtower" in result.validation_event.remediation
+
+
 def test_a_node_address_that_answers_404_is_named_as_no_executor_there_not_a_refusal(flag_on):
     """26 Nov: a node answered every upload with HTTP 404 and was told it "refused the validator's key", with the
     executor's log as the place to look. The executor never answers that route 404, so its log never saw it."""

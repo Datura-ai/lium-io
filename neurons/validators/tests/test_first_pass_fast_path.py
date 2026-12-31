@@ -21,7 +21,11 @@ from neurons.validators.src.services.task.messages import CapabilityMessages as 
 from neurons.validators.src.services.task.messages import VerifyXMessages as VxMsg
 from neurons.validators.src.services.task import pipeline_factory as pipeline_factory_module
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
-from neurons.validators.src.services.verifyx_validation_service import VerifyXValidationService, VerifyXValidator
+from neurons.validators.src.services.verifyx_validation_service import (
+    SPEEDTEST_WAIT_MBPS,
+    VerifyXValidationService,
+    VerifyXValidator,
+)
 from protocol.vc_protocol.compute_requests import NetworkEMA, RentedExecutorsResponse
 
 from tests.helpers import build_context_config, build_services, build_state
@@ -62,10 +66,6 @@ async def test_context_first_pass_follows_the_caller(monkeypatch, first_pass, ex
     executor = SimpleNamespace(
         uuid=EXECUTOR, address="1.2.3.4", port=8000, ssh_username="root", ssh_port=22, root_dir="/root/app"
     )
-    encrypted_files = SimpleNamespace(
-        encrypt_key="k", machine_scrape_file_name="scrape", machine_scrape_source=None,
-        all_keys={}, tmp_directory="/tmp/x", machine_scrape_binary_build=None,
-    )
     miner_info = SimpleNamespace(
         job_batch_id="b", miner_hotkey="m", miner_coldkey="c", miner_address="1.1.1.1", miner_port=1
     )
@@ -77,7 +77,6 @@ async def test_context_first_pass_follows_the_caller(monkeypatch, first_pass, ex
         keypair=None,
         private_key="p",
         public_key="q",
-        encrypted_files=encrypted_files,
         rented_data=None,
         default_docker_image_digests={},
         first_pass=first_pass,
@@ -361,10 +360,9 @@ async def test_verifyx_service_applies_overrides_to_the_challenge_config_only():
     assert first_pass_config["memory_min_test_gb"] == default_config["memory_min_test_gb"]
     assert first_pass_config["storage_min_available_gb"] == default_config["storage_min_available_gb"]
     assert default_config["network_timeout_seconds"] == settings.verifyx.NETWORK_TIMEOUT_SECONDS
-    # every cycle sizes its network waits from the acceptance floor, first pass or not
-    assert default_config["network_floor_mbps"] == settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS == 50.0
-    assert default_config["network_floor_mbps"] <= settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS
-    assert default_config["network_min_timeout_seconds"] == settings.VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS == 45
+    # every cycle waits the minimum for each speed-test direction, first pass or not
+    assert default_config["network_floor_mbps"] == SPEEDTEST_WAIT_MBPS
+    assert default_config["network_min_timeout_seconds"] == settings.VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS == 31
 
 
 @pytest.mark.skipif(platform.machine() != "x86_64", reason="the vendored libverifyx.so is the x86_64 build")

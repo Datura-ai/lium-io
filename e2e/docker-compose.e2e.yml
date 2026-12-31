@@ -53,6 +53,7 @@ services:
       additional_contexts:
         datura: ../datura
         liumd: ../neurons/executor/liumd
+        validator_assets: ../neurons/validators/src/services/assets
     image: lium-e2e/executor
     network_mode: service:dind
     # Match a provider executor: it can inspect the daemon host's saved plugin manifest

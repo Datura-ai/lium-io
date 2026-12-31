@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -44,6 +45,7 @@ from storage.restic import (
     RESTIC_TMPFS_BYTES,
     JsonEventWriter,
     ResticOperationError,
+    ResticResult,
     ResticStorageRunner,
     RestoreStats,
     StorageOperationCancelled,
@@ -81,7 +83,7 @@ def _operation_payload(
         "volume_path": "/root",
         "requested_path": requested_path,
     }
-    if mode == "encrypted_running":
+    if mode != "plain_volume":
         workspace["container_name"] = "rental-pod"
     if bootstrap is not None:
         workspace["bootstrap"] = bootstrap
@@ -120,6 +122,22 @@ def test_legacy_s3_connection_override_is_ignored() -> None:
     runner = ResticStorageRunner(operation, LocalWorkspace(Path("/workspace")))
 
     assert "s3.connections=64" not in runner._restic_command("snapshots")
+
+
+@pytest.mark.parametrize(
+    "action, endpoint, no_lock",
+    [
+        ("restore", "https://s3.example.com", True),
+        ("backup", "https://s3.example.com", False),
+        ("restore", "s3.amazonaws.com", False),
+    ],
+)
+def test_only_a_restore_from_another_s3_store_runs_without_a_lock(action: str, endpoint: str, no_lock: bool) -> None:
+    payload = _operation_payload(action=action)
+    payload["repository"] = {**payload["repository"], "endpoint": endpoint}  # type: ignore[dict-item]
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), LocalWorkspace(Path("/workspace")))
+
+    assert ("--no-lock" in runner._restic_command(["snapshots"])) is no_lock
 
 
 def test_restore_requires_snapshot_id() -> None:
@@ -173,6 +191,32 @@ def test_restore_missing_repository_never_initializes_it(
     assert commands
     assert commands[0][-4:] == ["snapshots", "--json", "--", SNAPSHOT_ID]
     assert all("init" not in command for command in commands)
+
+
+@pytest.mark.parametrize(("needed", "refused"), [(20 * 1024**3, True), (15 * 1024**3, False), (None, False)])
+def test_a_restore_outside_the_volume_is_refused_before_it_fills_the_targets_disk(
+    monkeypatch: pytest.MonkeyPatch, needed: int | None, refused: bool
+) -> None:
+    operation = StorageOperationSpec.from_mapping(
+        _operation_payload(action="restore", mode="container", requested_path="/data/new")
+    )
+    # this process stands in for the pod: /data/new is missing here, so the nearest folder that exists is measured
+    workspace = NamespaceWorkspace(os.getpid(), CONTAINER_ID, PurePosixPath("/data/new"))
+    runner = ResticStorageRunner(operation, workspace)
+    snapshot = {"id": SNAPSHOT_ID, **({"summary": {"total_bytes_processed": needed}} if needed else {})}
+    probe = SimpleNamespace(returncode=0, stdout=json.dumps([snapshot]), stderr="")
+    monkeypatch.setattr(runner, "_run_repository_command", lambda arguments: probe)
+    measured: list[Path] = []
+    space = SimpleNamespace(f_bavail=15 * 1024**2, f_frsize=1024)
+    monkeypatch.setattr("storage.restic.os.statvfs", lambda path: measured.append(path) or space)
+
+    if refused:
+        with pytest.raises(ResticOperationError, match="needs 20.0 GB, but /data/new has only 15.0 GB free"):
+            runner._require_repository_for_restore()
+    else:
+        runner._require_repository_for_restore()
+
+    assert measured[0].is_dir()
 
 
 class _RetryClock:
@@ -245,7 +289,7 @@ def test_backup_repository_probe_retries_transient_access_denied(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "snapshots",
         "init",
@@ -280,7 +324,7 @@ def test_backup_repository_probe_retries_closed_connection(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "snapshots",
     ]
@@ -328,7 +372,7 @@ def test_backup_repository_initialization_retries_transient_access_denied(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "init",
         "init",
@@ -891,6 +935,8 @@ def test_in_helper_restore_uses_native_json_restore_to_requested_directory() -> 
     assert command[-2:] == ["--", SNAPSHOT_ID]
     script = command.index(SAFE_ENTER_SCRIPT)
     assert command[script + 1 : script + 4] == ["/workspace", "restored", "restore"]
+    assert "--no-cache" not in command  # uncached, every folder is two S3 requests, one after the other
+    assert "s3.connections=16" in command
     assert command[command.index("--target") + 1] == "."
     assert "restore" in command
     assert "--json" in command
@@ -900,7 +946,7 @@ def test_in_helper_restore_uses_native_json_restore_to_requested_directory() -> 
 
 def _encrypted_workspace(path: str, read_only: bool = True) -> NamespaceWorkspace:
     """the in-helper encrypted workspace: the path as the rental sees it"""
-    return NamespaceWorkspace(4321, PurePosixPath(path))
+    return NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath(path))
 
 
 def test_encrypted_backup_runs_restic_inside_the_rental_namespaces() -> None:
@@ -916,10 +962,11 @@ def test_encrypted_backup_runs_restic_inside_the_rental_namespaces() -> None:
     assert "docker" not in " ".join(command)  # already in the helper: no per-command docker run
     launcher = command.index(RENTAL_EXEC_SOURCE)
     assert command[launcher - 3 : launcher] == ["-I", "-S", "-c"]
-    # pid, rental-side working directory, the same path checked inside the rental, restic and CA opened beforehand
+    # pid and the container it must belong to, rental-side working directory, the same path checked inside the rental,
+    # restic and CA opened beforehand
     assert command[launcher + 1 :] == [
-        "4321", "/root/checkpoints", "/root/checkpoints", "/usr/local/bin/restic", CA_BUNDLE,
-        "--no-cache", "backup", "--json", ".",
+        "4321", CONTAINER_ID, "/root/checkpoints", "/root/checkpoints", "/usr/local/bin/restic", CA_BUNDLE,
+        "backup", "--json", ".",  # no --no-cache: uncached, every folder of the last backup is its own S3 request
     ]
     assert not any("/proc/" in argument for argument in command[launcher + 1 :])
     assert not any(argument.startswith("s3.connections=") for argument in command)
@@ -936,7 +983,8 @@ def test_encrypted_restore_preserves_user_xattrs() -> None:
     assert cwd is None
     launcher = command.index(RENTAL_EXEC_SOURCE)
     # no backup pre-check; restic creates the target inside the rental's root, from the rental's /
-    assert command[launcher + 1 : launcher + 4] == ["4321", "/", ""]
+    assert command[launcher + 1 : launcher + 5] == ["4321", CONTAINER_ID, "/", ""]
+    assert "--no-cache" not in command
     assert command[command.index("--target") + 1] == "/root/restored"
     assert not any("/proc/4321" in argument for argument in command)
     assert "restore" in command
@@ -1063,6 +1111,26 @@ def test_a_helper_whose_start_fails_is_removed(monkeypatch: pytest.MonkeyPatch) 
         runner.launch_wrapper_helper("/usr/bin/python3", RUNNER, json.dumps(payload))
 
     assert calls[-1][1:] == ["rm", "--force", runner._helper_container_name()]
+
+
+def test_a_second_start_leaves_the_running_helper_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _operation_payload()
+    workspace = DockerVolumeWorkspace("executor:test", "customer-volume", PurePosixPath("/workspace/x"), False)
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), workspace)
+    conflict = (
+        "docker: Error response from daemon: Conflict. The container name "
+        f'"/{runner._helper_container_name()}" is already in use by container "0319a9844c62".'
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], *args: object, **kwargs: object) -> SimpleNamespace:
+        calls.append(command)
+        return SimpleNamespace(returncode=125 if command[1] == "run" else 0, stdout="", stderr=conflict)
+
+    monkeypatch.setattr("storage.restic.subprocess.run", fake_run)
+    runner.launch_wrapper_helper("/usr/bin/python3", RUNNER, json.dumps(payload))
+
+    assert calls[-1][1] == "run"
 
 
 def _launched_helper(
@@ -1203,6 +1271,26 @@ def test_reporter_preserves_zero_counters_and_receives_cancellation() -> None:
     assert payload["processed_files"] == 0
     assert payload["total_bytes"] == 0
     assert payload["processed_bytes"] == 0
+
+
+def test_a_rerun_reports_its_own_progress() -> None:
+    session = _ReporterSession()
+    clock = _ManualClock()
+    reporter = StorageEventReporter(
+        OPERATION_ID,
+        StorageAction.BACKUP,
+        ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.BACKUP),
+        session=session,
+        clock=clock,
+    )
+
+    reporter.send({"event": "restic", "payload": {"message_type": "status", "percent_done": 1}})
+    reporter.send({"event": "rerun"})
+    clock.now += 10
+    reporter.send({"event": "restic", "payload": {"message_type": "status", "percent_done": 0.25}})
+
+    assert [request["json"]["progress"] for request in session.requests] == [99.9, 25.0]
+    assert session.requests[-1]["json"]["stage"] == "BACKUP"
 
 
 def test_restore_reporter_surfaces_scan_then_restore_stages() -> None:
@@ -1787,7 +1875,7 @@ def test_encrypted_backup_preflight_lets_an_absent_path_through(
         return real_run([sys.executable, *command[start + 1 :]], capture_output=True, text=True)
 
     monkeypatch.setattr("storage.workspace.subprocess.run", run_locally)
-    validate = lambda: WorkspaceResolver(docker_binary="docker")._validate_encrypted_path(  # noqa: E731
+    validate = lambda: WorkspaceResolver(docker_binary="docker")._validate_running_path(  # noqa: E731
         image="executor:test",
         pid=1,
         visible_root=PurePosixPath(str(tmp_path)),
@@ -1824,7 +1912,7 @@ def test_encrypted_path_check_reports_the_real_failure(
         lambda command, **kwargs: SimpleNamespace(returncode=returncode, stdout="", stderr=stderr),
     )
     with pytest.raises(WorkspaceResolutionError) as raised:
-        WorkspaceResolver(docker_binary="docker")._validate_encrypted_path(
+        WorkspaceResolver(docker_binary="docker")._validate_running_path(
             image="executor:test",
             pid=123,
             visible_root=PurePosixPath("/proc/123/root"),
@@ -1971,12 +2059,17 @@ TIMEOUT_EXIT = (
     '{"message_type":"exit_error","code":1,"message":"Fatal: unable to save snapshot: client.PutObject: '
     'Put \\"https://bucket.s3.amazonaws.com/restic/v1/pods/p/data/54/54ce\\": request timeout"}\n'
 )
+SOCKET_EXIT = (
+    '{"message_type":"exit_error","code":1,"message":"Fatal: unable to save snapshot: client.PutObject: Your socket '
+    'connection to the server was not read from or written to within the timeout period. Idle connections will be closed."}\n'
+)
 
 
 @pytest.mark.parametrize(
     ("first_runs", "runs", "completed"),
     [
         pytest.param([TIMEOUT_EXIT], 2, True, id="one timeout reruns and completes"),
+        pytest.param([SOCKET_EXIT], 2, True, id="any failed upload reruns"),
         pytest.param([TIMEOUT_EXIT, TIMEOUT_EXIT], 2, False, id="a second timeout fails"),
         pytest.param(
             [TIMEOUT_EXIT, '{"message_type":"exit_error","code":1,"message":"Fatal: repository is already locked"}\n'],
@@ -2030,6 +2123,10 @@ _SUMMARY = {"message_type": "summary", "files_restored": 38373, "total_files": 3
     [
         (1, _SUMMARY, [_ENOENT, "Fatal: There were 1 errors"], "PARTIAL"),
         (1, _SUMMARY, ["mkdir : no such file or directory", "lstat : no such file or directory"], "PARTIAL"),
+        # restic 0.19.1 when the file goes between its owner and its timestamp
+        (1, _SUMMARY, ['failed to restore timestamp of "/root/a": no such file or directory'], "PARTIAL"),
+        (1, _SUMMARY, ["xattr.LList /root/a: no such file or directory"], "PARTIAL"),
+        (1, _SUMMARY, ['failed to restore timestamp of "/root/a": operation not permitted'], None),
         (1, _SUMMARY, ["write : no space left on device", "Fatal: There were 1 errors"], None),
         (1, _SUMMARY, [_ENOENT, "ciphertext verification failed"], None),
         (1, _SUMMARY, ["Fatal: unable to load index: pack not found"], None),
@@ -2077,8 +2174,13 @@ def test_failed_restore_reports_the_renter_path_not_proc_root() -> None:
         ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.RESTORE),
         session=session,
     )
-    first = "write /proc/88100/root/root/restored/model.safetensors: no space left on device"
-    reporter.send({"event": "restic", "payload": {"message_type": "error", "error": {"message": first}}})
+    for message in (
+        "open /proc/88100/root/root/cache/a: no such file or directory",  # removed by the pod's own work: not the cause
+        "write /proc/88100/root/root/restored/model.safetensors: no space left on device",
+        "write /proc/88100/root/root/restored/other: no space left on device",
+    ):
+        reporter.send({"event": "restic", "payload": {"message_type": "error", "error": {"message": message}}})
+    reporter.send({"event": "restic", "payload": {"message_type": "exit_error", "message": "Fatal: There were 3 errors"}})
     reporter.send({"event": "restic", "payload": {"message_type": "summary", "files_restored": 120, "total_files": 400}})
     reporter.send({"event": "result", "status": "FAILED", "exit_code": 1})
 
@@ -2135,34 +2237,287 @@ def test_partial_restore_counts_files_left_on_the_pod() -> None:
     assert final["processed_files"] == 398
 
 
-def test_real_restic_finds_the_parent_when_the_backup_path_changes(
+def test_real_restic_finds_each_folders_own_parent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, restic_binary: str
 ) -> None:
-    """An encrypted pod's /proc/<pid>/root path changes on restart: the second backup must still find its parent."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    for index in range(20):
-        (workspace / f"file{index}").write_text(str(index))
-    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(_operation_payload()), LocalWorkspace(workspace))
+    """DAH-8883: a pod may back up several folders into its one repository; each must find its own last snapshot."""
     commands = []
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(_operation_payload()), LocalWorkspace(tmp_path))
     monkeypatch.setattr(runner, "_stream", lambda command, **kwargs: commands.append(command) or (0, {"snapshot_id": SNAPSHOT_ID}))
     runner._backup()
     env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD": "test"}
     subprocess.run([restic_binary, "init"], env=env, check=True, capture_output=True)
 
     summaries = []
-    for name in ("before-restart", "after-restart"):
+    for name in ("root", "data", "root", "data"):
         path = tmp_path / name
-        path.symlink_to(workspace)
-        # restic reads the backup path from PWD, as the shell's cd leaves it
+        if not path.exists():
+            path.mkdir()
+            for index in range(20):
+                (path / f"{name}{index}").write_text(name)
         result = subprocess.run(
             [restic_binary, *commands[0]], cwd=path, env={**env, "PWD": str(path)}, check=True, capture_output=True, text=True
         )
         summaries.append(next(m for m in map(json.loads, result.stdout.splitlines()) if m.get("message_type") == "summary"))
 
-    assert summaries[0]["files_new"] == 20
-    assert (summaries[1]["files_new"], summaries[1]["files_unmodified"]) == (0, 20)
+    assert [summary["files_unmodified"] for summary in summaries] == [0, 0, 20, 20]
 
+
+def test_a_folder_outside_the_volume_is_reached_through_the_running_pod_without_privileged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """DAH-8883: a plain pod (no gocryptfs, the host's user namespace) backs up a folder of its container layer."""
+    payload = _operation_payload(mode="container", requested_path="/data")
+    operation = StorageOperationSpec.from_mapping(payload)
+    (tmp_path / "4321").mkdir()
+    (tmp_path / "4321" / "cgroup").write_text(f"0::/docker/{CONTAINER_ID}\n")
+    inspection = json.dumps([{"Id": CONTAINER_ID, "State": {"Running": True, "Pid": 4321}, "Mounts": []}])
+    commands: list[list[str]] = []
+
+    def run_docker(command: list[str], **kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=inspection if command[1] == "inspect" else "", stderr="")
+
+    monkeypatch.setattr("storage.workspace.subprocess.run", run_docker)
+    workspace = WorkspaceResolver(
+        docker_binary="docker", proc_root=tmp_path, environ={"LIUM_STORAGE_HELPER_IMAGE": "executor:test"}
+    ).resolve(operation)
+
+    assert workspace.path == PurePosixPath("/data")
+    preflight = next(command for command in commands if command[1] == "run")
+    assert preflight[preflight.index("--entrypoint") + 1] == "python3"
+    assert preflight[-3:] == [str(tmp_path / "4321" / "root"), "data", "check-backup"]
+    helper, _ = _launched_helper(monkeypatch, ResticStorageRunner(operation, workspace), json.dumps(payload))
+    for command in (preflight, helper):
+        assert command[command.index("--pid") + 1] == "host"
+        assert "--privileged" not in command
+        assert [command[i + 1] for i, part in enumerate(command) if part == "--cap-add"] == ["SYS_ADMIN", "SYS_PTRACE"]
+
+
+@pytest.mark.parametrize(("mode", "one_file_system"), [("container", True), ("plain_volume", False)])
+def test_only_a_backup_outside_the_volume_stays_on_one_file_system(
+    monkeypatch: pytest.MonkeyPatch, mode: str, one_file_system: bool
+) -> None:
+    payload = _operation_payload(mode=mode, requested_path="/" if mode == "container" else "/root")
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/")))
+    commands = []
+    monkeypatch.setattr(runner, "_stream", lambda command, **kwargs: commands.append(command) or (0, {"snapshot_id": SNAPSHOT_ID}))
+
+    runner._backup()
+
+    assert ("--one-file-system" in commands[0]) is one_file_system
+    # both paths can read /workspace: the other mode's snapshot must not be the parent
+    host = commands[0][commands[0].index("--host") + 1]
+    assert host == f"lium-pod-{runner._operation.pod_id}{'-container' if one_file_system else ''}"
+
+
+@pytest.mark.parametrize("step", ["_backup", "_ensure_repository_for_backup"])
+def test_an_operation_ends_soon_after_its_pod_is_gone(monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    pod = subprocess.Popen(["sleep", "60"])
+    container_id = Path(f"/proc/{pod.pid}/cgroup").read_text()  # whatever its cgroup says stands in for the ID in it
+    runner = ResticStorageRunner(
+        StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/")),
+        NamespaceWorkspace(pod.pid, container_id, PurePosixPath("/")),
+    )
+    restic_that_retries = ["sleep", "20"]
+    monkeypatch.setattr("storage.restic.SAVED_SNAPSHOT_LOOKUP_SECONDS", 1.5)
+    monkeypatch.setattr(runner, "_restic_command", lambda arguments: restic_that_retries)
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda arguments, working_directory: restic_that_retries)
+    ends = threading.Timer(1.5, lambda: (pod.kill(), pod.wait()))
+    ends.start()
+    started = time.monotonic()
+
+    with pytest.raises(ResticOperationError, match="the pod stopped or was removed"):
+        getattr(runner, step)()
+
+    assert 1.5 <= time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("exited_before_check", [True, False])
+def test_backup_keeps_its_snapshot_when_the_pod_stops_after_restic_exits(
+    monkeypatch: pytest.MonkeyPatch, exited_before_check: bool
+) -> None:
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    runner = ResticStorageRunner(operation, NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/")))
+    child = SimpleNamespace(stdout=_FakePopen(["backup"]).stdout, returncode=0 if exited_before_check else None)
+    child.poll = child.wait = lambda: child.returncode
+    monkeypatch.setattr("storage.restic.subprocess.Popen", lambda *args, **kwargs: child)
+
+    def read_cgroup(path: Path) -> str:
+        assert child.returncode is None
+        child.returncode = 0
+        raise FileNotFoundError
+
+    monkeypatch.setattr(Path, "read_text", read_cgroup)
+
+    result = runner._backup()
+
+    assert result.status == "COMPLETED"
+    assert result.result_quality is OperationResultQuality.FULL
+    assert result.snapshot_id == SNAPSHOT_ID
+
+
+@pytest.mark.parametrize("gone_at", ["status", "summary"])
+def test_backup_keeps_its_snapshot_during_lock_cleanup(monkeypatch: pytest.MonkeyPatch, gone_at: str) -> None:
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    workspace = NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/"))
+    output = io.StringIO()
+    events = JsonEventWriter(str(OPERATION_ID), 0, output=output)
+    runner = ResticStorageRunner(operation, workspace, event_writer=events)
+    lines = "".join(_FakePopen(["backup"]).stdout)
+    unlocking = [sys.executable, "-c", f"import time; print({lines!r}, flush=True); time.sleep(20)"]
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda *args: unlocking)
+    monkeypatch.setattr(Path, "read_text", lambda path: "" if gone_at in output.getvalue() else CONTAINER_ID)
+
+    result = runner._backup()
+
+    assert (result.status, result.snapshot_id) == ("COMPLETED", SNAPSHOT_ID)
+    assert (result.result_quality, result.exit_code) == (OperationResultQuality.PARTIAL, 128 + signal.SIGTERM)
+
+
+@pytest.mark.parametrize("listing", [
+    "saved", "saved-after-expiry", "saved-then-stalled", "saved-then-failed",
+    "cut-off", "not-saved", "refused", "stalled", "renewal-refused",
+])
+def test_a_snapshot_saved_before_its_summary_is_found_by_the_operation(
+    monkeypatch: pytest.MonkeyPatch, listing: str
+) -> None:
+    session = _RenewalSession(410 if listing == "renewal-refused" else 200)
+    operation = StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path="/"))
+    reporter = StorageEventReporter(
+        OPERATION_ID,
+        StorageAction.BACKUP,
+        ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.BACKUP),
+        session=session,
+    )
+    output = io.StringIO()
+    events = JsonEventWriter(str(OPERATION_ID), 0, output=output, reporter=reporter)
+    runner = ResticStorageRunner(operation, NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/")), event_writer=events)
+    # what restic 0.19.1 prints on a SIGTERM
+    stopped = (
+        "import signal, sys, time\n"
+        "def stop(*_):\n"
+        "    print('signal terminated received, cleaning up')\n"
+        "    print('{\"message_type\":\"exit_error\",\"code\":130,\"message\":\"Fatal: context canceled\"}')\n"
+        "    sys.exit(130)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "print('{\"message_type\":\"status\",\"percent_done\":0.5}', flush=True)\n"
+        "time.sleep(20)\n"
+    )
+    saved = [{"id": SNAPSHOT_ID, "summary": {"files_new": 3, "total_files_processed": 7, "total_bytes_processed": 9}}]
+    answers = {
+        "saved": ["echo", json.dumps(saved)],
+        # restic 0.19.1 retries an expired session for minutes and prints only "Stat: 400 Bad Request"
+        "saved-after-expiry": [
+            "sh", "-c", '[ "$AWS_SESSION_TOKEN" = token-1 ] || exec sleep 20; echo "$0"', json.dumps(saved),
+        ],
+        "saved-then-stalled": ["sh", "-c", 'echo "$0"; exec sleep 20', json.dumps(saved)],
+        "saved-then-failed": ["sh", "-c", 'echo "$0"; exit 1', json.dumps(saved)],
+        "cut-off": ["sh", "-c", 'printf %s "$0"; exec sleep 20', json.dumps(saved)[:-5]],
+        "not-saved": ["echo", "[]"],
+        "refused": ["false"],
+        "stalled": ["sleep", "20"],
+        "renewal-refused": ["false"],
+    }
+    asked: list[list[str]] = []
+    monkeypatch.setattr("storage.restic.SAVED_SNAPSHOT_LOOKUP_SECONDS", 1.5)
+    monkeypatch.setattr(runner, "_rental_restic_command", lambda *args: [sys.executable, "-c", stopped])
+    monkeypatch.setattr(runner, "_restic_command", lambda arguments: asked.append(arguments) or answers[listing])
+    monkeypatch.setattr(Path, "read_text", lambda path: "" if "status" in output.getvalue() else CONTAINER_ID)
+
+    if listing.startswith("saved"):
+        result = runner._backup()
+        assert (result.status, result.result_quality) == ("COMPLETED", OperationResultQuality.PARTIAL)
+        assert result.snapshot_id == SNAPSHOT_ID
+        events.result(result)
+        sent = session.puts[-1]["json"]
+        assert (sent["snapshot_id"], sent["total_files"], sent["total_bytes"], sent["files_new"]) == (SNAPSHOT_ID, 7, 9, 3)
+    else:
+        with pytest.raises(ResticOperationError, match="the pod stopped or was removed") as error:
+            runner._backup()
+        events.diagnostic(str(error.value))
+        events.result(ResticResult("FAILED", None, None, 1))
+        assert session.puts[-1]["json"]["error_message"] == str(error.value)  # not restic's shutdown error
+    # a list, even an empty one, is the answer; only without one is the session renewed, and only then asked again
+    no_list = listing in ("saved-after-expiry", "cut-off", "refused", "stalled", "renewal-refused")
+    lookups = 2 if no_list and listing != "renewal-refused" else 1
+    assert len(session.posts) == int(no_list)
+    # after the backup itself
+    assert asked[1:] == [["snapshots", "--json", "--tag", f"lium-operation:{OPERATION_ID}"]] * lookups
+
+
+@pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])
+def test_a_system_folder_is_refused_and_the_renter_is_told(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    session = _ReporterSession()
+    monkeypatch.setattr("storage.reporting.requests.Session", lambda: session)
+    reporter = {"api_url": "https://api.example", "auth_token": "token", "resource": "backup"}
+    payload = {**_operation_payload(mode="container", requested_path=path), "reporter": reporter}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", "-"])
+    monkeypatch.setattr(storage_runner.signal, "signal", lambda *a: None)
+    monkeypatch.setattr("storage.workspace.subprocess.run", lambda *a, **k: pytest.fail("docker was called"))
+
+    assert storage_runner.main() == 1
+    reported = session.requests[-1]["json"]
+    assert reported["status"] == "FAILED"
+    assert reported["error_message"].endswith("is a system folder and cannot be backed up or restored")
+
+
+def test_a_folder_outside_the_volume_needs_the_container() -> None:
+    payload = _operation_payload(mode="container", requested_path="/data")
+    del payload["workspace"]["container_name"]  # type: ignore[attr-defined]
+    with pytest.raises(OperationSpecError, match="container_name is required for container"):
+        StorageOperationSpec.from_mapping(payload)
+
+
+# Runs as root of a user namespace: starts a pod that shares it, as a pod without Sysbox shares the host's, and runs
+# the launcher with a shell in restic's place, which prints whether the two host capabilities are still in reach.
+SAME_USER_DRIVER = r"""
+import subprocess, sys
+launcher, ca, container = sys.argv[1:]
+pod = subprocess.Popen(
+    ["unshare", "--mount", "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "/bin/sh", "-c", "echo ready; sleep 600"],
+    stdout=subprocess.PIPE, text=True,
+)
+try:
+    assert pod.stdout.readline().strip() == "ready"
+    (pid,) = open(f"/proc/{pod.pid}/task/{pod.pid}/children").read().split()
+    container = container or open(f"/proc/{pid}/cgroup").read()  # holds the container's ID for a real pod
+    # the system's python: it needs no LD_LIBRARY_PATH, which the launcher clears
+    probe = "import ctypes; libc = ctypes.CDLL(None); print([libc.prctl(23, c, 0, 0, 0) for c in (19, 21)])"
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", launcher, pid, container, "/", "/", "/bin/sh", ca, "-c", 'exec /usr/bin/python3 -S -c "$0"', probe],
+        capture_output=True, text=True,
+    )
+finally:
+    pod.kill()
+print(result.stdout + result.stderr)
+"""
+
+
+@pytest.mark.parametrize(
+    ("container", "output"),
+    [
+        ("", "[0, 0]"),  # CAP_SYS_PTRACE and CAP_SYS_ADMIN are gone from the bounding set
+        (CONTAINER_ID, "is not in the rental's container"),
+    ],
+)
+def test_real_launcher_enters_only_its_own_pod_and_drops_the_host_rights(
+    tmp_path: Path, container: str, output: str
+) -> None:
+    outer = ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--mount-proc"]
+    if not shutil.which("unshare") or subprocess.run([*outer, "true"], capture_output=True).returncode != 0:
+        pytest.skip("unprivileged user namespaces are not available")
+    ca = tmp_path / "ca.crt"
+    ca.write_text("unused")
+    launcher = Path(storage_runner.__file__).parent / "storage" / "rental_exec.py"
+
+    driver = subprocess.run(
+        [*outer, sys.executable, "-c", SAME_USER_DRIVER, str(launcher), str(ca), container],
+        capture_output=True, text=True, timeout=60
+    )
+
+    assert driver.stdout.strip().endswith(output), driver.stdout + driver.stderr
 
 
 IMAGE = "sha256:" + "c" * 64
@@ -2209,6 +2564,7 @@ def test_executor_only_launches_the_helper_detached_with_the_runner_as_its_entry
     sent = next(c for c, _ in calls if c[1] == "exec" and c[-1] == restic.HELPER_RUNNER_DIR)
     assert sent[-2] == restic._UNPACK_HELPER_RUNNER
     assert ("--namespace-pid" in command and "--privileged" in command and "host" in command) is encrypted
+    assert (command[-2:] == ["--container-id", CONTAINER_ID]) is encrypted
     assert ("customer-volume:/workspace:ro" in command) is not encrypted
     # DAH-7914: the plain helper may mount, only to cover /proc and the spec for restic
     assert ("SYS_ADMIN" in command and "apparmor=unconfined" in command) is not encrypted
@@ -2302,7 +2658,7 @@ def test_rental_launcher_checks_the_source_then_executes_restic_by_descriptor(
     if kind == "file":
         source.write_text("x")
     # /bin/sh stands in for restic (a static binary): prints where and how it was started
-    probe = 'echo "$(pwd -P) $PWD $SSL_CERT_FILE $SSL_CERT_DIR $TMPDIR"'
+    probe = 'echo "$(pwd -P) $PWD $SSL_CERT_FILE $SSL_CERT_DIR $TMPDIR $RESTIC_CACHE_DIR"'
     cwd = source if kind == "files" else tmp_path
     run = (
         "import os, runpy, sys; launcher = runpy.run_path(sys.argv[1]); "
@@ -2316,7 +2672,7 @@ def test_rental_launcher_checks_the_source_then_executes_restic_by_descriptor(
     )
 
     assert result.returncode == exit_code, result.stderr
-    assert result.stdout == (f"{cwd} {cwd} /proc/certs/lium-ca.crt /proc/certs /proc\n" if exit_code == 0 else "")
+    assert result.stdout == (f"{cwd} {cwd} /proc/certs/lium-ca.crt /proc/certs /proc /proc/restic-cache\n" if exit_code == 0 else "")
 
 
 def test_real_encrypted_restore_through_a_rental_symlink_stays_in_the_rental_root(
@@ -2369,7 +2725,11 @@ def test_real_encrypted_restore_through_a_rental_symlink_stays_in_the_rental_roo
         ca = tmp_path / "ca.crt"
         ca.write_text("unused by a local repository")
         monkeypatch.setattr("storage.restic.CA_BUNDLE", str(ca))
-        workspace = replace(_encrypted_workspace("/data/link/restored", read_only=False), pid=int(pid))
+        workspace = replace(
+            _encrypted_workspace("/data/link/restored", read_only=False),
+            pid=int(pid),
+            container_id=Path(f"/proc/{pid}/cgroup").read_text(),  # holds the container's ID for a real pod
+        )
         runner = ResticStorageRunner(
             StorageOperationSpec.from_mapping(_operation_payload(action="restore", mode="encrypted_running")),
             workspace,
@@ -2443,10 +2803,11 @@ rental_process = subprocess.Popen(
 try:
     assert rental_process.stdout.readline().strip() == "ready"
     (pid,) = open(f"/proc/{rental_process.pid}/task/{rental_process.pid}/children").read().split()
+    cgroup = open(f"/proc/{pid}/cgroup").read()  # holds the container's ID for a real pod
     repository = f"rest:https://127.0.0.1:{server.server_port}/"
     # restic retries a TLS failure with backoff for minutes: its first retry line already names the cause
     result = subprocess.run(
-        ["timeout", "10", sys.executable, "-I", "-S", launcher, pid, "/", "", restic, ca, "--no-cache", "-r",
+        ["timeout", "10", sys.executable, "-I", "-S", launcher, pid, cgroup, "/", "", restic, ca, "--no-cache", "-r",
          repository, "cat", "config"],
         capture_output=True, text=True, env={"RESTIC_PASSWORD": "test"},
     )

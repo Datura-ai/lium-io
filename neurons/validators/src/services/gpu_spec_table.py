@@ -182,7 +182,7 @@ GPU_VRAM_SIZES_MB["NVIDIA B300 SXM6 PC"] = list(GPU_VRAM_SIZES_MB["NVIDIA B300 S
 # ships with 252 GB HBM3e; no GB300 reading observed yet. Multi-variant.
 GPU_VRAM_SIZES_MB["NVIDIA GB300"] = [258048, *GPU_VRAM_SIZES_MB["NVIDIA B300 SXM6 AC"]]
 # DAH-5863: `NVIDIA GB10` (DGX Spark) has no memory of its own; its GPU uses the host's 128 GB, which the
-# scrape reports as its capacity (machine_scrape read_gpu_memory_mb).
+# scrape reports as its capacity.
 GPU_VRAM_SIZES_MB["NVIDIA GB10"] = [131072]
 # `NVIDIA GB200` (DAH-6008): 192 GB HBM3e nominal per GPU like the B200 (~186 GB usable), so the B200 size; no reading yet.
 GPU_VRAM_SIZES_MB["NVIDIA GB200"] = list(GPU_VRAM_SIZES_MB["NVIDIA B200"])
@@ -236,8 +236,8 @@ NORMALIZATION_MAP: dict[str, str] = {
 
 # Every V100 board the driver names "Tesla V100-<board>-<16|32>GB[-LS]": SXM2, SXM3 (DGX-2), PCIE, FHHL, DGXS (DGX
 # Station). Listing boards one by one refused each one not listed yet (DGXS, 18 Nov); the VRAM range still judges the
-# card. V100S is another card ("Tesla V100S-PCIE-32GB") and does not match.
-V100_BOARD_NAME_RE = re.compile(r"Tesla V100-[A-Z0-9]+-(16|32)GB(-LS)?")
+# card. The V100S ("Tesla V100S-PCIE-32GB") is the same chip with higher clocks: listed and paid as a V100.
+V100_BOARD_NAME_RE = re.compile(r"Tesla V100S?-[A-Z0-9]+-(16|32)GB(-LS)?")
 V100 = "NVIDIA Tesla V100 Tensor Core GPU"
 # Every other Tesla the driver names without the "NVIDIA " prefix, bare or with its board and size ("Tesla P40",
 # "Tesla P100-PCIE-16GB", "Tesla M40 24GB"): its rate key is "NVIDIA Tesla <model>". A name whose key is not in

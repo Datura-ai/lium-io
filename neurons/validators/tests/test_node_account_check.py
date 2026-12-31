@@ -477,7 +477,7 @@ async def wave_create_task(run, redis, *, open_batch="batch-1", service=None, ha
     ):
         result = await service.create_task(
             miner_info=miner, executor_info=run[2].executor, keypair=MagicMock(ss58_address="5Val"),
-            private_key="key", public_key="pub", encrypted_files=MagicMock(), rented_data=MagicMock(),
+            private_key="key", public_key="pub", rented_data=MagicMock(),
             default_docker_image_digests={}, hold_rollout_resets=True,
         )
     return service, result

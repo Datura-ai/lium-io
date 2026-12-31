@@ -473,6 +473,54 @@ def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.Clie
     )
 
 
+MAX_COMMAND_OUTPUT = 32 * 1024 * 1024  # UTF-8 bytes of one command, stdout and stderr together; ours print far less
+COMMAND_OUTPUT_LIMIT = "Command output over the limit"
+
+
+class CommandOutputLimitError(asyncssh.Error):
+    """The command ended before all of its output could be read."""
+
+
+class _BoundedProcess(asyncssh.SSHClientProcess):
+    """A command with a shared stdout and stderr budget."""
+
+    received = 0
+    output_limit_exceeded = False
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.output_limit = MAX_COMMAND_OUTPUT
+
+    def data_received(self, data, datatype) -> None:
+        self.received += len(data if isinstance(data, bytes) else data.encode("utf-8", "replace"))
+        if self.received <= self.output_limit:
+            super().data_received(data, datatype)
+        elif not self.output_limit_exceeded:
+            self.output_limit_exceeded = True
+            logger.warning(_m("Command output over the limit, ended", extra=get_extra_info({"limit": self.output_limit})))
+            self.channel.abort()
+
+    async def wait(self, check: bool = False, timeout: float | None = None) -> asyncssh.SSHCompletedProcess:
+        result = await super().wait(check, timeout)
+        if self.output_limit_exceeded:
+            raise CommandOutputLimitError(0, COMMAND_OUTPUT_LIMIT)
+        return result
+
+
+def _bounded(connection):
+    if isinstance(connection, asyncssh.SSHClientConnection):  # not a test's stand-in
+        create_session = connection.create_session
+
+        # run() and create_process() both open their session here
+        def bounded_session(session_factory, *args, **kwargs):
+            if session_factory is asyncssh.SSHClientProcess:
+                session_factory = _BoundedProcess
+            return create_session(session_factory, *args, **kwargs)
+
+        connection.create_session = bounded_session
+    return connection
+
+
 class node_ssh_connect:
     """``asyncssh.connect`` to a node's address, dialled only at an address checked to be public (``public_host_sock``;
     known_hosts is still matched against ``host``). Used like ``asyncssh.connect``: awaited for a connection, or as
@@ -484,17 +532,19 @@ class node_ssh_connect:
 
     async def _open(self):
         pinned = await public_host_sock(self._host, self._port, self._kwargs.get("connect_timeout"))
-        return asyncssh.connect(host=self._host, port=self._port, **pinned, **self._kwargs)
+        # with asyncssh's default ("strict") one byte that is not UTF-8 closes the whole connection
+        kwargs = {"errors": "replace", **self._kwargs}
+        return asyncssh.connect(host=self._host, port=self._port, **pinned, **kwargs)
 
     def __await__(self):
         async def connected() -> asyncssh.SSHClientConnection:
-            return await (await self._open())
+            return _bounded(await (await self._open()))
 
         return connected().__await__()
 
     async def __aenter__(self) -> asyncssh.SSHClientConnection:
         self._connect = await self._open()
-        return await self._connect.__aenter__()
+        return _bounded(await self._connect.__aenter__())
 
     async def __aexit__(self, *exc_info):
         return await self._connect.__aexit__(*exc_info)

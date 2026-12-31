@@ -27,8 +27,9 @@ from .task_time import task_seconds_left
 logger = logging.getLogger(__name__)
 
 INTERVAL_SECONDS = 24 * 3600
-# a write the task's end cut off logs nothing: try again this soon, not a day later
-CUT_WRITE_RETRY_SECONDS = 3600
+# a write the task's end cut off logs nothing, and most slow readings are fast the next time: try again this soon,
+# not a day later
+RETRY_SECONDS = 3600
 # the 2 s busy window before the write
 SNAPSHOT_TIMEOUT_SECONDS = 30
 # container start, the O_DIRECT write and the buffered retry
@@ -106,8 +107,8 @@ class IdleDiskWriteCheck:
     """DAH-5320: the disk a renter's container writes to, on idle and filler nodes. A renter's pod on a node crawled
     because the docker root disk wrote 12.8 MB/s with fsync; RentedThroughputCheck only reads rented nodes.
 
-    Once a day per node at a per-node phase, last in the pipeline (after VerifyX, the matmul, rental verification
-    and the rental probe, so it never takes their time): unless the disks under the docker root already move
+    Once a day per node at a per-node phase (again an hour later until a reading passes), last in the pipeline (after VerifyX,
+    the matmul, rental verification and the rental probe, so it never takes their time): unless the disks under the docker root already move
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S, a throwaway container writes RentedThroughputCheck's DISK_PROBE_BYTES with
     fsync into its writable layer. Logs IDLE_DISK_WRITE with the MB/s, the card, the provider and a shadow verdict
     (fail under RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). Always passes: IDLE_DISK_WRITE_ENFORCE_ENABLED is read by nothing.
@@ -142,14 +143,13 @@ class IdleDiskWriteCheck:
         if skip is not None:
             return skip
         started_at = time.time()
-        retry_stamp = started_at - INTERVAL_SECONDS + CUT_WRITE_RETRY_SECONDS
+        retry_stamp = started_at - INTERVAL_SECONDS + RETRY_SECONDS
         await ctx.services.redis.set(key, str(retry_stamp), ex=2 * INTERVAL_SECONDS)
         result = await ctx.runner.run(
             download_speed_command(bool(ctx.state.sysbox_runtime), _DISK_SCRIPT),
             timeout=WRITE_TIMEOUT_SECONDS,
             retryable=False,
         )
-        await ctx.services.redis.set(key, str(started_at), ex=2 * INTERVAL_SECONDS)
         disk = parse_disk(result.stdout or "")
         # a write that timed out with nothing written parses as 0.0 MB/s: no measurement, not a slow disk
         measured = disk.mb_per_s is not None and disk.bytes > 0
@@ -158,6 +158,8 @@ class IdleDiskWriteCheck:
             # sent this cycle even if Redis then fails to keep it
             what["reading"] = (disk.mb_per_s, time.time())
             verdict = "fail" if disk.mb_per_s < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S else "pass"
+        if verdict == "pass":  # else (slow, or nothing measured) the hour above stays
+            await ctx.services.redis.set(key, str(started_at), ex=2 * INTERVAL_SECONDS)
         gpu_details = ctx.state.gpu_details or ctx.state.specs.get("gpu", {}).get("details", [])
         logger.info(
             _m(

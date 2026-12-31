@@ -51,6 +51,7 @@ from ..pipeline import CheckResult, Context
 from .capability import _allcards_skip_reason, allcards_enforced, get_filler_only_container
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .task_time import log_allcards_task_time, task_seconds_left
+from .verifyx import _first_pass_challenge_config, full_speedtest_config
 
 logger = logging.getLogger(__name__)
 
@@ -413,6 +414,8 @@ class LiumdVerifyCheck:
         try:
             return await self._call(ctx, budget, matmul, verifyx)
         except _NothingToSend as exc:
+            if exc.reason == "pull_not_ended":  # liumd never ran: the SSH checks take their turn
+                return self._fallback(ctx, "call", exc.reason, exc.detail)
             return self._miss(ctx, exc.reason, exc.detail)
 
     async def _call(
@@ -721,17 +724,13 @@ class LiumdVerifyCheck:
         return judged
 
     def _prepare_verifyx(self, ctx: Context, specs: dict) -> tuple[VerifyXStep, VerifyXChallenge]:
-        overrides = (
-            {
-                "memory_max_test_gb": settings.FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB,
-                "storage_throughput_test_gb": settings.FIRST_PASS_VERIFYX_STORAGE_TEST_GB,
-            }
-            if ctx.config.first_pass
-            else None
-        )
+        overrides = {
+            **(_first_pass_challenge_config() if ctx.config.first_pass else {}),
+            **full_speedtest_config(ctx),
+        }
         try:
             challenge = ctx.services.verifyx.prepare_verifyx_challenge(
-                specs, ctx.default_extra, overrides
+                specs, ctx.default_extra, overrides or None
             )
         except Exception as exc:
             raise _NothingToSend("prepare_failed", f"{type(exc).__name__}: {exc}") from exc

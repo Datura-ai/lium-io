@@ -142,6 +142,7 @@ class BootstrapHarness:
         self.nvidia_lib_dir = tmp_path / "lib"
         self.nvidia_lib_dir.mkdir()
         self.vulkan_icd_dir = tmp_path / "icd.d"
+        self.egl_vendor_dir = tmp_path / "egl_vendor.d"
         self.apt_etc = tmp_path / "apt"
         (self.apt_etc / "sources.list.d").mkdir(parents=True)
 
@@ -185,7 +186,11 @@ class BootstrapHarness:
         return path.read_text().splitlines() if path.exists() else []
 
     def watchdog_spawned(self) -> bool:
-        return (self.state / "nohup_calls").exists()
+        # the script starts it in the background, so the marker may come after the script ended
+        deadline = time.monotonic() + 5
+        while not (marker := self.state / "nohup_calls").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return marker.exists()
 
     def run(self, *args: str, verify_secs: int = 2, **extra_env: str) -> subprocess.CompletedProcess:
         env = {
@@ -196,11 +201,13 @@ class BootstrapHarness:
             "LIUM_SSH_DIR": str(self.ssh_dir),
             "LIUM_SSHD_CONFIG": str(self.sshd_config),
             "LIUM_SSHD_BIN": str(self.sshd_bin),
+            "LIUM_PROC_DIR": str(self.state),
             "LIUM_PROC_TCP_FILES": str(self.proc_tcp),
             "LIUM_SSHD_VERIFY_SECS": str(verify_secs),
             "LIUM_SSH_LOCK_TIMEOUT_SECS": "1",
             "LIUM_NVIDIA_LIB_DIRS": str(self.nvidia_lib_dir),
             "LIUM_VULKAN_ICD_DIR": str(self.vulkan_icd_dir),
+            "LIUM_EGL_VENDOR_DIR": str(self.egl_vendor_dir),
             "LIUM_APT_ETC": str(self.apt_etc),
             "LIUM_EXTRAS_LOG": str(self.root / "extras.log"),
             "LIUM_SSHD_MODE_FILE": str(self.root / "sshd-mode"),
@@ -247,6 +254,39 @@ def test_adopt_path_hardens_config_for_key_only_auth(harness):
     assert "no sshd pidfile to reload" in result.stdout
 
 
+@pytest.mark.parametrize("args", [(), ("--vulkan-icd-only",)])
+@pytest.mark.parametrize("tail", ["", "Match User user\n  X11Forwarding no\n"])
+@pytest.mark.parametrize(
+    "image_line, included, max_startups",
+    [
+        ("#MaxStartups 10:30:100", {}, ["60:30:200"]),
+        ("# lium-hardened", {}, ["60:30:200"]),
+        ("MaxStartups 500", {}, ["500"]),
+        ("Include sshd_config.d/*.conf", {"sshd_config.d/image.conf": "MaxStartups 500"}, []),
+        # outside sshd_config.d, through a second Include; a file that includes itself does not hang the script
+        (
+            'include none/* "{root}/image/*.conf" # ours',
+            {"image/a.conf": "Include {root}/image/a.conf image/limits", "image/limits": "maxstartups=500"},
+            [],
+        ),
+        ("#Include image/limits", {"image/limits": "MaxStartups 500"}, ["60:30:200"]),
+    ],
+)
+def test_scanners_cannot_fill_the_login_slots(harness, image_line, included, max_startups, tail, args):
+    harness.mark_sshd_running()
+    harness.sshd_config.write_text(f"{image_line.format(root=harness.root)}\n{tail}")
+    for name, text in included.items():
+        (harness.root / name).parent.mkdir(exist_ok=True)
+        (harness.root / name).write_text(text.format(root=harness.root))
+
+    assert harness.run(*args).returncode == 0
+    assert harness.run(*args).returncode == 0
+
+    before_match = harness.sshd_config.read_text().split("Match User")[0].splitlines()
+    assert [line.split()[1] for line in before_match if line.startswith("MaxStartups")] == max_startups
+    assert before_match.count("LoginGraceTime 30") == 1
+
+
 def test_adopts_sshd_that_appears_during_grace(harness):
     harness.set_pgrep_countdown(3)
     harness.install_sshd_bin(SSHD_STARTS)
@@ -270,6 +310,35 @@ def test_fallback_owns_bringup_when_image_never_starts_sshd(harness):
     assert harness.keygen_calls() == ["-A"]
     assert harness.sshd_start_attempts() == ["started"]
     assert harness.watchdog_spawned()
+
+
+def test_an_image_sshd_whose_config_is_gone_starts_with_a_key_only_one(harness):
+    harness.sshd_config.unlink()
+    harness.install_sshd_bin(SSHD_STARTS.replace("touch", f"[ -f '{harness.sshd_config}' ] || exit 1\ntouch", 1))
+    pam = harness.sshd_config.with_name("pam_sshd")
+    pam.touch()
+
+    result = harness.run("--grace", "0", LIUM_PAM_SSHD=str(pam))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    config = harness.sshd_config.read_text()
+    assert config.startswith("Subsystem sftp internal-sftp\n")
+    assert "\nPasswordAuthentication no\n" in config
+    assert "\nUsePAM yes\n" in config  # without it SSH sessions lose /etc/environment
+
+
+def test_no_config_is_written_while_the_image_still_installs_its_sshd(harness):
+    harness.sshd_config.unlink()
+    harness.install_sshd_bin(SSHD_NEVER_SERVES)
+    # A slim image can have dpkg unpacking openssh-server without pgrep installed.
+    harness._write_executable(harness.shims / "pgrep", "#!/bin/sh\nexit 127\n")
+    (harness.state / "1").mkdir()
+    (harness.state / "1" / "comm").write_text("dpkg\n")
+
+    harness.run("--grace", "0")
+
+    assert harness.sshd_start_attempts() == ["failed"]
+    assert not harness.sshd_config.exists()
 
 
 def test_no_grace_wait_when_image_ships_no_sshd_binary(harness):
@@ -337,11 +406,16 @@ def test_tolerates_losing_the_sshd_start_race(harness):
     assert "sshd was started concurrently" in result.stdout
 
 
-def test_fallback_adopt_after_bind_race_reloads_hardened_config(harness):
+@pytest.mark.parametrize("name, reloaded", [("sshd", True), ("renter-app", False)])
+def test_fallback_adopt_after_bind_race_reloads_hardened_config(harness, tmp_path, name, reloaded):
     """The adopted (image-started) sshd loaded the pre-hardening config, so the
-    fallback path must SIGHUP the master after hardening — not just converge."""
+    fallback path must SIGHUP the master after hardening — not just converge.
+    A number left from before a container restart can be another process, which SIGHUP would end."""
     harness.install_sshd_bin(SSHD_LOSES_BIND_RACE)
-    master = subprocess.Popen(["/bin/sleep", "60"])
+    program = tmp_path / "processes" / name
+    program.parent.mkdir()
+    harness._write_executable(program, "#!/bin/sh\nread x\n")
+    master = subprocess.Popen([program], stdin=subprocess.PIPE)
     (harness.run_dir / "sshd.pid").write_text(f"{master.pid}\n")
 
     try:
@@ -349,9 +423,9 @@ def test_fallback_adopt_after_bind_race_reloads_hardened_config(harness):
 
         assert result.returncode == 0, result.stdout + result.stderr
         assert "sshd was started concurrently" in result.stdout
-        assert f"Sent SIGHUP to sshd (pid {master.pid})" in result.stdout
-        # SIGHUP's default disposition terminates sleep — proof it was delivered.
-        assert master.wait(timeout=5) == -signal.SIGHUP
+        assert (f"Sent SIGHUP to sshd (pid {master.pid})" in result.stdout) is reloaded
+        # SIGHUP's default disposition terminates the shell — proof it was delivered.
+        assert (master.wait(timeout=5) == -signal.SIGHUP) if reloaded else (master.poll() is None)
     finally:
         if master.poll() is None:
             master.kill()
@@ -401,32 +475,58 @@ def test_registers_the_egl_vulkan_driver_when_the_nvidia_egl_library_is_injected
     assert result.returncode == 0, result.stdout + result.stderr
     icd = (harness.vulkan_icd_dir / "nvidia_egl_icd.json").read_text()
     assert '"library_path":"libEGL_nvidia.so.0"' in icd
+    # sorted before Mesa's 50_mesa.json: OpenGL without a display ran on the CPU
+    assert '"library_path":"libEGL_nvidia.so.0"' in (harness.egl_vendor_dir / "10_nvidia.json").read_text()
 
 
 def test_leaves_vulkan_alone_without_the_nvidia_egl_library_or_with_an_egl_icd(harness):
     harness.mark_sshd_running()
     harness.run()
     assert not harness.vulkan_icd_dir.exists()
+    assert not harness.egl_vendor_dir.exists()
 
     (harness.nvidia_lib_dir / "libEGL_nvidia.so.0").touch()
     harness.vulkan_icd_dir.mkdir()
     (harness.vulkan_icd_dir / "image_icd.json").write_text('{"ICD":{"library_path":"libEGL_nvidia.so.0"}}')
+    harness.egl_vendor_dir.mkdir()
+    (harness.egl_vendor_dir / "image_egl.json").write_text('{"ICD":{"library_path":"libEGL_nvidia.so.0"}}')
 
     result = harness.run()
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert sorted(p.name for p in harness.vulkan_icd_dir.iterdir()) == ["image_icd.json"]
+    assert sorted(p.name for p in harness.egl_vendor_dir.iterdir()) == ["image_egl.json"]
 
 
-def test_vulkan_icd_only_registers_the_driver_and_leaves_sshd_alone(harness):
+def test_vulkan_icd_only_registers_the_driver_and_starts_no_sshd(harness, tmp_path):
     (harness.nvidia_lib_dir / "libEGL_nvidia.so.0").touch()
+    program = tmp_path / "image" / "sshd"  # only a process named sshd gets the SIGHUP
+    program.parent.mkdir()
+    harness._write_executable(program, "#!/bin/sh\nread x\n")
+    master = subprocess.Popen([program], stdin=subprocess.PIPE)
+    (harness.run_dir / "sshd.pid").write_text(f"{master.pid}\n")
+    harness.sshd_config.write_text("PasswordAuthentication yes\n")
 
-    result = harness.run("--vulkan-icd-only")
+    try:
+        result = harness.run("--vulkan-icd-only")
+        assert master.wait(timeout=5) == -signal.SIGHUP  # the image's sshd loads the login limits
+    finally:
+        master.kill()
 
+    assert harness.sshd_config.read_text().startswith("PasswordAuthentication yes\n")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (harness.vulkan_icd_dir / "nvidia_egl_icd.json").exists()
     assert harness.sshd_start_attempts() == []
     # DAH-6042: the image starts sshd once; the watchdog brings it back (spawned in the background)
+    assert "Started sshd watchdog" in result.stdout
+
+
+def test_a_stale_pidfile_naming_another_process_does_not_stop_the_watchdog(harness):
+    # /run outlives a container restart; the old number then belongs to something else (here: this test)
+    (harness.run_dir / "sshd-watchdog.pid").write_text(f"{os.getpid()}\n")
+
+    result = harness.run("--vulkan-icd-only")
+
     assert "Started sshd watchdog" in result.stdout
 
 
@@ -787,6 +887,7 @@ def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harn
     assert _lines(harness.state / "static_sshd_started") == [f"-f {static_dir}/sshd_config"]
     config = (static_dir / "sshd_config").read_text()
     for line in ("AuthenticationMethods publickey", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
+                 "LoginGraceTime 30", "MaxStartups 60:30:200",
                  f"Subsystem sftp {static_dir}/sftp-server", f"PidFile {harness.run_dir}/sshd.pid",
                  "PermitUserEnvironment yes"):
         assert f"\n{line}\n" in config

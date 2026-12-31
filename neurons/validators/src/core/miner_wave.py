@@ -65,7 +65,6 @@ class MinerWave:
                         miner_address=miner.axon_info.ip,
                         miner_port=miner.axon_info.port,
                     ),
-                    encrypted_files=start.inputs.encrypted_files,
                     rented_data=start.rented_executors,
                     default_docker_image_digests=start.inputs.default_image_digests,
                     executor_image_snapshot=start.inputs.executor_image_snapshot,
@@ -74,8 +73,9 @@ class MinerWave:
             for miner in start.miners
         }
 
-    async def collect_results(self, jobs: dict[asyncio.Task, str], job_batch_id: str) -> WaveResults:
+    async def collect_results(self, jobs: dict[asyncio.Task, str], start: WaveStart) -> WaveResults:
         # the miners' answers that came in before the cycle's wait ran out; the rest are cancelled
+        job_batch_id = start.inputs.job_batch_id
         wave = WaveResults(results_by_hotkey={}, coldkeys={}, timed_out_miners=0)
 
         # asyncio.wait rejects an empty set.
@@ -91,6 +91,15 @@ class MinerWave:
             self.log.error("[sync] Job_Timeout", miner_hotkey=jobs[task], job_batch_id=job_batch_id)
             task.cancel()
         wave.timed_out_miners = len(pending)
+
+        # DAH-8886: closed in the same step it is read in, so an express check that ends later is the next cycle's
+        self.miner_service.wave_results.close()
+        for miner in start.miners:
+            wave_rows = wave.results_by_hotkey.get(miner.hotkey, [])
+            newest_rows = self.miner_service.wave_results.with_newer_express_results(miner.hotkey, wave_rows)
+            if newest_rows:
+                wave.results_by_hotkey[miner.hotkey] = newest_rows
+                wave.coldkeys[miner.hotkey] = wave.coldkeys.get(miner.hotkey) or miner.coldkey
 
         # DAH-6951: no early publish may land after the cycle publishes its final results.
         await self.stop_early_publishes()
@@ -120,12 +129,16 @@ class MinerWave:
         """One miner's wave request; its new executors that passed are listed now, and its unrented nodes that
         failed with an availability error are hidden now (DAH-5635), not at the cycle's end."""
         job = await self.miner_service.request_job_to_miner(**kwargs, hold_rollout_resets=True)
-        await self.miner_service.publish_new_executors_at_pass(job)
-        # DAH-6951: off the job's path: its registry read must not hold the job's results past the cycle's wait
-        publish = asyncio.create_task(self.miner_service.publish_unreachable_early(job))
+        # DAH-6951: off the job's path: a slow Redis or registry must not hold the job's results past the cycle's wait
+        publish = asyncio.create_task(self._publish_early(job))
         self.early_publishes.add(publish)
         publish.add_done_callback(self.early_publishes.discard)
         return job
+
+    async def _publish_early(self, job: dict | None) -> None:
+        await self.miner_service.publish_gpu_set_changes(job)
+        await self.miner_service.publish_new_executors_at_pass(job)
+        await self.miner_service.publish_unreachable_early(job)
 
     async def stop_early_publishes(self) -> None:
         for publish in self.early_publishes:

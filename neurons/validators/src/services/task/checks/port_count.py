@@ -92,9 +92,7 @@ def split_ports_event(
         remediation=(
             f"{ports_answered_text(state, port_count, required)} "
             f"Open at least {required} renting ports for this node's {max_splits} GPU splits "
-            f"({MIN_PORT_COUNT} per split): widen RENTING_PORT_RANGE or add RENTING_PORT_MAPPINGS, "
-            "then run `docker compose restart executor-runner` in neurons/executor. Edit .env with nano: "
-            "vim and sed -i replace the file, and the running executor keeps the old copy."
+            f"({MIN_PORT_COUNT} per split): {split_port_shortfall_remediation(state)}"
         ),
         extra=extra,
     )
@@ -119,6 +117,38 @@ def ports_answered_text(state: ContextState, port_count: int, required: int) -> 
             f"{port_count} of {required} required available."
         )
     return f"{port_count} renting ports answered, {required} required."
+
+
+def port_shortfall_remediation(state: ContextState) -> str:
+    mappings = state.specs.get("port_mappings")
+    # the port selector takes any mappings before the range: with an empty list it probes nothing
+    if mappings and not declares_port_mappings(mappings):
+        return (
+            "RENTING_PORT_MAPPINGS lists no ports, so Lium tried none. Add your ports to it, or remove it and set "
+            "RENTING_PORT_RANGE, in neurons/executor/.env, then run `docker compose restart executor-runner` in "
+            "neurons/executor."
+        )
+    if mappings or state.specs.get("port_range"):
+        return Msg.INSUFFICIENT_PORTS.remediation
+    # the node declares nothing: "widen the range" would send its owner to a setting that is not there
+    # a cycle probes only the lowest free ports of the default range; no count (a probe error) states none
+    tried = f", and tried {state.probed_port_count} of them" if state.probed_port_count else ""
+    return (
+        f"RENTING_PORT_RANGE is not set, so Lium takes ports from {DEFAULT_PORT_RANGE_TEXT}, lowest first{tried}. In "
+        "neurons/executor/.env, set RENTING_PORT_RANGE to the ports your router or firewall opens for this server, or "
+        "RENTING_PORT_MAPPINGS if the router changes the port numbers (two servers behind one IP address need "
+        "different ports). Then run `docker compose restart executor-runner` in neurons/executor."
+    )
+
+
+def split_port_shortfall_remediation(state: ContextState) -> str:
+    fix = port_shortfall_remediation(state)
+    if fix == Msg.INSUFFICIENT_PORTS.remediation:
+        fix = (
+            "widen RENTING_PORT_RANGE or add RENTING_PORT_MAPPINGS, then run `docker compose restart "
+            "executor-runner` in neurons/executor."
+        )
+    return f"{fix} Edit .env with nano: vim and sed -i replace the file, and the running executor keeps the old copy."
 
 
 def hidden_from_renters_text(available_port_count: int) -> str:
@@ -298,7 +328,7 @@ class PortCountCheck:
                     "the validator retries every cycle; a host reboot frees them at once."
                 )
                 if orphaned
-                else f"{ports_answered_text(updated_state, port_count, MIN_PORT_COUNT)} {Msg.INSUFFICIENT_PORTS.remediation}",
+                else f"{ports_answered_text(updated_state, port_count, MIN_PORT_COUNT)} {port_shortfall_remediation(updated_state)}",
             )
             return CheckResult(
                 passed=False,

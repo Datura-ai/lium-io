@@ -10,6 +10,7 @@ from asyncssh import SSHClientConnection, SSHKey
 
 from core.docker_utils import DockerCommand
 from core.utils import _m, get_extra_info
+from services.const import DOCKER_DIND_IMAGE, DOCKER_DIND_IMAGE_AARCH64
 from services.executor_connectivity.models import (
     DIND_INNER_DOCKERD_DOWN,
     DIND_INNER_DOCKERD_IPTABLES,
@@ -97,7 +98,7 @@ _HOOK_LINE_START = "nvidia-container-cli:"
 _SYSBOX_HOOK_ERROR = "nvidia-container-cli: mount error:"
 # The toolkit's CDI mode refuses `--gpus`; that line has no `nvidia-container-cli:` prefix.
 _CDI_HOOK_ERROR = "invoking the NVIDIA Container Runtime Hook directly"
-# nvidia-container-runtime-hook's own refusal before it calls nvidia-container-cli: it cannot read the
+# nvidia-cdi-hook's refusal when Docker routes --gpus through CDI: under sysbox it cannot read the
 # container's config.json (a logrus `level=error msg=` line, so it has no `nvidia-container-cli:` prefix).
 _OCI_SPEC_HOOK_ERROR = "failed to open OCI spec file"
 _HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR, _OCI_SPEC_HOOK_ERROR)
@@ -124,8 +125,7 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
         ),
     ),
     (
-        # the GPUs work; the hook cannot read the container spec (runtime or toolkit setup or permissions,
-        # for example after a Docker root change), so "make nvidia-smi work" would be the wrong advice
+        # the GPUs work; CDI mode does not work with sysbox, so "make nvidia-smi work" would be the wrong advice
         _OCI_SPEC_HOOK_ERROR,
         DindLogCause(
             "NVIDIA_HOOK_SPEC_UNREADABLE",
@@ -141,11 +141,28 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
     ),
 )
 DOCKER_RUN_ERROR_LINE_MAX_CHARS = 400
+# `docker run` was killed while it still downloaded the probe's own image, so nothing about the node was measured
+DIND_IMAGE_PULL_UNFINISHED = "DIND_IMAGE_PULL_UNFINISHED"
+
+
+def _unfinished_image_pull(stderr: str) -> DindLogCause | None:
+    # docker ends a finished pull with `Status:` and a failed run with `docker:`; a killed one has neither
+    if any(line.startswith(("Status:", "docker:")) for line in stderr.splitlines()):
+        return None
+    for image in (DOCKER_DIND_IMAGE, DOCKER_DIND_IMAGE_AARCH64):
+        if f"Unable to find image '{image}' locally" in stderr:
+            return DindLogCause(
+                DIND_IMAGE_PULL_UNFINISHED,
+                f"the node was still downloading our test image when the time was up. Run `docker pull {image}` on the "
+                "host once",
+            )
+    return None
 
 
 def diagnose_docker_run_error(stderr: str | None) -> DindLogCause | None:
-    """Name the cause when the NVIDIA container hook refused `docker run` of the DinD container;
-    None for anything else (a bound host port, a name conflict, a sysbox mount error).
+    """Name the cause when the NVIDIA container hook refused `docker run` of the DinD container, or the
+    download of its image did not finish; None for anything else (a bound host port, a name conflict, a sysbox
+    mount error).
 
     The message quotes the hook's own line (from `nvidia-container-cli:` on, capped), so the
     provider sees the hook's error in the event and not only the validator's reading of it.
@@ -162,7 +179,7 @@ def diagnose_docker_run_error(stderr: str | None) -> DindLogCause | None:
                 cause.code,
                 f"{cause.message}. docker said: {line[:DOCKER_RUN_ERROR_LINE_MAX_CHARS]}",
             )
-    return None
+    return _unfinished_image_pull(stderr or "")
 
 
 def diagnose_dind_log(log_text: str | None) -> DindLogCause:
@@ -265,7 +282,7 @@ class DindVerifier:
             if result.exit_status != 0:
                 error_msg = result.stderr.strip() if result.stderr and isinstance(result.stderr, str) else "unknown error"
                 # carried whether or not the probe asked for sysbox-runc: the executor's own sysbox
-                # self-report (machine_scrape.check_sysbox_gpu_compatibility) runs the same hook on the
+                # self-report (the scrape's sysbox GPU test) runs the same hook on the
                 # same host, so a refusal without sysbox-runc has the same cause
                 cause = diagnose_docker_run_error(error_msg)
                 cause_code = cause.code if cause else None

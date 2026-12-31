@@ -81,6 +81,7 @@ def _ctx(host: Host):
     redis = AsyncMock()
     redis.sadd.return_value = 0  # seen before: no first-sight grace
     redis.hgetall.return_value = {}
+    redis.backend_create_inflight.return_value = False
     rented = RentedExecutorsResponse(
         executors={
             "another-node": RentedExecutor(
@@ -149,7 +150,7 @@ async def test_a_cache_with_no_running_filler_adds_only_the_one_disk_measurement
     [
         ("RENTAL", {"rental": [[f"pod_{STRAY}", STRAY, _created_at(600)]]}),
         ("DANGLING", {"dangling": ["a" * 64]}),
-        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef"]}),
+        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef 2 days ago"]}),
         ("VOL", {"vol": [CACHE]}),
         ("FILLER", {"vol": [CACHE]}),  # a failed filler read counts as a running filler: no reclaim
     ],

@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import os
 import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,60 +16,21 @@ from neurons.validators.src.services.task.checks.sysbox_layer_reset import (
     INSTALL_COMMAND,
     PROGRAM_HASH_COMMAND,
     REMOVE_COMMAND,
+    RESET_PROGRAM,
     SysboxLayerResetCheck,
     setup_script,
     shipped_program_sha256,
 )
 from neurons.validators.src.services.task.messages import SysboxLayerResetMessages as Msg
-from neurons.validators.tests.helpers import build_scrape_namespace
 
 from core.config import settings
 from tests.helpers import build_state
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from tests.test_sysbox_required_check import _rented_data
 
-SRC = Path(__file__).resolve().parents[1] / "src"
 SETUP_SCRIPT = Path(__file__).resolve().parents[2] / "executor" / "nvidia_docker_sysbox_setup.sh"
-UNIT = "etc/systemd/system/lium-sysbox-layer-reset.service"
 HOTKEY = "5HotkeyOnTheAllowlist"
 CURRENT = int(re.search(r"^LAYER_RESET_VERSION=(\d+)$", SETUP_SCRIPT.read_text(), re.M).group(1))
-
-
-def _read(host_root: Path):
-    ns = build_scrape_namespace(
-        SRC / "miner_jobs" / "machine_scrape.py",
-        {"get_sysbox_layer_reset_version", "SYSBOX_LAYER_RESET_UNIT", "SYSBOX_LAYER_RESET_VERSION_LINE"},
-        {"os": os, "re": re},
-    )
-    return ns["get_sysbox_layer_reset_version"](str(host_root))
-
-
-def _unit(tmp_path: Path, first_line: str) -> Path:
-    (tmp_path / UNIT).parent.mkdir(parents=True)
-    (tmp_path / UNIT).write_text(first_line + "\n[Unit]\nDescription=Lium: shift sysbox pods' layers back\n")
-    return tmp_path
-
-
-def test_the_unit_the_setup_script_writes_reads_as_its_version(tmp_path):
-    # the line the setup script inserts first (once the unit is enabled), with its own version: scrape and script
-    # cannot drift apart
-    line = re.search(r'sed -i "1i (# lium-layer-reset-version=\$LAYER_RESET_VERSION)" "\$unit"', SETUP_SCRIPT.read_text()).group(1)
-    assert _read(_unit(tmp_path, line.replace("$LAYER_RESET_VERSION", str(CURRENT)))) == CURRENT
-
-
-def test_no_unit_reads_as_not_installed(tmp_path):
-    (tmp_path / "etc").mkdir()
-    assert _read(tmp_path) == 0
-
-
-@pytest.mark.parametrize("first_line", ["[Unit]", "# lium-layer-reset-version=", "# lium-layer-reset-version=2 x"])
-def test_a_unit_without_a_version_line_reads_as_the_pre_marker_install(tmp_path, first_line):
-    assert _read(_unit(tmp_path, first_line)) == 1
-
-
-def test_no_host_view_raises_so_the_scrape_reports_unknown():
-    with pytest.raises(RuntimeError, match="no host view"):
-        _read(Path("/"))
 
 
 def test_the_validator_ships_the_setup_scripts_version():
@@ -77,16 +39,46 @@ def test_the_validator_ships_the_setup_scripts_version():
     assert setup_script()[1] == CURRENT > 4
 
 
-def test_the_shipped_program_hash_is_the_installed_programs(tmp_path):
-    # the hash compared on the host is of the file the setup script actually writes, byte for byte
+def _executor_tests():
     spec = importlib.util.spec_from_file_location("executor_layer_reset", SETUP_SCRIPT.parent / "tests" / "test_sysbox_setup_layer_reset.py")
     executor_tests = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(executor_tests)
+    return executor_tests
 
-    executor_tests._install(tmp_path)
+
+def test_the_shipped_program_hash_is_the_installed_programs(tmp_path):
+    # the hash compared on the host is of the file the setup script actually writes, byte for byte
+    _executor_tests()._install(tmp_path)
 
     program = (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").read_bytes()
     assert shipped_program_sha256() == hashlib.sha256(program).hexdigest()
+
+
+def test_a_moved_docker_folder_reads_as_a_stale_link_until_one_install(tmp_path):
+    inner = re.search(r"sh -c '(.*)' 2>/dev/null \|\| echo read_failed", PROGRAM_HASH_COMMAND).group(1)
+    for path in ("/var/lib/docker/containers", RESET_PROGRAM):
+        inner = inner.replace(path, f"{tmp_path}{path}")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/docker").write_text('#!/bin/sh\necho "$DATA_ROOT"\n')
+    (tmp_path / "bin/docker").chmod(0o755)
+    old, new = tmp_path / "old", tmp_path / "new"
+    for root in (old, new):
+        (root / "containers").mkdir(parents=True)
+
+    def read(data_root) -> str:
+        env = {**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "DATA_ROOT": str(data_root)}
+        return subprocess.run(["sh", "-c", inner], capture_output=True, text=True, env=env).stdout.split(" ")[0].strip()
+
+    def install(data_root) -> None:
+        assert _executor_tests()._install_on_a_live_host(tmp_path, enable_fails=False, data_root=str(data_root)).returncode == 0
+
+    install(old)
+    assert read(old) == shipped_program_sha256()
+    assert read(new) == "link_stale"
+    install(new)
+    assert read(new) == shipped_program_sha256()
+    # Docker does not answer, or its folder is not there: nothing is known about the link, so nothing is installed again
+    assert read("") == read(tmp_path / "gone") == shipped_program_sha256()
 
 
 def _ssh(stdout: str):
@@ -247,17 +239,21 @@ async def test_a_host_at_the_shipped_version_with_this_program_or_an_unreadable_
     assert [c.args[0] for c in ssh.run.await_args_list] == [PROGRAM_HASH_COMMAND]
 
 
-def _hash_then_install(install_stdout: str):
-    other = SimpleNamespace(exit_status=0, stdout="0" * 64 + "  /usr/local/sbin/lium-sysbox-layer-reset\n", stderr="")
+OTHER_PROGRAM = "0" * 64 + "  /usr/local/sbin/lium-sysbox-layer-reset\n"
+
+
+def _hash_then_install(install_stdout: str, read_stdout: str = OTHER_PROGRAM):
+    other = SimpleNamespace(exit_status=0, stdout=read_stdout, stderr="")
     installed = SimpleNamespace(exit_status=0, stdout=install_stdout, stderr="")
     return SimpleNamespace(run=AsyncMock(side_effect=[other, installed]))
 
 
 @pytest.mark.asyncio
-async def test_another_program_under_the_same_version_is_reinstalled(context_factory, mode):
+@pytest.mark.parametrize("read_stdout", [OTHER_PROGRAM, "link_stale\n"])
+async def test_another_program_or_a_stale_link_under_the_same_version_is_reinstalled(context_factory, mode, read_stdout):
     # two open branches once both shipped version 4 (lio#2457, lio#2533): the number alone does not say current
     mode("all")
-    ssh = _hash_then_install(f"layer_reset_installed {CURRENT}\n")
+    ssh = _hash_then_install(f"layer_reset_installed {CURRENT}\n", read_stdout)
 
     result = await _run(context_factory, {"sysbox_layer_reset_version": CURRENT}, ssh)
 
@@ -302,17 +298,6 @@ async def test_an_image_built_without_the_setup_script_installs_nothing(context_
 
     assert (result.passed, result.event.reason_code) == (True, Msg.UNKNOWN.reason)
     ssh.run.assert_not_awaited()
-
-
-def test_every_scrape_key_is_registered_in_both_obfuscation_tables():
-    # a key only in ORIGINAL_KEYS ships unobfuscated in the scrape binary; one only in generate_key_mappings is
-    # stripped by the backend model. Checking the whole tables keeps the next new key from missing either.
-    from neurons.validators.tests.test_scrape_disk_breakdown import _obfuscation_tables
-
-    original_keys, mapped_keys = _obfuscation_tables()
-
-    assert {"data_sysbox_layer_reset_version", "data_sysbox_layer_reset_scrape_error"} <= mapped_keys
-    assert sorted(original_keys - mapped_keys) == []
 
 
 @pytest.mark.asyncio

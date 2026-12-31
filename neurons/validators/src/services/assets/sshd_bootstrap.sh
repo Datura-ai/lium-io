@@ -366,7 +366,40 @@ release_lock() {
     fi
 }
 
+# The text of sshd_config and of every file it includes, each once. A relative Include starts in sshd_config's folder.
+# shortcut: misses a file name with a space and a value given as `sshd -o`; read `sshd -T` if an image needs either
+sshd_config_text() {
+    seen="|"
+    set -- "$SSHD_CONFIG"
+    while [ $# -gt 0 ]; do
+        case "$seen" in *"|$1|"*) shift; continue ;; esac
+        seen="$seen$1|"
+        cat "$1" 2>/dev/null && echo
+        # shellcheck disable=SC2046 # a list of globs
+        set -- "$@" $(sed -n 's/^[[:space:]]*Include[[:space:]=]\{1,\}\([^#]*\).*/\1/Ip' "$1" 2>/dev/null |
+            tr -s '" \t' '\n' | sed "s|^[^/]|${SSHD_CONFIG%/*}/&|")
+        shift
+    done
+}
+
+# Port 22 is public: by default sshd drops logins at random once ten scanner connections are open, and keeps each 120 s.
+# A value the image sets itself, in any file sshd reads, stays: of two MaxStartups lines sshd may take the last, ours.
+# Neither option is allowed inside a Match block.
+limit_sshd_logins() {
+    [ -f "$SSHD_CONFIG" ] || return 0
+    for limit in "LoginGraceTime 30" "MaxStartups 60:30:200"; do
+        if sshd_config_text | grep -iE "^[[:space:]]*${limit%% *}[[:space:]=]" >/dev/null; then continue; fi
+        match_line="$(grep -niE '^[[:space:]]*Match[[:space:]]' "$SSHD_CONFIG" | head -n 1 | cut -d: -f1)"
+        if [ -n "$match_line" ]; then
+            sed -i "${match_line}i $limit" "$SSHD_CONFIG" 2>/dev/null
+        else
+            printf '\n%s\n' "$limit" 2>/dev/null >> "$SSHD_CONFIG"
+        fi && CONFIG_CHANGED=1 || log "Could not set sshd $limit"
+    done
+}
+
 harden_sshd_config() {
+    limit_sshd_logins
     sshd_config="$SSHD_CONFIG"
     [ -f "$sshd_config" ] || return 0
     if grep -q '^# lium-hardened$' "$sshd_config" 2>/dev/null; then
@@ -402,8 +435,8 @@ reload_sshd_if_config_changed() {
             case "${sshd_pid:-}" in
                 *[!0-9]* | "") continue ;;
             esac
-            if kill -0 "$sshd_pid" 2>/dev/null; then
-                kill -HUP "$sshd_pid" 2>/dev/null || true
+            # a number left from before a container restart can be a renter's process, which SIGHUP would end
+            if grep -qsx sshd "/proc/$sshd_pid/comm" && kill -HUP "$sshd_pid" 2>/dev/null; then
                 log "Sent SIGHUP to sshd (pid $sshd_pid) to load hardened config"
                 return 0
             fi
@@ -424,6 +457,8 @@ write_static_sshd_config() {
     cat > "$STATIC_DIR/sshd_config" << EOF
 # written by the Lium SSH bootstrap for the pinned static OpenSSH
 Port 22
+LoginGraceTime 30
+MaxStartups 60:30:200
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ed25519_key
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ecdsa_key
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_rsa_key
@@ -466,6 +501,13 @@ prepare_sshd_runtime() {
         return 0
     fi
     ssh-keygen -A
+    # sshd does not start without its config: in a pod that lost the file no reboot would bring SSH back. Not while
+    # the image installs openssh-server: that writes the config last and would keep ours.
+    if [ ! -f "$SSHD_CONFIG" ] && ! grep -qsxE 'apt|apt-get|dpkg' "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; then
+        printf 'Subsystem sftp internal-sftp\n' > "$SSHD_CONFIG" || true
+        # UsePAM is off unless set, and without it pam_env gives SSH sessions none of the renter's /etc/environment
+        [ ! -f "${LIUM_PAM_SSHD:-/etc/pam.d/sshd}" ] || printf 'UsePAM yes\n' >> "$SSHD_CONFIG" || true
+    fi
     harden_sshd_config
 }
 
@@ -586,7 +628,8 @@ watchdog_loop() {
 spawn_watchdog() {
     if [ -f "$WATCHDOG_PIDFILE" ]; then
         watchdog_pid="$(cat "$WATCHDOG_PIDFILE" 2>/dev/null || true)"
-        if [ -n "${watchdog_pid:-}" ] && kill -0 "$watchdog_pid" 2>/dev/null; then
+        # /run outlives a container restart, where the recorded number can be another process's
+        if [ -n "${watchdog_pid:-}" ] && grep -qs -e --watchdog-loop "/proc/$watchdog_pid/cmdline"; then
             log "sshd watchdog already running with pid $watchdog_pid"
             return 0
         fi
@@ -611,7 +654,7 @@ spawn_watchdog() {
 spawn_extras_install() {
     [ -f "$EXTRAS_DONE" ] && return 0
     extras_pid="$(cat "$EXTRAS_PIDFILE" 2>/dev/null || true)"
-    if [ -n "${extras_pid:-}" ] && kill -0 "$extras_pid" 2>/dev/null; then
+    if [ -n "${extras_pid:-}" ] && grep -qs -e --install-extras "/proc/$extras_pid/cmdline"; then
         return 0
     fi
     if command -v nohup >/dev/null 2>&1; then
@@ -685,8 +728,16 @@ fi
 # without one. Best effort: it never fails the bootstrap.
 ensure_vulkan_egl_icd() {
     icd_dir="${LIUM_VULKAN_ICD_DIR:-/etc/vulkan/icd.d}"
+    egl_dir="${LIUM_EGL_VENDOR_DIR:-/usr/share/glvnd/egl_vendor.d}"
     for lib_dir in ${LIUM_NVIDIA_LIB_DIRS:-/usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib/aarch64-linux-gnu}; do
         [ -e "$lib_dir/libEGL_nvidia.so.0" ] || continue
+        # the same for OpenGL without a display: without this file it runs on the CPU (Mesa llvmpipe)
+        if ! grep -qs libEGL_nvidia "$egl_dir"/*.json /etc/glvnd/egl_vendor.d/*.json; then
+            mkdir -p "$egl_dir" &&
+                printf '%s\n' '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' \
+                    > "$egl_dir/10_nvidia.json" &&
+                log "Registered the NVIDIA EGL OpenGL driver"
+        fi
         if grep -qs libEGL_nvidia "$icd_dir"/*.json /usr/share/vulkan/icd.d/*.json; then
             return 0
         fi
@@ -698,9 +749,11 @@ ensure_vulkan_egl_icd() {
     done
 }
 ensure_vulkan_egl_icd || true
-# an image that starts its own sshd (docker_service: image_manages_services) gets the ICD step and
+# an image that starts its own sshd (docker_service: image_manages_services) gets the ICD step, the login limits and
 # the watchdog: its start-up script starts sshd once and nothing brings it back (DAH-6042)
 if [ -n "${VULKAN_ICD_ONLY:-}" ]; then
+    limit_sshd_logins
+    reload_sshd_if_config_changed
     spawn_watchdog
     exit 0
 fi

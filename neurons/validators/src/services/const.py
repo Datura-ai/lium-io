@@ -471,8 +471,7 @@ PROBE_CONTAINER_NAME = "lium_roce_probe"
 # of CPU it holds instead of counting our own housekeeping against the miner.
 CACHE_SWEEP_CONTAINER_NAME = "lium_cache_sweep"
 
-# DAH-6004: the scrape's short-lived egress check container (miner_jobs/machine_scrape.py
-# EGRESS_PROBE_NAME_PREFIX), suffixed per run.
+# DAH-6004: the scrape's short-lived egress check container, suffixed per run.
 EGRESS_PROBE_CONTAINER_PREFIX = "lium_egress_probe_"
 
 # Short-lived containers LIUM starts on an executor that carry no backend-issued id to confirm

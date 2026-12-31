@@ -110,6 +110,17 @@ RUN --mount=type=bind,from=liumd,source=.,target=/tmp/liumd \
   && install -m 0755 "$artifact" /usr/local/bin/liumd \
   && /usr/local/bin/liumd version
 
+# The SSH server a pod gets when its image has none (validators/src/services/static_sshd.py). A new executor container
+# without it takes a 26 MB upload from the validator while the renter waits; the validator checks these files the same way.
+RUN --mount=type=bind,from=validator_assets,source=static_sshd,target=/tmp/static_sshd \
+    case "${TARGETARCH:-amd64}" in arm64) arch=aarch64 ;; *) arch=x86_64 ;; esac \
+  && cd "/tmp/static_sshd/$arch" \
+  && dir="/var/lib/lium/static_sshd/$arch-$(sha256sum SHA256SUMS | cut -c1-16)" \
+  && mkdir -p "$dir" \
+  && cp -p * "$dir" \
+  && cd "$dir" \
+  && sha256sum -c SHA256SUMS
+
 # arm64 takes the aarch64 builds (lib*-aarch64.so, from celium-gpu-verifier's aarch64 build) once they are
 # vendored; until then the validator refuses ARM hosts with ARM_VERIFIER_NOT_AVAILABLE.
 RUN for f in libdmcompverify libverifyx libinspector; do \

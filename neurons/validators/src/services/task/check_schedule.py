@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 
@@ -69,7 +69,7 @@ def node_key(miner_hotkey: str, executor_uuid: str) -> str:
 
 
 class NodeStates:
-    # the scrape writes a node's state once a cycle, the check runner reads it
+    # the scrape writes a node's state once a cycle, RentedThroughputCheck its network side; the check runner reads it
     def __init__(self) -> None:
         self.by_node: dict[str, NodeState] = {}
 
@@ -77,6 +77,10 @@ class NodeStates:
         self.by_node[node] = updated_node_state(
             self.by_node.get(node), gpu_uuids=gpu_uuids, port_setup=port_setup, boot_id=boot_id, now=time.time()
         )
+
+    def set_rented_network_failed_at(self, node: str, failed_at: float) -> None:
+        if node_state := self.by_node.get(node):
+            self.by_node[node] = replace(node_state, rented_network_failed_at=failed_at)
 
     def forget(self, node: str) -> None:
         self.by_node.pop(node, None)

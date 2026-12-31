@@ -16,7 +16,7 @@ from fastapi import Depends
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services.const import TDX_WHITELIST
-from services.node_host import reports_registered_host_key
+from services.node_host import host_key_body, reports_registered_host_key
 from services.redis_service import RedisService
 from services.node_host import trusted_session
 
@@ -27,6 +27,12 @@ logger = logging.getLogger(__name__)
 # as a bypass attempt (fail-closed under ENABLE_TCB_ENFORCEMENT), not as a
 # bare-metal node.
 TDX_ATTESTED_EXECUTOR_SET = "tdx_attested_executors"
+# executor uuid -> the host keys ("<type> <base64>", one per line) its last verified quote came with
+TDX_ATTESTED_HOST_KEYS = "tdx_attested_host_keys"
+
+
+def _host_key_bodies(openssh_lines: str | None) -> set[str]:
+    return {host_key_body(line) for line in (openssh_lines or "").splitlines()} - {""}
 
 
 class AttestationError(RuntimeError):
@@ -600,11 +606,14 @@ class AttestationService:
         return attestation_digest, tee_type
 
     async def _record_attested_executor(self, executor: ExecutorSSHInfo) -> None:
-        """Ratchet: remember that this executor is a CVM (minimal-G5)."""
+        """Ratchet: remember that this executor is a CVM (minimal-G5), and the host keys it was attested with."""
         if self.redis_service is None:
             return
         try:
             await self.redis_service.sadd(TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid))
+            await self.redis_service.hset(
+                TDX_ATTESTED_HOST_KEYS, str(executor.uuid), "\n".join(sorted(_host_key_bodies(executor.ssh_host_key)))
+            )
         except Exception as exc:
             logger.warning(_m(
                 "Failed to record attested executor in ratchet set",

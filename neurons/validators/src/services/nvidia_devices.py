@@ -200,7 +200,8 @@ async def build_gpu_flags(
       the nvidia-container-runtime hook which bind-mounts userspace libs and the
       `nvidia-smi` binary into the container.
     - `--device /dev/nvidia*`: persists the device cgroup across systemd
-      `daemon-reload` and `systemctl restart containerd`.
+      `daemon-reload` and `systemctl restart containerd`. A partial rental
+      names its cards by UUID (GPU_LINK_DIR), not by number.
 
     Falls back to a legacy `--gpus`-only string on any probe failure (logged
     at WARNING). The pod will still be created in the legacy path; it just
@@ -223,6 +224,7 @@ async def build_gpu_docker_config_for_executor(
     default_extra: dict | None = None,
     host_probe: PrerunHostProbe | None = None,
     whole_host: bool | None = None,
+    rdma: bool = True,
 ) -> GpuDockerConfig:
     """Resolve structured GPU Docker options for SDK container creation.
 
@@ -246,6 +248,8 @@ async def build_gpu_docker_config_for_executor(
         # The live count alone can be fooled by GPUs that are off the bus at this create. The backend's
         # whole_host=False (protocol 1.18.0) also makes the rental partial, so neither side can grant the devices alone.
         is_partial_rental = is_partial_rental or whole_host is False
+        if is_partial_rental and gpu_uuids and await link_gpus(ssh_client):
+            per_gpu = tuple(dict.fromkeys(f"{GPU_LINK_DIR}/{uuid}" for uuid in gpu_uuids))
 
         # On partial rentals (some-but-not-all GPUs on the host), withhold every host-wide node:
         # /dev/nvidia-caps/* are never forwarded (shared_device_nodes_command); the IMEX channel nodes and the RDMA
@@ -253,6 +257,8 @@ async def build_gpu_docker_config_for_executor(
         shared = await _query_shared_nodes(
             ssh_client, is_whole_host_rental=not is_partial_rental, host_probe=host_probe
         )
+        if not rdma:
+            shared = tuple(node for node in shared if not node.startswith("/dev/infiniband/"))
         return build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
     except Exception as exc:
         # 1a: the kernel-truth verdict (a rented UUID absent from procfs) otherwise dies as a bare
@@ -288,6 +294,22 @@ def _device_flags(nodes: Sequence[str]) -> str:
 
 
 GPU_DEVICE_NODES_CMD = "ls -1d /dev/nvidia[0-9]* 2>/dev/null || true"
+
+
+async def link_gpus(ssh: asyncssh.SSHClientConnection) -> bool:
+    """Point every card's link at its current device node; False (logged) when the host did not take them."""
+    try:
+        res = await ssh.run(LINK_GPUS_CMD, timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS)
+        error = None if res.exit_status == 0 else f"exit {res.exit_status}: {(res.stderr or '').strip()[:200]}"
+    except (asyncssh.Error, OSError) as exc:
+        error = repr(exc)
+    if error is not None:
+        logger.warning(_m("GPU_LINKS_NOT_MADE", {"executor_peer": _ssh_peer(ssh), "error": error}))
+    return error is None
+
+
+def is_missing_gpu_link_error(error_text: str) -> bool:
+    return f"{GPU_LINK_DIR}/" in error_text and "no such file or directory" in error_text
 
 
 async def _query_all_gpu_nodes(
@@ -412,6 +434,18 @@ HOST_PID1_MOUNTINFO = "/proc/1/mountinfo"
 # the container's own view, as before. The container path runs only when that path lists nothing.
 HOST_PROC_GPU_INFO_CMD = (
     f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
+)
+# every card of the server, also those of another executor on it
+SERVER_GPU_INFO_CMD = f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
+# The driver can number the cards differently at each boot, and Docker looks a device's path up again at every container
+# start. A link named by the card's UUID keeps a container on the cards it was created with. The links are in the
+# host's /dev, so a boot removes them: Docker refuses the start until link_gpus has made them for the new numbers.
+GPU_LINK_DIR = "/dev/lium-gpu"
+# fails where PID 1 is not the host's: a link in this container's own /dev is nothing to dockerd
+LINK_GPUS_CMD = (
+    f"[ ! /proc/1/ns/mnt -ef /proc/self/ns/mnt ] && d={HOST_PID1_ROOT}{GPU_LINK_DIR} && mkdir -p $d && "
+    f"m=$({HOST_PROC_GPU_INFO_CMD}) && [ -n \"$m\" ] && echo \"$m\" | tr -d , | "
+    '(while read -r uuid minor; do ln -sfn "/dev/nvidia$minor" "$d/$uuid" || exit 1; done)'
 )
 # the number of the executor's GPU entries, then the host's row for each. Host view only: the container's own binds
 # can be stale after a GPU reset (DAH-7076)
@@ -686,6 +720,14 @@ async def query_gpu_minor_map_from_proc(
     return _parse_uuid_minor_csv(res.stdout)
 
 
+async def has_lowest_uuid_gpu_of_server(ssh: asyncssh.SSHClientConnection, gpu_uuids: Sequence[str]) -> bool:
+    """Raises ValueError when the server's list is empty: nobody knows then."""
+    res = await ssh.run(SERVER_GPU_INFO_CMD, timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS)
+    if res.exit_status != 0:
+        raise RuntimeError(f"Server GPU query failed: exit_status={res.exit_status}")
+    return min(_parse_uuid_minor_csv(res.stdout)) in gpu_uuids
+
+
 async def _query_gpu_minor_map_from_nvidia_smi_xml(
     ssh: asyncssh.SSHClientConnection,
 ) -> dict[str, int]:
@@ -714,7 +756,7 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
     # container, where nvidia-modprobe creates /dev/nvidia-nvswitchctl on every host with the
     # driver loaded; the host dockerd has no such node without a switch and fails the create.
     whole_host_globs = (
-        "$nvswitch_globs /dev/nvidia-nvlink[0-9]* /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
+        "$nvswitch_globs /dev/nvidia-nvlink[0-9]* $rdma_globs"
     )
     if whole_host_only:
         globs = whole_host_globs
@@ -728,8 +770,14 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         '[ -n "$(ls -A /proc/driver/nvidia-nvswitch/devices 2>/dev/null)" ] && '
         'nvswitch_globs="/dev/nvidia-nvswitchctl /dev/nvidia-nvswitch[0-9]*"; '
     )
+    # The verbs devices come from /sys, the host kernel's list: /dev here is a copy from when the executor started, and
+    # a node gone since then fails the create.
+    rdma_prefix = (
+        'rdma_globs=""; for v in /sys/class/infiniband_verbs/uverbs[0-9]*; do '
+        '[ -e "$v" ] && rdma_globs="${rdma_globs:-/dev/infiniband/rdma_cm} /dev/infiniband/${v##*/}"; done; '
+    )
     cmd = (
-        f"{nvswitch_prefix if is_whole_host_rental else ''}for p in {globs}; do "
+        f"{nvswitch_prefix + rdma_prefix if is_whole_host_rental else ''}for p in {globs}; do "
         '[ -e "$p" ] && printf "%s\\n" "$p"; '
         "done"
     )

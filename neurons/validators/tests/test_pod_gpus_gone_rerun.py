@@ -1,5 +1,6 @@
 """DAH-6137: the wave checks a rented node once more when its pod was left on the old GPUs."""
 
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -9,7 +10,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 import services.miner_service as miner_service
 from services.task.messages import GpuLossHoldMessages as PodMsg
 from services.task.messages import render_message
-from tests.test_express_lane import _cycle_inputs, _job_result
+from tests.test_express_lane import _job_result
 from tests.test_rented_executor_not_listed import LISTED, make_payload, rented, request, rest_service  # noqa: F401
 
 
@@ -50,6 +51,22 @@ async def test_a_pod_left_on_old_gpus_is_checked_again_and_its_pass_published(re
 
 
 @pytest.mark.asyncio
+async def test_a_hanging_publish_of_the_rerun_leaves_the_miner_its_results(rest_service, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(miner_service, "RERUN_PUBLISH_SECONDS", 0.01)
+    rest_service.miner_returns(LISTED)
+    _runs(rest_service, _pod_gpus_gone(LISTED), _job_result(LISTED))
+
+    async def hang(*_, **__):
+        await asyncio.sleep(60)
+
+    rest_service.spec_publisher.publish_machine_specs = hang
+
+    out = await asyncio.wait_for(request(rest_service, RentedExecutorsResponse(executors={LISTED: rented()})), 5)
+
+    assert [r.score for r in out["results"] if r.executor_info.uuid == LISTED] == [1.0]
+
+
+@pytest.mark.asyncio
 async def test_a_rerun_that_fails_again_keeps_the_result_and_publishes_nothing(rest_service):  # noqa: F811
     rest_service.miner_returns(LISTED)
     _runs(rest_service, _pod_gpus_gone(LISTED), _pod_gpus_gone(LISTED))
@@ -84,7 +101,6 @@ async def test_an_express_recheck_waits_for_the_moved_pod_and_returns_its_pass(r
 
     out = await rest_service.request_job_to_miner(
         payload=make_payload(),
-        encrypted_files=_cycle_inputs().encrypted_files,
         rented_data=RentedExecutorsResponse(executors={LISTED: rented()}),
         default_docker_image_digests={},
         executor_id=LISTED,
@@ -200,7 +216,6 @@ async def test_an_express_recheck_with_a_short_deadline_skips_the_rerun(rest_ser
 
     await rest_service.request_job_to_miner(
         payload=make_payload(),
-        encrypted_files=_cycle_inputs().encrypted_files,
         rented_data=RentedExecutorsResponse(executors={LISTED: rented()}),
         default_docker_image_digests={},
         executor_id=LISTED,

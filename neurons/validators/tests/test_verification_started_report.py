@@ -14,7 +14,8 @@ from clients.backend_client import VERIFICATION_STARTED_BATCH_MAX, BackendClient
 from datura.requests.miner_requests import AcceptSSHKeyRequest, ExecutorSSHInfo, RequestType
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.miner_service import CYCLE_DONE, EXPRESS_LANE, MinerService
+from services.miner_service import MinerService
+from services.node_check_locks import CheckOwner, NodeOfMiner
 from services.task.service import TaskService
 
 from core.config import settings
@@ -306,7 +307,7 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+            _payload(), RentedExecutorsResponse(executors={}), {}
         )
 
     assert order[0] == "report:5Miner:exec-a,exec-b"
@@ -315,8 +316,9 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("job_timeout", [None, 110.0])
-async def test_an_express_recheck_deadline_reaches_the_task(monkeypatch, job_timeout):
-    # DAH-5933 review: a recheck's wait ends before JOB_TIME_OUT; its checks budget against that deadline
+async def test_the_deadline_of_the_wait_reaches_the_task(monkeypatch, job_timeout):
+    # the checks budget against the moment they are stopped: an express recheck's own wait (DAH-5933 review), counted
+    # from before the miner's answer, or a wave check's own 780 s when the miner answers at once
     service = _miner_service_recording([])
     service.rest.auth_headers = MagicMock(return_value={})
     service.rest.request = AsyncMock(return_value=(200, _accepted("exec-a").model_dump(mode="json")))
@@ -327,24 +329,21 @@ async def test_an_express_recheck_deadline_reaches_the_task(monkeypatch, job_tim
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}, job_timeout=job_timeout
+            _payload(), RentedExecutorsResponse(executors={}), {}, job_timeout=job_timeout
         )
 
     [deadline] = service.deadlines
-    if job_timeout is None:
-        assert deadline is None
-    else:
-        assert before + job_timeout <= deadline <= time.monotonic() + job_timeout
+    limit = job_timeout or 780
+    assert before + limit <= deadline <= time.monotonic() + limit
 
 
 @pytest.mark.asyncio
 async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_holds(monkeypatch):
-    """The report names the executors this run launches. With the express lane on (DAH-2958) an
-    executor the lane is verifying right now is left out of the cycle's wave, so it is left out of
-    the cycle's report too — the lane's own run reports it."""
+    """An executor the express lane is verifying right now is left out of the wave's report: the lane's
+    own run reported it. The wave checks it once that run has ended without a result for the wave."""
     order: list[str] = []
     service = _miner_service_recording(order)
-    service.in_flight = {"exec-b": EXPRESS_LANE}
+    express_lease = service.node_locks.take(NodeOfMiner.of("5Miner", "exec-b"), CheckOwner.EXPRESS)
     service.rest.auth_headers = MagicMock(return_value={})
     service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a", "exec-b", "exec-c").model_dump(mode="json"))
@@ -354,14 +353,18 @@ async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_hol
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
-        await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+        wave_job = asyncio.create_task(
+            service.request_job_to_miner(_payload(), RentedExecutorsResponse(executors={}), {})
         )
+        while len(order) < 3:
+            await asyncio.sleep(0)
+        service.release_node_check(express_lease)
+        await wave_job
 
     assert order[0] == "report:5Miner:exec-a,exec-c"
-    assert sorted(order[1:]) == ["create_task:exec-a", "create_task:exec-c"]
-    # the run completed: the wave released its two claims and left the lane's executor alone
-    assert service.in_flight == {"exec-a": CYCLE_DONE, "exec-b": EXPRESS_LANE, "exec-c": CYCLE_DONE}
+    assert sorted(order[1:3]) == ["create_task:exec-a", "create_task:exec-c"]
+    assert order[3:] == ["create_task:exec-b"]
+    assert not any(service.node_locks.is_held(node) for node in ("exec-a", "exec-b", "exec-c"))
 
 
 @pytest.mark.asyncio
@@ -380,12 +383,12 @@ async def test_an_express_lane_run_reports_its_one_executor(monkeypatch):
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}, executor_id="exec-b"
+            _payload(), RentedExecutorsResponse(executors={}), {}, executor_id="exec-b"
         )
 
     assert order == ["report:5Miner:exec-b", "create_task:exec-b"]
-    # a lane run claims nothing for the cycle, so the release leaves in_flight untouched
-    assert service.in_flight == {}
+    # the lane holds the lock of its own run: the request itself takes none
+    assert not service.node_locks.is_held("exec-b")
 
 
 @pytest.mark.asyncio
@@ -412,7 +415,7 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
         return (
             True,
             [SimpleNamespace(event="ok", model_dump=lambda: {})],
-            SimpleNamespace(success=True),
+            SimpleNamespace(success=True, ssh_reopens=[]),
         )
 
     factory = SimpleNamespace(
@@ -461,7 +464,6 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
             keypair=SimpleNamespace(ss58_address="5Val"),
             private_key="enc",
             public_key="pub",
-            encrypted_files=MagicMock(),
             rented_data=MagicMock(),
             default_docker_image_digests={},
         )
@@ -487,7 +489,7 @@ async def test_the_validators_key_is_removed_only_after_the_passed_probe_teardow
         order.append("teardown")
 
     async def create_task_and_pass_the_probe(**kwargs):
-        task = asyncio.create_task(teardown(), name=f"{rental_probe._TEARDOWN_TASK_PREFIX}5Miner")
+        task = asyncio.create_task(teardown(), name=f"{rental_probe._TEARDOWN_TASK_PREFIX}5Miner:exec-a")
         rental_probe._TEARDOWNS_AFTER_VERDICT.add(task)
         task.add_done_callback(rental_probe._TEARDOWNS_AFTER_VERDICT.discard)
         return await create_task(**kwargs)
@@ -503,7 +505,7 @@ async def test_the_validators_key_is_removed_only_after_the_passed_probe_teardow
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+            _payload(), RentedExecutorsResponse(executors={}), {}
         )
 
     assert order[-2:] == ["teardown", "remove_key"]

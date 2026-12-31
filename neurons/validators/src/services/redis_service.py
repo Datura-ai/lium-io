@@ -304,6 +304,10 @@ EXPRESS_LANE_VALIDATED_SET = "express_lane_validated_executors"
 EXPRESS_LANE_RECHECK_REQUESTS_SET = "express_lane:recheck_requests"
 # shortcut: one TTL for the whole set, refreshed per request; per-id expiry if requests pile up.
 EXPRESS_LANE_RECHECK_REQUESTS_TTL_SECONDS = 30 * 60
+# executor id -> its provider said in the portal that the GPUs now missing were taken out (gpu_fingerprint.cards_taken_out).
+# Outlives the two cycles the change takes: the reset for the new count, then the new anchor. Deleted once cards are back.
+GPUS_TAKEN_OUT_PREFIX = "gpu_set:taken_out"
+GPUS_TAKEN_OUT_TTL_SECONDS = 6 * 3600
 # DAH-6137: a node a check asked to recheck itself, so it asks once per window.
 EXPRESS_LANE_RECHECK_ONCE_PREFIX = "express_lane:recheck_once"
 # executor id -> how many times it was requested; a run ends only the request it started from (review 4510532999)
@@ -568,9 +572,9 @@ def holder_still_held(
     card the claimant's attestation shows under it (`attested`, the holder's GPU_IDENTITY_ATTESTED_PREFIX value, JSON
     UUID -> identity; `claimed_identity`, the claimant's): the host picks which UUID it shows with an attested card, so
     a UUID alone is not proof the two nodes list the same card. Only the
-    holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run
-    releases a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info
-    moves it to its listed owner."""
+    holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS) or when its provider
+    removes the node, so no other node's run releases a holder. A bare executor id (a record from before the per-hotkey
+    key) holds none; get_verified_job_info moves it to its listed owner."""
     if ":" not in holder or not pass_covers(last_pass, card):
         return False
     if holder.rpartition(":")[0] == claimant.rpartition(":")[0]:
@@ -1397,6 +1401,9 @@ class RedisService:
 
     async def hset(self, key: str, field: str, value: str):
         await self.redis.hset(key, field, value)
+
+    async def hsetnx(self, key: str, field: str, value: str):
+        await self.redis.hsetnx(key, field, value)
 
     async def hget(self, key: str, field: str):
         return await self.redis.hget(key, field)
@@ -2351,6 +2358,21 @@ class RedisService:
             },
         )
         return lost
+
+    async def nodes_holding_gpus(self) -> frozenset[tuple[str, str]]:
+        """(miner hotkey, executor id) of every node with a pass mark; a bare executor id holds none."""
+        prefix = gpu_identity_pass_key("")
+        keys = [_decoded(key) async for key in self.redis.scan_iter(match=f"{prefix}*", count=1000)]
+        fields = [key.removeprefix(prefix).rpartition(":") for key in keys]
+        return frozenset((miner_hotkey, executor_id) for miner_hotkey, _, executor_id in fields if miner_hotkey)
+
+    async def node_holds_its_gpus(self, miner_hotkey: str, executor_id: str) -> bool:
+        return bool(await self.redis.exists(gpu_identity_pass_key(_verified_job_field(miner_hotkey, executor_id))))
+
+    async def release_gpus_of_removed_node(self, miner_hotkey: str, executor_id: str) -> None:
+        """The provider removed the node: its pass mark ends now instead of after GPU_HOLDER_RELEASE_SECONDS, so the
+        same host added again under a new id is listed by its first check. The record keeps its GPUs, as after a lapse."""
+        await self.redis.delete(gpu_identity_pass_key(_verified_job_field(miner_hotkey, executor_id)))
 
     async def _write_held_reset(
         self,
