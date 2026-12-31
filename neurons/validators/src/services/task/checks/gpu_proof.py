@@ -51,10 +51,12 @@ BLOCKS = 8
 READ_PASSES = 16
 PASSES_CHECKED = 2
 # more than any card's memory; the node reports the count
-MAX_BLOCKS = 1 << 20
+MAX_BLOCKS = 1 << 19
 
 STEP_SECONDS = 60
 CARD_SECONDS = 90
+# how long a card's process may take to end once its stdin is closed
+END_SECONDS = 5
 # how long the test runs on without knowing whether a rental has started
 RENT_ANSWER_SECONDS = 2
 # one SSH channel per card; OpenSSH allows 10 per connection
@@ -128,7 +130,8 @@ class GpuProofCheck:
             async with gate:
                 return await prove_card(ctx.ssh, card, scan=not filler)
 
-        work = asyncio.ensure_future(asyncio.gather(*(one(card) for card in cards)))
+        tasks = [asyncio.ensure_future(one(card)) for card in cards]
+        work = asyncio.gather(*tasks)
         try:
             while not work.done():
                 asked = asyncio.ensure_future(_rent_in_progress(ctx))
@@ -141,8 +144,10 @@ class GpuProofCheck:
                 await asyncio.wait({work}, timeout=1)
             proofs = work.result()
         finally:
-            work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
+            # each card by itself: cancelling a gather that has failed leaves its other tasks running
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(work, *tasks, return_exceptions=True)
 
         loop = asyncio.get_running_loop()
         results = [await loop.run_in_executor(_CHECK_POOL, judge, load_library(), proof) for proof in proofs]
@@ -250,12 +255,26 @@ async def prove_card(ssh: asyncssh.SSHClientConnection, card: str, *, scan: bool
             await _exchange(_Session(process), proof, scan)
     except _NodeError as exc:
         proof.error = str(exc)
-    except (TimeoutError, asyncssh.Error, OSError) as exc:
+    except Exception as exc:  # noqa: BLE001 - whatever a node answers is the outcome of this card only
         proof.error = type(exc).__name__
     finally:
         if process is not None:
-            process.close()
+            await _end(process)
     return proof
+
+
+async def _end(process: asyncssh.SSHClientProcess) -> None:
+    """Closing stdin ends the process on the node, and with it the memory it holds; wait until it has ended."""
+    try:
+        process.stdin.write_eof()
+        async with asyncio.timeout(END_SECONDS):
+            await process.wait_closed()
+    except TimeoutError:
+        process.kill()
+    except (asyncssh.Error, OSError):
+        pass  # the connection is gone; the process has its own time limit
+    finally:
+        process.close()
 
 
 async def _exchange(node: _Session, proof: CardProof, scan: bool) -> None:
