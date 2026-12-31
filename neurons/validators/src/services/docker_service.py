@@ -5313,8 +5313,9 @@ def _image_volume_folders_script(folders: dict[str, str], *, for_start: bool = F
     So an outer folder that holds nothing else is emptied first, but only when the innermost paths' own folders are gone
     too: a renter who emptied just the outer path left those. The folder itself stays, a failed edit's previous container
     still mounts it.
-    ``for_start``: for a stopped container's own start, at which Docker copies nothing. It makes the inner folders again,
-    so the outer one is marked for the next create, which empties it and takes the mark away."""
+    The outer folder is marked, too, until a create has given it the image's files: the inner folders are made here, and
+    a failed create's previous container makes its directories in it again. Marks are printed as well.
+    ``for_start``: for a stopped container's own start, at which Docker copies nothing. It only marks."""
     lines = [f"mkdir -p {_IMAGE_VOLUMES_DIR}"]
     for outer, folder in folders.items():
         mountpoints, innermost = set(), []
@@ -5327,21 +5328,17 @@ def _image_volume_folders_script(folders: dict[str, str], *, for_start: bool = F
         if mountpoints:
             deepest_first = [shlex.quote(path) for path in sorted(mountpoints, reverse=True)]
             mark = shlex.quote(folder + _AWAITS_IMAGE_FILES)
-            left_by_renter = f"[ -e {' ] || [ -e '.join(innermost)} ]"
-            if not for_start:
-                left_by_renter = f"{{ [ ! -e {mark} ] && {{ {left_by_renter}; }}; }}"
+            rmdir = "" if for_start else f"; rmdir {' '.join(deepest_first)}"
             lines.append(
-                f"{left_by_renter} || "
+                f"{{ [ ! -e {mark} ] && {{ [ -e {' ] || [ -e '.join(innermost)} ]; }}; }} || "
                 f"find {shlex.quote(folder)} -mindepth 1 2>/dev/null | grep -qvxF -e {' -e '.join(deepest_first)} "
-                f"|| {f'touch {mark}' if for_start else 'rmdir ' + ' '.join(deepest_first)} 2>/dev/null"
+                f"|| {{ touch {mark}{rmdir}; }} 2>/dev/null"
             )
-    if not for_start:
-        # by name: a file of the renter's own can end the same way
-        lines.append(f"rm -f {' '.join(shlex.quote(folder + _AWAITS_IMAGE_FILES) for folder in folders.values())}")
     names = " ".join(shlex.quote(folder) for folder in folders.values())
     lines += [
         f"mkdir -p {names} || exit 1",
-        f'for folder in {names}; do [ -n "$(ls -A "$folder")" ] || echo "$folder"; done',
+        f'for folder in {names}; do [ -n "$(ls -A "$folder")" ] || echo "$folder"; '
+        f'[ ! -e "$folder{_AWAITS_IMAGE_FILES}" ] || echo "$folder{_AWAITS_IMAGE_FILES}"; done',
     ]
     return "\n".join(lines)
 
@@ -5825,6 +5822,7 @@ class DockerService:
         own_leftover_removed = False
         image_volumes_mounted = False
         empty_folders: list[str] = []  # of the image's VOLUME paths: Docker fills them at the create
+        marks: list[str] = []  # of those folders, until the container is created
         if run_spec.network:
             run_spec.network_id = await self._guard_pod_network_before_start(
                 docker_client=docker_client,
@@ -5846,6 +5844,8 @@ class DockerService:
                     attempt=attempt + 1,
                     **rental_run_spec_log_fields(run_spec),
                 )
+                if marks:
+                    await self._remove_image_volume_marks(ssh_client, local_volume, marks, default_extra)
                 return container_id if isinstance(container_id, str) else None
             except ContainerCreateRefused:
                 raise
@@ -5853,6 +5853,9 @@ class DockerService:
                 # another create's labelled container under the pod's name: kept, resumed or not
                 raise _SameNameContainerKept(str(exc)) from exc
             except Exception as exc:
+                if marks and created_container_id(exc) is not None:  # created, so filled; only its start failed
+                    await self._remove_image_volume_marks(ssh_client, local_volume, marks, default_extra)
+                    marks = []
                 if (
                     empty_folders
                     and created_container_id(exc) is None
@@ -5866,7 +5869,7 @@ class DockerService:
                     if before_flatten_retry is not None:
                         # a delete that landed meanwhile has removed the volume: the helper would make it anew
                         await before_flatten_retry()
-                    mounts, empty_folders = await self._image_volume_mounts(
+                    mounts, empty_folders, marks = await self._image_volume_mounts(
                         ssh_client, local_volume, exc.targets, default_extra
                     )
                     image_volumes_mounted = True
@@ -6075,10 +6078,10 @@ class DockerService:
 
     async def _image_volume_mounts(
         self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, targets: list[str], default_extra: dict
-    ) -> tuple[list[VolumeMount], list[str]]:
+    ) -> tuple[list[VolumeMount], list[str], list[str]]:
         """The image's own VOLUME paths as folders of the pod's workspace volume, made here: they share its size.
         Docker copies the image's files into a folder that is still empty, as it does for a new volume. Returned with
-        the folders that are empty."""
+        the folders that are empty and the marks to take away once the container is created."""
         mounts = [
             VolumeMount(source=local_volume, target=target, subpath=f"{_IMAGE_VOLUMES_DIR}/{quote(target, safe='')}")
             for target in targets
@@ -6104,7 +6107,30 @@ class DockerService:
             )
             raise RentalDockerOperationError("could not make the image's VOLUME folders in the pod's workspace volume")
         answer = str(made.stdout or "").splitlines()
-        return mounts, [mount.subpath for mount in mounts if mount.subpath in answer]
+        folders = [mount.subpath for mount in mounts]
+        return (
+            mounts,
+            [folder for folder in folders if folder in answer],
+            [folder + _AWAITS_IMAGE_FILES for folder in folders if folder + _AWAITS_IMAGE_FILES in answer],
+        )
+
+    async def _remove_image_volume_marks(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, marks: list[str], default_extra: dict
+    ) -> None:
+        """A mark that stays gives a folder the renter empties later the image's files once more, so it fails no create."""
+        volume = shlex.quote(local_volume)
+        try:
+            removed = await ssh_client.run(
+                f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+                f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
+                f"rm -f {' '.join(shlex.quote(mark) for mark in marks)}",
+                check=False,
+            )
+            error = removed.stderr if removed.exit_status else None
+        except (OSError, asyncssh.Error) as exc:
+            error = str(exc)
+        if error is not None:
+            logger.warning(_m("Image volume marks not removed", extra=get_extra_info({**default_extra, "error": error})))
 
     async def _empty_image_volume_folders(
         self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, folders: list[str], default_extra: dict

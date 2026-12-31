@@ -1543,13 +1543,17 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
     "files, printed, left",
     [
         # what an emptied workspace keeps: the directories a nested path is mounted on. Our folders stay (a parked pod's)
-        (["%2Fd/a/b/"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
+        (["%2Fd/a/b/"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"]),
         # an empty directory of the renter's own is theirs
         (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
-        (["%2Fd/a/b/", "mine-empty/"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "mine-empty"]),
-        ([], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
-        # of the marks only this image's are taken away: another one can be a file of the renter's, or another image's
-        (["%2Fd@", "%2Fe@"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "%2Fe@"]),
+        (
+            ["%2Fd/a/b/", "mine-empty/"],
+            ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"],
+            ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb", "mine-empty"],
+        ),
+        ([], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"]),
+        # only this image's marks are named: another one can be a file of the renter's, or another image's
+        (["%2Fd@", "%2Fe@"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb", "%2Fe@"]),
         # only the outer path was emptied: the nested path still has its own folder, so /d stays as the renter left it
         (["%2Fd/a/b/", "%2Fd%2Fa%2Fb/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd%2Fa%2Fb"]),
     ],
@@ -1594,10 +1598,44 @@ def test_an_emptied_workspace_gets_the_image_files_after_the_container_was_start
         run(for_start=True)
         assert (outer / "sub").is_dir() and inner.is_dir()
 
-    assert run() is refilled  # Docker copies the image's files into an empty folder
-    (outer / "sub").mkdir(exist_ok=True)
+    for _ in range(2):  # Docker copies the image's files into an empty folder; a create that fails before keeps the mark
+        assert run() is refilled
+        (outer / "sub").mkdir(exist_ok=True)  # the previous container's start
+    outer.with_name(outer.name + "@").unlink(missing_ok=True)  # the create has filled the folder
     assert run() is False  # the renter emptied only the outer path afterwards: it stays as left
     assert sorted(folder.name for folder in outer.parent.iterdir()) == [outer.name, inner.name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, container_id, removed", [(None, None, True), ("server error", None, False), ("start failed", "created-id", True)]
+)
+async def test_a_mark_goes_only_once_the_container_is_created(
+    docker_service, executor_info, keypair, monkeypatch, error, container_id, removed
+):
+    class Helper(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            result = await super().run(command, *args, **kwargs)
+            if "mkdir -p .lium-image-volumes" in command:
+                return SimpleNamespace(exit_status=0, stdout=".lium-image-volumes/%2Fd@\n", stderr="")
+            return result
+
+    ssh_client = Helper()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    failed = RentalDockerOperationError(error)
+    if container_id:
+        failed.container_id = container_id
+    docker_service.rental_docker_client_factory.client.run_container = AsyncMock(
+        side_effect=[UncoveredImageVolumes(["/d", "/d/sub"]), failed if error else "cid"]
+    )
+
+    result = await docker_service.create_container(
+        payload=_base_create_payload(), executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+    )
+
+    assert isinstance(result, FailedContainerRequest) is bool(error)
+    marks = [command for command in ssh_client.commands if command.endswith(" rm -f .lium-image-volumes/%2Fd@")]
+    assert len(marks) == removed
 
 
 @pytest.mark.asyncio
