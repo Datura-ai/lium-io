@@ -4059,9 +4059,19 @@ _exiting_fillers_of_create: contextvars.ContextVar[dict[str, float] | None] = co
 )
 
 
+# The five most common kernel stacks among the threads of $p, as `STACK<TAB>pid<TAB><threads>x <stack>`. The main thread
+# of a killed process is mostly a zombie without a stack, while its other threads still wait in the GPU driver.
+_COMMON_THREAD_STACKS = (
+    "grep -s . /proc/$p/task/*/stack /dev/null | "
+    "awk -v p=\"$p\" '{ i = index($0, \":\"); file = substr($0, 1, i - 1); if (file != last) { if (s) n[s]++; s = \"\"; last = file } "
+    "s = s substr($0, i + 1) \"|\" } END { if (s) n[s]++; for (s in n) print \"STACK\\t\" p \"\\t\" n[s] \"x \" s }' | "
+    "sort -s -t \"$(printf '\\t')\" -k3,3nr | head -5"
+)
+
+
 def _kill_and_read_filler_processes_command(container_ids: list[str]) -> str:
     """DAH-5012: SIGKILL every host process whose cgroup names one of ``container_ids``, wait a second,
-    then print `PROC<TAB>id<TAB>pid<TAB>state<TAB>flags<TAB>wchan` and `STACK<TAB>pid<TAB>kernel stack` per process
+    then print `PROC<TAB>id<TAB>pid<TAB>state<TAB>flags<TAB>wchan` and `_COMMON_THREAD_STACKS` per process
     still there, then the host's Dirty/Writeback. `HOSTPID` first when dockerd is visible: without the host's
     pid namespace no process line proves anything."""
     ids = " ".join(shlex.quote(container_id) for container_id in container_ids)
@@ -4074,7 +4084,7 @@ def _kill_and_read_filler_processes_command(container_ids: list[str]) -> str:
         "echo \"$pairs\" | while read -r id p; do [ -n \"$p\" ] || continue; "
         "s=$(sed 's/^.*) //' /proc/$p/stat 2>/dev/null); [ -n \"$s\" ] || continue; set -- $s; "
         "printf 'PROC\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$id\" \"$p\" \"$1\" \"$7\" \"$(cat /proc/$p/wchan 2>/dev/null)\"; "
-        "printf 'STACK\\t%s\\t%s\\n' \"$p\" \"$(tr '\\n' '|' < /proc/$p/stack 2>/dev/null)\"; done; "
+        f"{_COMMON_THREAD_STACKS}; done; "
         # a dockerd umount waiting on writeback of a huge dirty page cache shows here (Mikhail, 21 Oct B300)
         "grep -E '^(Dirty|Writeback):' /proc/meminfo"
     )
@@ -8437,7 +8447,7 @@ class DockerService:
                     "container_names": fillers,
                     "host_pid_view": host_pid_view,
                     "processes": [process._asdict() for process in processes[:20]],
-                    "stacks": [line.split("\t", 2)[1:] for line in lines if line.startswith("STACK\t")][:20],
+                    "stacks": [line.split("\t", 2)[1:] for line in lines if line.startswith("STACK\t")][:50],  # 8 GPU processes
                     "dirty_writeback": [line for line in lines if line.startswith(("Dirty:", "Writeback:"))],
                     "exiting": exiting,
                 }),

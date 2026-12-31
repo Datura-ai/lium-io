@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+import subprocess
 from unittest.mock import AsyncMock, Mock
 
 import asyncssh
@@ -512,6 +513,26 @@ async def test_a_filler_rm_with_its_volume_keeps_the_customer_bound(
 
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(removal, timeout=0.5)
+
+
+def test_the_stacks_of_a_dead_process_come_from_its_other_threads(tmp_path):
+    for thread, stack in {
+        "42": "",  # the main thread, a zombie
+        "43": "[<0>] futex_wait\n[<0>] do_exit\n",
+        "44": "[<0>] uvm_va_space_destroy\n[<0>] do_exit\n",
+        "45": "[<0>] uvm_va_space_destroy\n[<0>] do_exit\n",
+    }.items():
+        (tmp_path / "42/task" / thread).mkdir(parents=True)
+        (tmp_path / "42/task" / thread / "stack").write_text(stack)
+
+    command = "p=42; " + ds_module._COMMON_THREAD_STACKS.replace("/proc", str(tmp_path))
+    lines = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout.splitlines()
+
+    assert lines == [
+        "STACK\t42\t2x [<0>] uvm_va_space_destroy|[<0>] do_exit|",
+        "STACK\t42\t1x [<0>] futex_wait|[<0>] do_exit|",
+    ]
+    assert ds_module._COMMON_THREAD_STACKS in ds_module._kill_and_read_filler_processes_command(["id"])
 
 
 def test_a_process_is_exiting_once_killed_or_a_zombie():
