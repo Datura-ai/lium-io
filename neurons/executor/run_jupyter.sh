@@ -223,11 +223,15 @@ stop_previous_jupyter() {
         pids=$(for cmdline in $(grep -ls '/opt/jupyter-env/bin/[j]upyter' /proc/[0-9]*/cmdline); do
             # the program Python runs, not a renter's process that only names this path
             tr '\0' '\n' < "$cmdline" | sed -n 2p | grep -qxE '/opt/jupyter-env/bin/jupyter(-lab)?' || continue
-            ports=$(listening_ports "${cmdline%/cmdline}") || continue
+            ports=$(listening_ports "${cmdline%/cmdline}") || {
+                # another user's open files: only if that user listens on the port, then the --port check below decides
+                uid=$(sed -n 's/^Uid:[^0-9]*[0-9]*[^0-9]*\([0-9]*\).*/\1/p' "${cmdline%/cmdline}/status") || continue
+                grep -qE ":$hex_port +[0-9A-F]+:0000 +0A +[^ ]+ +[^ ]+ +[^ ]+ +$uid " /proc/net/tcp /proc/net/tcp6 || continue
+            }
             if [ -n "$ports" ]; then
                 echo "$ports" | grep -qx "$hex_port" || continue
             else
-                # still starting: it will take the port it was given
+                # still starting, or its files are unreadable: it takes the port it was given
                 tr '\0' '\n' < "$cmdline" | grep -qxF -e "--port=$JUPYTER_PORT" || continue
             fi
             echo "$cmdline"

@@ -150,3 +150,21 @@ def test_a_process_whose_open_files_cannot_be_read_does_not_hide_the_previous_ju
                    check=True, timeout=10, cwd=tmp_path)
     # Assert
     assert (tmp_path / "killed").read_text() == f"-s TERM {old}\n"
+
+
+def test_another_users_previous_jupyter_is_stopped_though_its_open_files_cannot_be_read(tmp_path: Path) -> None:
+    # Arrange: a copy of /proc without any fd directory; only user 1000 listens on 8888, and on 9000 too
+    for pid, uid, port in (("10", 1000, 8888), ("20", 1001, 8888), ("30", 1000, 9000)):
+        (tmp_path / "proc" / pid).mkdir(parents=True)
+        (tmp_path / "proc" / pid / "cmdline").write_text(f"python3\0/opt/jupyter-env/bin/jupyter-lab\0--port={port}\0")
+        (tmp_path / "proc" / pid / "status").write_text(f"Name:\tjupyter-lab\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    (tmp_path / "proc" / "net").mkdir()
+    row = "   0: 00000000:{} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 777 1 0 100 0 0 10 0\n"
+    (tmp_path / "proc" / "net" / "tcp").write_text(row.format("22B8") + row.format("2328"))
+    functions = (Path(__file__).parents[1] / "run_jupyter.sh").read_text().split('# Parse command line arguments\nparse_arguments "$@"')[0]
+    stubs = '\nsleep() { :; }\nkill() { echo "$*" >> killed; rm -r proc/10; }\n'
+    # Act
+    subprocess.run(["/bin/sh", "-c", functions.replace("/proc/", "./proc/") + stubs + "stop_previous_jupyter\n"],
+                   check=True, timeout=10, cwd=tmp_path)
+    # Assert: not the other user's, not the one on another port
+    assert (tmp_path / "killed").read_text() == "-s TERM 10\n"
