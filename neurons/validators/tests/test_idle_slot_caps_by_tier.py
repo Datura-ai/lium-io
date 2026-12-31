@@ -281,6 +281,26 @@ def test_an_idle_8_card_node_of_these_models_has_its_own_rate(gpu_model: str, gp
     assert jobs["miner"][0].effective_rate == pytest.approx(rate)
 
 
+@pytest.mark.parametrize(
+    ("gpu_model", "base_model", "singles", "rate", "cap"),
+    [(RTX_4090_48GB, "RTX 4090 48GB", 10, 0.42, 10), (RTX_PRO_5000, "RTX PRO 5000", 5, 0.47, 5)],
+)
+def test_an_8_card_node_split_into_single_cards_shares_the_single_card_cap(
+    gpu_model: str, base_model: str, singles: int, rate: float, cap: int
+):
+    """It is paid the single-card rate, so it counts there even while the 8-card bucket has room."""
+    split = _make_pcc_job("split-8x", gpu_model, 8, supports_gpu_splitting=True, gpu_splitting_min_count=1)
+    jobs = {"owner_a": [split], "owner_b": [_make_pcc_job(f"single-{i}", gpu_model, 1) for i in range(singles)]}
+
+    incentive = _run_with_production_config(jobs)
+
+    assert split.count_bucket == 1
+    assert incentive.unrented_count_by_bucket == {(base_model, 1): singles + 8}
+    for result in [split, *jobs["owner_b"]]:
+        assert result.hourly_rate == pytest.approx(rate)
+        assert result.effective_rate == pytest.approx(rate * cap / (singles + 8))
+
+
 @pytest.mark.parametrize("gpu_model", [RTX_PRO_6000_SERVER, RTX_PRO_6000_WORKSTATION, RTX_PRO_6000_MAX_Q])
 @pytest.mark.parametrize("gpu_count", [1, 8])
 def test_idle_rtx_pro_6000_node_is_rated_at_seventy_cents(gpu_model: str, gpu_count: int):
