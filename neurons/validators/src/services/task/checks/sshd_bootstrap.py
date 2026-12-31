@@ -27,7 +27,7 @@ from ...const import DEFAULT_JOB_OWNER_LIUM, FILLER_CONTAINER_PREFIX
 from ..messages import SshdBootstrapMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .rental_owner import rental_of_this_node
+from .rental_owner import rental_of_this_node, uuid_listed_under_another_miner
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -131,6 +131,7 @@ class SshdBootstrapCheck:
         if (
             self.remove_fillers
             and rented_data
+            and not uuid_listed_under_another_miner(ctx, rented_data)
             and rented_data.get_default_job_owner(ctx.executor.uuid) == DEFAULT_JOB_OWNER_LIUM
         ):
             what["removed_fillers"] = await remove_lium_fillers(
@@ -218,6 +219,7 @@ class SshdBootstrapCheck:
         rented_data = ctx.state.rented_data
         if (
             not rented_data
+            or uuid_listed_under_another_miner(ctx, rented_data)
             or rented_data.get_default_job_owner(ctx.executor.uuid) != DEFAULT_JOB_OWNER_LIUM
         ):
             return None

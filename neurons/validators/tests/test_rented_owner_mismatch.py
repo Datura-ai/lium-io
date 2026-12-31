@@ -5,6 +5,8 @@ rented UUID would halt as rented and keep its score without the matmul ever runn
 """
 
 import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -265,13 +267,18 @@ def test_pay_flags_come_from_the_miners_own_node(owners, own):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner, own", [("miner-hotkey", True), ("other-miner-hotkey", False)])
 async def test_verifyx_reads_the_filler_and_ema_of_the_miners_own_node(context_factory, owner, own):
-    from neurons.validators.src.services.task.checks import verifyx
+    from neurons.validators.src.services.task.checks import capability, sshd_bootstrap, verifyx
 
     ctx = context_factory(
-        state=build_state(rented_data=_all_entries_owned_by({EXECUTOR_UUID: owner})), miner_hotkey="miner-hotkey"
+        state=build_state(rented_data=_all_entries_owned_by({EXECUTOR_UUID: owner})),
+        miner_hotkey="miner-hotkey",
+        ssh=SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(stdout="", stderr="", exit_status=0))),
     )
+    assert (capability.get_filler_only_container(ctx) == "filler_1") is own
     assert (verifyx._get_filler_only_container(ctx) == "filler_1") is own
     assert (verifyx.stored_network_ema(ctx) is not None) is own
+    assert await sshd_bootstrap.SshdBootstrapCheck()._running_filler_fails(ctx) is None
+    assert ctx.ssh.run.await_count == int(own)
 
 
 @pytest.mark.asyncio
