@@ -551,7 +551,9 @@ class VerifyXCheck:
             diagnostics.get("failure_class"), Msg.VERIFY_FAILED
         )
         what: dict[str, Any] = {"errors": error_message, **diagnostics}
-        note = kept_volume_note(ctx) if "storage" in str(error_message).lower() else ""
+        # the storage verdict, not the error text: a disk write error is the node's own wording
+        storage = (result.data or {}).get("hard_disk") or {}
+        note = kept_volume_note(ctx) if storage.get("success") is False else ""
 
         event = render_message(
             template,

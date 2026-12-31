@@ -56,8 +56,9 @@ def kept_volume_note(ctx: Context) -> str:
     if not kept_kb:
         return ""
     return (
-        f"Do not delete the Docker volumes named volume_*: {kept_kb / KB_PER_GB:.0f} GB on this node are the files of "
-        "a renter whose pod is stopped and may start again. Lium removes them when the time they are kept for ends. "
+        f"Do not delete the Docker volumes named volume_*: they take {kept_kb / KB_PER_GB:.1f} GB of this node's disk "
+        "and hold the files of a renter whose pod is stopped and may start again. Lium removes them when the time they "
+        "are kept for ends. "
     )
 
 
