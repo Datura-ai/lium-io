@@ -19,6 +19,7 @@ from payload_models.payloads import ContainerDeleteRequest, FailedContainerReque
 from services.docker_service import _WATCH_KEPT_PULL, DockerService, executor_key, inflight_creates
 from services.executor_payload import END_KEPT_PULL, KEPT_PULL, KEPT_PULL_LOG, PULL_NOT_ENDED
 from services.liumd_exec_client import liumd_command
+from services.redis_service import kept_pull_key
 from services.task.checks.container_download_speed import download_speed_command
 from services.verifyx_validation_service import SSHCapture, VerifyXValidationService
 from test_deploy_optimizations import _docker_client, _patch_happy, _payload, _run, _ssh_client
@@ -89,6 +90,8 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
     await svc._leave_pull(ssh_client, docker, payload)
 
     assert [f"/usr/bin/docker pull {payload.docker_image} & p=$!; while" in c for c in commands[:joins]] == [True] * joins
+    noted = [c for c in svc.redis_service.set.await_args_list if c.args[0] == kept_pull_key(*executor_key(payload))]
+    assert len(noted) == joins
     # DAH-8833 review: nothing slow comes before ours leaves, so a speed check never samples beside it
     logs = set(re.findall(rf"{re.escape(KEPT_PULL_LOG)}\w+", " ".join(commands)))
     assert len(logs) == joins
@@ -114,7 +117,7 @@ async def test_a_deleted_pods_download_goes_on_until_a_start_with_another_image(
 
 
 @pytest.mark.asyncio
-async def test_a_node_too_busy_to_answer_keeps_the_download(monkeypatch):
+async def test_a_node_too_busy_to_answer_keeps_the_download(svc, monkeypatch):
     """DAH-8833: the disk read outlasted the handoff's time, and the download it had just saved was ended."""
     timeout = asyncio.timeout
     monkeypatch.setattr(asyncio, "timeout", lambda _: timeout(0.1))
@@ -122,7 +125,7 @@ async def test_a_node_too_busy_to_answer_keeps_the_download(monkeypatch):
     ssh_client, docker = Mock(run=AsyncMock()), Mock(aclose=AsyncMock())
 
     with pytest.raises(TimeoutError):
-        await DockerService._leave_pull(ssh_client, docker, _payload())
+        await svc._leave_pull(ssh_client, docker, _payload())
 
     docker.aclose.assert_awaited_once()
     commands = [call.args[0] for call in ssh_client.run.await_args_list]
@@ -131,7 +134,7 @@ async def test_a_node_too_busy_to_answer_keeps_the_download(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_handoff_still_ends_the_download_on_a_full_disk(monkeypatch):
+async def test_a_stalled_handoff_still_ends_the_download_on_a_full_disk(svc, monkeypatch):
     """DAH-8833 review: the handoff ran out of time after the disk had already been read as low."""
     timeout = asyncio.timeout
     monkeypatch.setattr(asyncio, "timeout", lambda _: timeout(0.1))
@@ -139,7 +142,7 @@ async def test_a_stalled_handoff_still_ends_the_download_on_a_full_disk(monkeypa
     ssh_client = Mock(run=AsyncMock(side_effect=_stalls_unless_it_ends_the_pull))
 
     with pytest.raises(TimeoutError):
-        await DockerService._leave_pull(ssh_client, Mock(aclose=AsyncMock()), _payload())
+        await svc._leave_pull(ssh_client, Mock(aclose=AsyncMock()), _payload())
 
     assert ssh_client.run.await_args.args[0] == END_KEPT_PULL
 
@@ -179,11 +182,11 @@ def test_a_kept_download_ends_when_a_speed_check_starts_or_the_disk_is_low(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_a_pod_deleted_while_a_speed_check_runs_leaves_its_pull_at_once(tmp_path, monkeypatch):
+async def test_a_pod_deleted_while_a_speed_check_runs_leaves_its_pull_at_once(svc, tmp_path, monkeypatch):
     """DAH-8833: VerifyX already runs, so the kept download ends before it lists a layer; ours waited 8 s for that."""
     monkeypatch.setattr("services.docker_service._image_disk_is_low", AsyncMock(return_value=False))
     payload, ssh_client = _payload(), Mock(run=AsyncMock())
-    await DockerService._leave_pull(ssh_client, Mock(aclose=AsyncMock()), payload)
+    await svc._leave_pull(ssh_client, Mock(aclose=AsyncMock()), payload)
     command = ssh_client.run.await_args_list[0].args[0].replace(f"/usr/bin/docker pull {payload.docker_image}", "sleep 30")
     assert "900 sleep 30 & p=$!" in command
     (tmp_path / "pgrep").write_text("#!/bin/sh\nexit 0\n")

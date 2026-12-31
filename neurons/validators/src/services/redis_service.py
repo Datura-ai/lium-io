@@ -148,6 +148,14 @@ def verifyx_stale_runs_key(miner_hotkey: str, executor_uuid: str) -> str:
     return f"{VERIFYX_STALE_RUNS_PREFIX}:{miner_hotkey}:{executor_uuid}"
 
 
+# DAH-8833: this validator left a deleted pod's pull running on the node. Its 15 minutes and the next check's wait fit in.
+KEPT_PULL_TTL_SECONDS = 20 * 60
+
+
+def kept_pull_key(miner_hotkey: str, executor_uuid: str) -> str:
+    return f"kept_pull:{miner_hotkey}:{executor_uuid}"
+
+
 def sshd_bootstrap_failed_key(miner_hotkey: str, executor_uuid: str) -> str:
     # the UUID is the miner's word: keyed with the hotkey, a node copying it cannot set or clear the owner's stamp
     return f"{SSHD_BOOTSTRAP_FAILED_PREFIX}:{miner_hotkey}:{executor_uuid}"
