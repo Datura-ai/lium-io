@@ -1548,6 +1548,8 @@ async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_th
         (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
         (["%2Fd/a/b/", "mine-empty/"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "mine-empty"]),
         ([], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb"]),
+        # of the marks only our own are taken away
+        (["%2Fd@emptied", "mine@emptied"], ["%2Fd", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd%2Fa%2Fb", "mine@emptied"]),
         # only the outer path was emptied: the nested path still has its own folder, so /d stays as the renter left it
         (["%2Fd/a/b/", "%2Fd%2Fa%2Fb/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd%2Fa%2Fb"]),
     ],

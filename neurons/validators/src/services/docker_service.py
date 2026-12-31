@@ -5335,7 +5335,8 @@ def _image_volume_folders_script(folders: dict[str, str], *, for_start: bool = F
                 f"|| {f'touch {mark}' if for_start else 'rmdir ' + ' '.join(deepest_first)} 2>/dev/null"
             )
     if not for_start:
-        lines.append(f"rm -f {_IMAGE_VOLUMES_DIR}/*{_AWAITS_IMAGE_FILES}")
+        # by name: a file of the renter's own can end the same way
+        lines.append(f"rm -f {' '.join(shlex.quote(folder + _AWAITS_IMAGE_FILES) for folder in folders.values())}")
     names = " ".join(shlex.quote(folder) for folder in folders.values())
     lines += [
         f"mkdir -p {names} || exit 1",
