@@ -1082,10 +1082,11 @@ def _remove_and_list_unless_gpus_free_command(targets: list[str]) -> str:
     return (
         f"{_docker_rm_command(targets)} >/dev/null 2>&1 & rm_pid=$!; while kill -0 $rm_pid 2>/dev/null; do "
         # no answer (nvidia-smi hangs on the driver's teardown) or no number counts as in use
-        "timeout -k 1 5 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | "
+        "{ timeout -k 1 5 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || echo failed; } | "
         f"awk '$1 + 0 != $1 || $1 > {GPU_WEDGE_SWEEP_MEMORY_MAX_MIB} {{ used = 1 }} END {{ exit used || !NR }}' "
         f"&& {{ echo {_GPUS_FREE}; exit; }}; sleep 1; done; "
-        f"{_remove_and_list_containers_command(targets, [])}"
+        # no second `docker rm` here: it would block with no look at the GPUs; the caller sends the command again
+        f"wait $rm_pid; printf 'RM\\t%s\\n' \"$?\"; {_RUNNING_CHECK_LISTING_CMD}"
     )
 
 

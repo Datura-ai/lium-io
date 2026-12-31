@@ -827,19 +827,20 @@ async def test_the_rental_start_goes_on_once_the_gpus_are_free(svc, monkeypatch)
 
 
 @pytest.mark.parametrize(
-    ("gpu_memory", "rm_seconds", "free"),
+    ("gpu_memory", "smi_exit", "rm_seconds", "free"),
     [
-        ("0\n4\n", 30, True),
-        ("0\n81000\n", 2, False),  # one GPU still holds memory: wait for the container
-        ("[N/A]\n", 2, False),
-        ("", 2, False),  # nvidia-smi gives no answer
+        ("0\n4\n", 0, 30, True),
+        ("0\n4\n", 1, 2, False),
+        ("0\n81000\n", 0, 2, False),  # one GPU still holds memory: wait for the container
+        ("[N/A]\n", 0, 2, False),
+        ("", 0, 2, False),  # nvidia-smi gives no answer
     ],
 )
-def test_the_wait_ends_at_empty_gpus_or_at_the_removed_container(tmp_path, gpu_memory, rm_seconds, free):
+def test_the_wait_ends_at_empty_gpus_or_at_the_removed_container(tmp_path, gpu_memory, smi_exit, rm_seconds, free):
     (tmp_path / "docker").write_text(
-        f'#!/bin/sh\n[ "$1" = ps ] && exit 0\n[ -e {tmp_path}/gone ] || {{ sleep {rm_seconds}; touch {tmp_path}/gone; }}\n'
+        f'#!/bin/sh\necho "$1" >> {tmp_path}/calls\n[ "$1" = ps ] && exit 0\nsleep {rm_seconds}\nexit 1\n'
     )
-    (tmp_path / "nvidia-smi").write_text(f"#!/bin/sh\nprintf '{gpu_memory}'\n")
+    (tmp_path / "nvidia-smi").write_text(f"#!/bin/sh\nprintf '{gpu_memory}'\nexit {smi_exit}\n")
     for name in ("docker", "nvidia-smi"):
         (tmp_path / name).chmod(0o755)
     command = ds_module._remove_and_list_unless_gpus_free_command([_STUCK_ID]).replace("/usr/bin/docker", f"{tmp_path}/docker")
@@ -848,7 +849,8 @@ def test_the_wait_ends_at_empty_gpus_or_at_the_removed_container(tmp_path, gpu_m
         ["sh", "-c", command], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=15
     )
 
-    assert done.stdout == ("GPUS_FREE\n" if free else "RM\t0\nPS\t0\n")
+    assert done.stdout == ("GPUS_FREE\n" if free else "RM\t1\nPS\t0\n")
+    assert (tmp_path / "calls").read_text() == ("rm\n" if free else "rm\nps\n")  # dockerd gave up on the one rm
 
 
 @pytest.mark.asyncio
