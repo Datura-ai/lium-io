@@ -32,12 +32,11 @@ from neurons.validators.src.services.task.checks import (
     ScoreCheck,
     StartGPUMonitorCheck,
     SpecChangeCheck,
-    UploadFilesCheck,
     VerifyXCheck,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedExecutor, RentedPod
 
-from helpers import FERNET_TOKEN, build_context_config, build_services, build_state
+from helpers import build_context_config, build_services, build_state
 from services.executor_api_client import LiumdAnswer
 
 
@@ -112,8 +111,7 @@ class DummyLogger:
 class DummySSHCommandRunner:
     """Mock SSH command runner for successful operations."""
 
-    def __init__(self, machine_specs_encrypted: str = FERNET_TOKEN):
-        self.machine_specs_encrypted = machine_specs_encrypted
+    def __init__(self):
         self.commands_called = []
 
     async def run(self, command: str, timeout: int = 300, retryable: bool = False, stdin_text=None):
@@ -128,9 +126,6 @@ class DummySSHCommandRunner:
         elif "nohup" in command:
             # GPU monitor not running initially: the check starts one
             stdout = "STARTED 4242\n"
-        elif "chmod +x" in command and "scrape.sh" in command:
-            # Return encrypted machine specs
-            stdout = self.machine_specs_encrypted
         else:
             stdout = ""
 
@@ -147,13 +142,6 @@ class DummySSHCommandRunner:
         )
 
 
-class DummySFTPClient:
-    """Mock SFTP client for file uploads."""
-
-    async def put(self, local_path: str, remote_path: str, recurse: bool = False):
-        pass
-
-
 class SimpleSSHResult:
     """Simple SSH result that is JSON serializable."""
 
@@ -162,19 +150,7 @@ class SimpleSSHResult:
 
 
 class DummySSHClient:
-    """Mock SSH client with SFTP support."""
-
-    def __init__(self):
-        self.sftp_client = DummySFTPClient()
-
-    def start_sftp_client(self):
-        return self
-
-    async def __aenter__(self):
-        return self.sftp_client
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        pass
+    """Mock SSH client."""
 
     async def run(self, command: str):
         """Mock SSH run for various commands."""
@@ -182,29 +158,6 @@ class DummySSHClient:
         if "docker ps" in command:
             return SimpleSSHResult(stdout="")  # Not rented
         return SimpleSSHResult(stdout="")
-
-
-class DummySSHService:
-    """Mock SSH service for decryption."""
-
-    def decrypt_payload(self, encrypt_key: str, payload: str) -> str:
-        import json
-        # Return mock machine specs
-        return json.dumps({
-            "gpu": {
-                "count": 2,
-                "driver": "535.104.05",
-                "details": [
-                    {"name": "NVIDIA RTX 4090", "uuid": "GPU-abc123", "gpu_utilization": 0, "memory_utilization": 0, "capacity": 24},
-                    {"name": "NVIDIA RTX 4090", "uuid": "GPU-def456", "gpu_utilization": 0, "memory_utilization": 0, "capacity": 24},
-                ],
-            },
-            "gpu_processes": [],
-            "sysbox_runtime": True,
-            "md5_checksums": {
-                "libnvidia_ml": "expected_digest_for_535.104.05",
-            },
-        })
 
 
 class DummyRedisService:
@@ -345,7 +298,7 @@ async def test_successful_unrented_pipeline_flow(context_factory):
     """Test a complete successful pipeline run for an unrented machine.
 
     This demonstrates the full validation flow from start to finish:
-    1. Preparation phase (GPU monitor, upload, scrape)
+    1. Preparation phase (GPU monitor, scrape)
     2. Validation phase (GPU checks, fingerprints, policies)
     3. Rental check (not rented, continues)
     4. Capability validation (usage, ports, verifyx, capability)
@@ -360,9 +313,8 @@ async def test_successful_unrented_pipeline_flow(context_factory):
     executor = make_executor("executor-123")
 
     # Setup mocks
-    runner = DummySSHCommandRunner(machine_specs_encrypted=FERNET_TOKEN)
+    runner = DummySSHCommandRunner()
     ssh_client = DummySSHClient()
-    ssh_service = DummySSHService()
     redis_service = DummyRedisService()
     validation_service = DummyValidationService()
     verifyx_service = DummyVerifyXService()
@@ -370,7 +322,6 @@ async def test_successful_unrented_pipeline_flow(context_factory):
 
     # Setup services
     services = build_services(
-        ssh=ssh_service,
         redis=redis_service,
         validation=validation_service,
         verifyx=verifyx_service,
@@ -383,9 +334,7 @@ async def test_successful_unrented_pipeline_flow(context_factory):
     config = build_context_config(
         validator_keypair=keypair,
         compute_rest_app_url="http://validator:8000",
-        machine_scrape_filename="scrape.sh",
         machine_scrape_timeout=300,
-        obfuscation_keys={},
         max_gpu_count=8,
         gpu_model_rates={"NVIDIA RTX 4090": 1.0},
         nvml_digest_map={"535.104.05": "expected_digest_for_535.104.05"},
@@ -397,7 +346,6 @@ async def test_successful_unrented_pipeline_flow(context_factory):
     # Setup state with rented_data (not rented = empty executors)
     rented_data = RentedExecutorsResponse(executors={}, banned_guids=[])
     state = build_state(
-        upload_local_dir="/tmp/validator/files",
         rented_data=rented_data,
     )
 
@@ -410,7 +358,6 @@ async def test_successful_unrented_pipeline_flow(context_factory):
         services=services,
         config=config,
         state=state,
-        encrypt_key="test-encrypt-key",
         is_rental_succeed=True,
         verified={"spec": "", "uuids": ""},  # No previous verification
     )
@@ -421,7 +368,6 @@ async def test_successful_unrented_pipeline_flow(context_factory):
     # Define the full pipeline (same as in create_task)
     checks = [
         StartGPUMonitorCheck(),
-        UploadFilesCheck(),
         MachineSpecScrapeCheck(),
         GpuCountCheck(),
         GpuModelValidCheck(),
@@ -451,7 +397,7 @@ async def test_successful_unrented_pipeline_flow(context_factory):
 
     # Verify pipeline succeeded
     assert ok is True, "Pipeline should complete successfully"
-    assert len(events) == 19, "Should have events from all 19 checks"
+    assert len(events) == 18, "Should have events from all 18 checks"
 
     # Verify final context state
     assert final_ctx.success is True
@@ -471,7 +417,6 @@ async def test_successful_unrented_pipeline_flow(context_factory):
     # Verify key checkpoints
     reason_codes = [event.reason_code for event in events]
     assert "MONITOR_STARTED" in reason_codes or "MONITOR_RUNNING" in reason_codes
-    assert "UPLOAD_OK" in reason_codes
     assert "SCRAPE_OK" in reason_codes
     assert "GPU_COUNT_OK" in reason_codes
     assert "GPU_MODEL_OK" in reason_codes
@@ -491,7 +436,7 @@ async def test_successful_rented_pipeline_flow(context_factory):
     """Test a complete successful pipeline run for a rented machine.
 
     Demonstrates the rented path which halts after TenantEnforcementCheck:
-    1. Preparation phase (GPU monitor, upload, scrape)
+    1. Preparation phase (GPU monitor, scrape)
     2. Validation phase (GPU checks, fingerprints, policies)
     3. Rental check (rented, verifies container, computes score, HALTS)
 
@@ -507,18 +452,6 @@ async def test_successful_rented_pipeline_flow(context_factory):
 
     # Setup SSH client that returns rented container info
     class RentedSSHClient:
-        def __init__(self):
-            self.sftp_client = DummySFTPClient()
-
-        def start_sftp_client(self):
-            return self
-
-        async def __aenter__(self):
-            return self.sftp_client
-
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            pass
-
         async def run(self, command: str):
             """Mock SSH run for various commands."""
             if "docker ps" in command:
@@ -528,9 +461,6 @@ async def test_successful_rented_pipeline_flow(context_factory):
             return SimpleSSHResult(stdout="")
 
     ssh_client = RentedSSHClient()
-
-    # Setup SSH service
-    ssh_service = DummySSHService()
 
     # Build rented_data for this executor
     rented_data = RentedExecutorsResponse(
@@ -558,7 +488,6 @@ async def test_successful_rented_pipeline_flow(context_factory):
 
     # Setup services
     services = build_services(
-        ssh=ssh_service,
         redis=redis_service,
         score_calculator=dummy_score_calculator,
         container_cleanup=MockContainerCleanup(),
@@ -568,9 +497,7 @@ async def test_successful_rented_pipeline_flow(context_factory):
     config = build_context_config(
         validator_keypair=keypair,
         compute_rest_app_url="http://validator:8000",
-        machine_scrape_filename="scrape.sh",
         machine_scrape_timeout=300,
-        obfuscation_keys={},
         max_gpu_count=8,
         gpu_model_rates={"NVIDIA RTX 4090": 1.0},
         nvml_digest_map={"535.104.05": "expected_digest_for_535.104.05"},
@@ -578,7 +505,6 @@ async def test_successful_rented_pipeline_flow(context_factory):
 
     # Setup state with GPU processes in the correct container and rented_data
     state = build_state(
-        upload_local_dir="/tmp/validator/files",
         gpu_processes=[
             {"container_name": "tenant-container-123", "pid": 1234}
         ],
@@ -597,7 +523,6 @@ async def test_successful_rented_pipeline_flow(context_factory):
         services=services,
         config=config,
         state=state,
-        encrypt_key="test-encrypt-key",
         is_rental_succeed=True,
         verified={"spec": "", "uuids": ""},
     )
@@ -608,7 +533,6 @@ async def test_successful_rented_pipeline_flow(context_factory):
     # Define the full pipeline
     checks = [
         StartGPUMonitorCheck(),
-        UploadFilesCheck(),
         MachineSpecScrapeCheck(),
         GpuCountCheck(),
         GpuModelValidCheck(),
@@ -646,7 +570,7 @@ async def test_successful_rented_pipeline_flow(context_factory):
 
     # Verify pipeline succeeded but halted early
     assert ok is True, f"Pipeline should complete successfully (halted), but failed at {events[-1].check_id if events else 'unknown'}"
-    assert len(events) == 12, "Should only have events up to TenantEnforcementCheck (12 checks)"
+    assert len(events) == 11, "Should only have events up to TenantEnforcementCheck (11 checks)"
 
     # Verify final context state
     assert final_ctx.success is True

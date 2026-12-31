@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -45,6 +46,21 @@ EXECUTOR_RESULT_MISSING = "EXECUTOR_RESULT_MISSING"
 
 
 POD_STATUS_RUNNING = "RUNNING"
+
+cycle_ssh_probes: ContextVar[dict[tuple[str, str, int], asyncio.Task] | None] = ContextVar("cycle_ssh_probes", default=None)
+
+
+async def probe_pod(pod_id: str, host: str, port: int, timeout: float) -> tuple[ConnectOutcome, datetime]:
+    """The cycle report and SSH recovery share one connection, whichever gets to this pod first."""
+    async def connect():
+        return await tcp_connect_fault(host, port, timeout), datetime.now(UTC)
+
+    if (probes := cycle_ssh_probes.get()) is None:
+        return await connect()
+    key = pod_id, host, port
+    if key not in probes:
+        probes[key] = asyncio.create_task(connect())
+    return await asyncio.shield(probes[key])  # the node's deadline must not cancel the report's probe
 
 
 def _targets(rented: RentedExecutorsResponse) -> list[tuple[str, str, str, int, str | None]]:
@@ -90,14 +106,13 @@ async def probe_rented_pods(
     limit = asyncio.Semaphore(concurrency)
     owners = {str(uuid).lower(): executor.miner_hotkey for uuid, executor in rented.executors.items()}
 
-    async def probe(executor_uuid: str, host: str, port: int) -> tuple[ConnectOutcome, datetime]:
+    async def probe(executor_uuid: str, pod_id: str, host: str, port: int) -> tuple[ConnectOutcome, datetime]:
         async with limit:
             with node_owner(owners.get(executor_uuid)):  # a hostname node's DNS counts against its miner
-                outcome = await tcp_connect_fault(host, port, timeout)
-                return outcome, datetime.now(UTC)
+                return await probe_pod(pod_id, host, port, timeout)
 
     outcomes = await asyncio.gather(
-        *(probe(executor_uuid, host, port) for executor_uuid, _, host, port, _ in targets)
+        *(probe(executor_uuid, pod_id, host, port) for executor_uuid, pod_id, host, port, _ in targets)
     )
     if fleet_ok is None:
         fleet_ok = fleet_is_ok(

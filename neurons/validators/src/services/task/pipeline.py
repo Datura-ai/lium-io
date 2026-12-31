@@ -20,13 +20,12 @@ from pydantic import BaseModel, Field
 
 from clients.backend_client import BackendClient
 from core.utils import _m
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
 from services.container_cleanup import ContainerCleanup
 from services.executor_connectivity.models import DindLogCause
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExecutorImageReport, ExpectedImageSnapshot
-from services.file_encrypt_service import ScrapeBinaryBuild
 from services.inspector_validation_service import InspectorValidationService
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationResult, ValidationService
@@ -108,7 +107,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
-        stopped_by_recovery: bool = False,
+        start_stopped: bool = False,
         recorded_id: str | None = None,
     ) -> bool: ...
 
@@ -166,9 +165,7 @@ class ContextServices:
 @dataclass(frozen=True)
 class ContextConfig:
     compute_rest_app_url: str
-    machine_scrape_filename: str
     machine_scrape_timeout: int
-    obfuscation_keys: Any
     # DAH-2380: per-cycle snapshot of default cache-template image_ref -> bare digest,
     # fetched from Docker Hub at job-cycle start. Empty => digest check skips (fail-open).
     default_docker_image_digests: dict[str, str]
@@ -183,11 +180,6 @@ class ContextConfig:
     port_private_key: str | None = None
     port_public_key: str | None = None
     job_batch_id: str | None = None
-    # DAH-2794: obfuscated scrape source, piped to the executor's interpreter over stdin.
-    # None => the legacy path, where the scrape is a binary uploaded by UploadFilesCheck.
-    machine_scrape_source: str | None = None
-    # DAH-5899: builds the cycle's binary on the first stdin failure; None => it is already built
-    machine_scrape_binary_build: ScrapeBinaryBuild | None = None
     # DAH-3011: True only for a never-validated executor's first, unscored verification
     # (set in PipelineFactory.build_context). The capability
     # matmul and VerifyX right-size their probes and the bandwidth gate is deferred to the first
@@ -205,9 +197,6 @@ class MemoryHealthRead:
 
 @dataclass(frozen=True)
 class ContextState:
-    upload_local_dir: str | None = None
-    upload_remote_dir: str | None = None
-    remote_dir: str | None = None
     specs: dict[str, Any] = field(default_factory=dict)
     gpu_model: str | None = None
     gpu_count: int | None = None
@@ -360,7 +349,6 @@ class Context(BaseModel):
     runner: SSHCommandRunner
     verified: dict = {}
     settings: dict = {}
-    encrypt_key: str | None = None
     # Already decrypted: pod recovery re-runs the rental start path, which opens its own
     # connection to the host rather than reusing `ssh`.
     executor_ssh_private_key: str | None = None
@@ -387,7 +375,7 @@ class Context(BaseModel):
     # that ran in full this cycle and passed. A check says so with updates["idle_check_passed"]=True on its real pass
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
-    # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
+    # Set by GpuFingerprintCheck on a full set of other GPUs (full_set_changed) or on added ones (cards_added): ResultHandler
     # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
     # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
@@ -413,6 +401,9 @@ class Context(BaseModel):
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | dict[str, str | None]] = Field(default_factory=dict)
+    # (rented pod, container id) pairs the rented halt saw running: their SSH is recovered after the node's result.
+    # Filled in place, like gpu_cards_judged
+    ssh_reopens: list = Field(default_factory=list)
     # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
     # list the check accepted in its place ({"previous": [...], "current": [...]})
     gpu_set_moved: dict[str, list[str]] | None = None
@@ -424,6 +415,8 @@ class Context(BaseModel):
     rented: bool = False
     # the rental snapshot whose listed pods the rented halt judged all closed: a later halt judges only a fresher read
     rentals_judged_closed: RentedExecutorsResponse | None = None
+    # pod id -> the backend's answer, read earlier this cycle, that its rental on a named node ended
+    closed_rentals: dict[str, PodRentalActiveResponse] = Field(default_factory=dict)
     renting_in_progress: bool = False
     ssh_pub_keys: list[str] | None = None
     port_count: int = 0

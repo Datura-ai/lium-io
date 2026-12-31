@@ -509,9 +509,6 @@ class Settings(BaseSettings):
     GPU_KERNEL_COUNT_HOST_FALLBACK_ENFORCEMENT_ENABLED: bool = Field(
         env="GPU_KERNEL_COUNT_HOST_FALLBACK_ENFORCEMENT_ENABLED", default=False
     )
-    # The scrape mounts a size-limited vloopback volume the way a rental does and reports the verdict in
-    # its SCRAPE_OK event. Kill switch: off, the scrape skips the test (baked in by FileEncryptService).
-    VLOOPBACK_SCRAPE_CHECK_ENABLED: bool = Field(env="VLOOPBACK_SCRAPE_CHECK_ENABLED", default=True)
     # The all-cards GPU work-proof always runs; off, it runs in shadow (logs its verdict, fails no node). Kept until
     # the shadow readout of this build. Details: DAH-6978.
     MATMUL_ALLCARDS_ENFORCEMENT_ENABLED: bool = Field(
@@ -587,8 +584,9 @@ class Settings(BaseSettings):
     RENTED_POD_MEMORY_SCORE_ENABLED: bool = Field(
         env="RENTED_POD_MEMORY_SCORE_ENABLED", default=False
     )
-    # Zero a rented node's score when host memory outside Lium's containers exceeds the host RAM the rented
-    # pods' limits leave. Off: the reading is only logged in the check's what_we_saw, to count nodes before it scores.
+    # Zero a rented node's score when host memory outside Lium's containers is more than a whole host reserve above
+    # what the host may use (host_ram_outside_pods). Off: the reading is only logged in the check's what_we_saw, to
+    # count nodes before it scores.
     HOST_RAM_TAKEN_SCORE_ENABLED: bool = Field(env="HOST_RAM_TAKEN_SCORE_ENABLED", default=False)
     # a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
     # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.
@@ -670,17 +668,18 @@ class Settings(BaseSettings):
     # ticket-0361: a node failed 16 rents in 24 h, every one a template it did not have cached; its
     # dockerd pulls through the mirror docker.m.daocloud.io, whose DNS lookup times out, while cached
     # templates start fine. RegistryPullCheck removes and pulls a digest-pinned hello-world through the
-    # daemon (registry-mirrors apply) under a 30 s bound on idle nodes, once per INTERVAL_HOURS at a
-    # per-node phase (RETRY_MINUTES after a failed pull, so the confirming pull comes soon). A Docker Hub
-    # 429 is no verdict. Two failed pulls in a row (timeout, DNS error, unreachable, manifest unknown) are
+    # daemon (registry-mirrors apply) under a 30 s bound on idle nodes; a clean pass is reused
+    # by the check schedule, a failed pull is repeated on the next run. A Docker Hub
+    # 429 is no verdict. A failed pull (timeout, DNS error, unreachable, manifest unknown) that a later one confirms is
     # the finding: a fail (REGISTRY_PULL_FAILED, score 0). A failed pull counts only if the validator
     # itself reaches Docker Hub. Nothing guards an outage only the nodes see (a CDN region, a shared
     # mirror). Enforced since the log-only window's prod logs were clean (21 Oct 2026).
     # DAH-3420: the host-side speed test runs on the host network; a renter's container crosses the docker bridge,
     # NAT and runtime and can get 1000x less (297-588 Mbps on the host, under 1 Mbps from PyPI in a container). CHECK
     # reads up to 16 MiB of a pinned PyPI wheel and a pinned Hugging Face file from a throwaway container on idle
-    # nodes once per INTERVAL_HOURS and logs CONTAINER_DOWNLOAD_SPEED; two failing readings in a row (30 min apart)
-    # are the finding and fail the node (CONTAINER_DOWNLOAD_SLOW, score 0) when both were read on the rentals network.
+    # nodes and logs CONTAINER_DOWNLOAD_SPEED; the check schedule reuses a clean pass, a failing reading is repeated on
+    # the next run. One read on the rentals network and confirmed by a later one fails the node (CONTAINER_DOWNLOAD_SLOW,
+    # score 0).
     # MIN_MBPS is a fifth of NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS (50): one cold single-stream CDN object
     # read 32-88 Mbps on healthy nodes (DAH-2959), so 50 would flag them; the defect is two orders of magnitude lower.
     CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED: bool = Field(
@@ -698,9 +697,6 @@ class Settings(BaseSettings):
     # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
     CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(
         env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True
-    )
-    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
-        env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )
     # DiskSpaceCheck: free-space floor for an idle node, matching the renter listing of the same environment
     MIN_FREE_DISK_GB: int = Field(env="MIN_FREE_DISK_GB", default=50, ge=0)
@@ -779,12 +775,6 @@ class Settings(BaseSettings):
         env="ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", default=False
     )
     REGISTRY_PULL_CHECK_ENABLED: bool = Field(env="REGISTRY_PULL_CHECK_ENABLED", default=True)
-    REGISTRY_PULL_PROBE_INTERVAL_HOURS: float = Field(
-        env="REGISTRY_PULL_PROBE_INTERVAL_HOURS", default=6.0, gt=0
-    )
-    REGISTRY_PULL_PROBE_RETRY_MINUTES: float = Field(
-        env="REGISTRY_PULL_PROBE_RETRY_MINUTES", default=30.0, gt=0
-    )
     # DAH-4124, the unrented twin of the rented-not-listed row (DAH-3558, always on since
     # DAH-4276): a node in the miner's known_executor_ids that is missing
     # from its accepted executors (the miner could not reach it to install our key) gets no
@@ -1131,6 +1121,15 @@ class Settings(BaseSettings):
         description=(
             "Percent of host RAM kept back, see RENTAL_HOST_RAM_RESERVE_GB (10 %, as the backend: an idle "
             "376 GiB host used 14 GiB outside the rental's cgroup, more than the former 3 %)."
+        ),
+    )
+    RENTAL_HOST_RAM_RESERVE_MAX_GB: int = Field(
+        env="RENTAL_HOST_RAM_RESERVE_MAX_GB",
+        default=128,
+        ge=0,
+        description=(
+            "The most RAM kept back, see RENTAL_HOST_RAM_RESERVE_GB, as the backend: hosts above 1,280 GiB use "
+            "53 GiB outside the rental's cgroup at the median, 10 % of their RAM is 136 to 401 GiB."
         ),
     )
     RENTAL_LOG_MAX_SIZE: str = Field(

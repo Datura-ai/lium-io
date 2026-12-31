@@ -319,6 +319,28 @@ async def test_receiver_saves_the_latest_report_and_cannot_touch_other_keys(redi
 
 
 @pytest.mark.asyncio
+async def test_last_report_times_of_a_fresh_an_old_and_an_expired_report(redis_socket):
+    keys = {name: Ed25519PrivateKey.generate().public_key() for name in ("fresh", "old", "expired")}
+    executors = {name: uuid4() for name in keys}
+    async with Redis(unix_socket_path=redis_socket) as writer:
+        registry = TelemetryRegistry(writer)
+        wave = {"miner": [checked_node(key, executor=executors[name]) for name, key in keys.items()]}
+        await registry.publish(wave, TEST_ACL_HASH)
+        await registry.save_latest_report(executors["fresh"], report(0))
+        await registry.save_latest_report(executors["old"], report(0))
+        await writer.expire(latest_report_key(executors["old"]), LATEST_REPORT_TTL_SECONDS - 600)
+        await registry.save_latest_report(uuid4(), report(0))  # not registered
+
+        last_report_times = await registry.get_last_report_times()
+
+        ages = {executor: time.monotonic() - received_at for executor, received_at in last_report_times.items()}
+        assert ages == {
+            str(executors["fresh"]): pytest.approx(0, abs=2),
+            str(executors["old"]): pytest.approx(600, abs=2),
+        }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run,configured", [(False, True), (True, True), (False, False)])
 async def test_only_configured_live_wave_registers_its_verified_node(
     validator_with_mocks,

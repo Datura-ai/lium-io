@@ -65,7 +65,6 @@ class MinerWave:
                         miner_address=miner.axon_info.ip,
                         miner_port=miner.axon_info.port,
                     ),
-                    encrypted_files=start.inputs.encrypted_files,
                     rented_data=start.rented_executors,
                     default_docker_image_digests=start.inputs.default_image_digests,
                     executor_image_snapshot=start.inputs.executor_image_snapshot,

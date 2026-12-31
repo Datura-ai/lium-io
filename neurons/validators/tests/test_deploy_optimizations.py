@@ -118,7 +118,7 @@ class _FakeRentalDockerClient:
             raise self.image_exists_error
         return self.image_exists_result
 
-    async def image_runs_shell(self, *, image: str) -> bool:
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
         return True
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
@@ -276,9 +276,12 @@ def _created_run_spec(svc):
     [(((), ("/sbin/init",)), 0), ((("/lib/systemd/systemd",), ()), 0), (None, 0), (((), ("python", "app.py")), 1)],
     ids=["init", "systemd", "image_not_read", "wrapped"],
 )
+@pytest.mark.parametrize("is_sysbox", [False, True])
 @pytest.mark.asyncio
-async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(svc, monkeypatch, image_default, probes):
-    # review lio#2768: the probe costs a container start in the create path
+async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(
+    svc, monkeypatch, image_default, probes, is_sysbox
+):
+    # review lio#2768, #3081: the probe costs a container start in the create path, on Sysbox (every listed node) too
     _patch_happy(svc, monkeypatch, _ssh_client())
     client = _docker_client(svc)
     client.image_default_command = AsyncMock(
@@ -286,9 +289,11 @@ async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(svc, mo
     )
     client.image_runs_shell = AsyncMock(return_value=True)
 
-    await _run(svc, _payload())
+    await _run(svc, _payload(is_sysbox=is_sysbox))
 
     assert client.image_runs_shell.await_count == probes
+    if probes:
+        assert client.image_runs_shell.await_args.kwargs["runtime"] == ("sysbox-runc" if is_sysbox else None)
     assert _created_run_spec(svc).init is bool(probes)
 
 
@@ -313,6 +318,16 @@ def test_the_host_reserve_is_max_8_gib_or_10_percent_of_host_ram():
     assert DockerService._rental_memory_gb(338, host_kib) == 338
     assert DockerService._rental_memory_gb(0, 64 * 1024 * 1024) == 64 - 8
     assert DockerService._rental_memory_gb(0, 16 * 1024 * 1024) == 16 - 8
+
+
+def test_the_host_reserve_is_at_most_128_gib():
+    # 10 % of a 4,012 GiB host would keep back 401 GiB
+    host_kib = 4012 * 1024 * 1024
+    assert DockerService._rental_memory_gb(0, host_kib) == 4012 - 128
+    assert DockerService._rental_memory_gb(0, host_kib, 0.5) == (4012 - 128) // 2
+    # the same limit on either side of the size where 10 % is 128 GiB
+    assert DockerService._rental_memory_gb(0, 1280 * 1024 * 1024) == 1280 - 128
+    assert DockerService._rental_memory_gb(0, 1290 * 1024 * 1024) == 1290 - 128
 
 
 def test_a_rental_with_a_memory_limit_keeps_the_backend_value():

@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 import requests
 import urllib3
@@ -27,6 +27,7 @@ from core.utils import _m, get_extra_info
 from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
+from services.image_flatten import FLATTENED_IMAGE_REPO
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
 from services.static_sshd import ENVIRONMENT_SCRIPT
 
@@ -414,6 +415,13 @@ def require_rental_docker_ssh_host_key(executor_info: ExecutorSSHInfo) -> str:
     return host_key
 
 
+class ContainerImage(NamedTuple):
+    """The image a container was created from: its ID and the name it was asked by (`repo:tag` or `repo@sha256:…`)."""
+
+    image_id: str
+    image_name: str
+
+
 @dataclass(slots=True)
 class PortBinding:
     container_port: int
@@ -757,7 +765,7 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
-    async def image_runs_shell(self, *, image: str) -> bool:
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
         """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs, and sets no variable
         `sh` would drop; False when unknown.
 
@@ -766,7 +774,7 @@ class RentalDockerSdkClient:
         answer = False
         try:
             answer = await asyncio.wait_for(
-                _in_docker_thread(self._image_runs_shell_sync, image), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
+                _in_docker_thread(self._image_runs_shell_sync, image, runtime), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
             )
             return answer
         except Exception as exc:
@@ -779,23 +787,37 @@ class RentalDockerSdkClient:
             _warn_shell_probe_no(image, reason)
             return False
         finally:
-            # the probe holds every wrapped customer create; this is its real cost on provider hosts
+            # what a wrapped customer create waited here: a container start only for an image not yet known
             logger.info(
                 _m(
                     "Shell probe took",
                     extra=get_extra_info(
-                        {"image": image, "answer": answer, "seconds": round(time.monotonic() - started, 3)}
+                        {
+                            "image": image,
+                            "runtime": runtime,
+                            "answer": answer,
+                            "seconds": round(time.monotonic() - started, 3),
+                        }
                     ),
                 )
             )
 
-    def _image_runs_shell_sync(self, image: str) -> bool:
-        with suppress(Exception):  # a failed sweep must not decide this probe
-            self._remove_leftover_shell_probes_sync()
-        config = self._api_client.inspect_image(image).get("Config") or {}
+    def _image_runs_shell_sync(self, image: str, runtime: str | None) -> bool:
+        image_info = self._api_client.inspect_image(image)
+        config = image_info.get("Config") or {}
         if not sh_holds_env_names(entry.partition("=")[0] for entry in config.get("Env") or ()):
             _warn_shell_probe_no(image, "environment name sh cannot hold")
             return False
+        image_digest = image_info.get("Id")
+        known = _IMAGE_RUNS_SHELL.get(image_digest)
+        if known is False:
+            _warn_shell_probe_no(image, "remembered: no sh")
+            return False
+        # docker-init is the host's, not the image's: without it ("N/A") the wrapped pod would fail, so this host is asked
+        if known and (self._api_client.info().get("InitCommit") or {}).get("ID") not in (None, "N/A"):
+            return True
+        with suppress(Exception):  # a failed sweep must not decide this probe
+            self._remove_leftover_shell_probes_sync()
         created = self._api_client.create_container(
             image=image,
             entrypoint=["sh", "-c", ":"],
@@ -804,9 +826,10 @@ class RentalDockerSdkClient:
             labels={IMAGE_SHELL_PROBE_LABEL: "1"},
             # init as the wrapped pod starts (a host whose docker-init is missing answers no, as the pod would fail).
             # No auto-remove: docker-init exits 127 at once without sh, and a removed probe's code cannot be read.
-            # Bounded: it runs the renter's own sh, so an image must not OOM or fork-bomb the pods beside it
+            # Bounded and on the pod's own runtime: it runs the renter's own sh, so an image must not OOM or fork-bomb
+            # the pods beside it, and gets the isolation its pod gets
             host_config=self._api_client.create_host_config(
-                network_mode="none", init=True, mem_limit="256m", pids_limit=64
+                network_mode="none", init=True, mem_limit="256m", pids_limit=64, runtime=runtime
             ),
         )
         try:
@@ -815,6 +838,11 @@ class RentalDockerSdkClient:
             status = self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS)["StatusCode"]
             if status != 0:
                 _warn_shell_probe_no(image, f"exit code {status}")
+            if image_digest and status in (0, 127):  # any other end can be the host's: asked again
+                _IMAGE_RUNS_SHELL[image_digest] = status == 0
+                if image.startswith(f"{FLATTENED_IMAGE_REPO}:"):
+                    # the copy's tag is its source's digest: the source's next create needs no probe that cannot start
+                    _IMAGE_RUNS_SHELL[f"sha256:{image.partition(':')[2]}"] = status == 0
             return status == 0
         finally:
             try:
@@ -1137,13 +1165,18 @@ class RentalDockerSdkClient:
 
     async def container_image_id(self, *, container: str) -> str:
         """The image ID (`sha256:…`) the container was created from; a later tag move does not change it."""
+        return (await self.container_image(container=container)).image_id
+
+    async def container_image(self, *, container: str) -> ContainerImage:
         try:
             info = await _in_docker_thread(self._api_client.inspect_container, container)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect container failed", exc)
             ) from exc
-        return str(info.get("Image") or "")
+        return ContainerImage(
+            image_id=str(info.get("Image") or ""), image_name=str((info.get("Config") or {}).get("Image") or "")
+        )
 
     async def container_status(self, *, container_name: str) -> str | None:
         """Return the container's ``State.Status`` (``running``, ``exited``, ``removing``, …), or
@@ -1301,17 +1334,18 @@ class RentalDockerSdkClient:
             ) from retry_exc
 
     async def _reopen_transport(self, *, operation: str, first_error: Exception) -> bool:
-        """Close the dead SSH session under the API client and open a new one.
+        """Open a new SSH session under the API client in place of the old one.
 
         Returns False when the client has no rental adapter to re-open (a test double, a non-SSH
-        client) — the retry then runs on whatever connection docker-py hands out.
+        client) — the retry then runs on whatever connection docker-py hands out — or when the
+        adapter kept its open session because the new login was refused.
         """
         adapter = getattr(self._api_client, "_custom_adapter", None)
         reopen = getattr(adapter, "reopen_transport", None)
         if not callable(reopen):
             return False
         try:
-            await _in_docker_thread(reopen)
+            return await _in_docker_thread(reopen) is not False
         except Exception as exc:
             raise RentalDockerTransportNotReopened(
                 f"Docker SDK {operation} failed on a dropped SSH transport and the transport could "
@@ -1321,7 +1355,6 @@ class RentalDockerSdkClient:
                 # re-open only times out), else the re-open's own error (a read timeout, then a reset while re-opening)
                 first_error if is_rental_docker_transport_drop(first_error) else exc
             )
-        return True
 
     async def remove_volume(self, *, volume_name: str, force: bool = False) -> None:
         await self._call_api(
@@ -1337,7 +1370,8 @@ class RentalDockerSdkClient:
             image = await _in_docker_thread(self._api_client.inspect_image, image_id)
         except Exception as exc:
             raise RentalDockerOperationError(_wrap_error_message("Docker SDK inspect image failed", exc)) from exc
-        if image.get("RepoTags"):
+        # Docker's containerd image store lists an image pulled by digest here too, as name@sha256:…
+        if any("@" not in name for name in image.get("RepoTags") or []):
             return False
         await self._call_api(image_id, operation_label="remove image", api_method=self._api_client.remove_image)
         return True
@@ -2079,6 +2113,8 @@ START_COMMAND_WRAPPER_ENVIRONMENT = {"TINI_KILL_PROCESS_GROUP": "1"}
 # (then its pod runs unwrapped, as before, with no exit code: image_runs_shell)
 IMAGE_SHELL_PROBE_SECONDS = 20
 IMAGE_SHELL_PROBE_LABEL = "io.lium.shell-probe"
+# image digest -> whether it runs `sh`: only an image's first create waits for the probe
+_IMAGE_RUNS_SHELL: dict[str, bool] = {}
 
 
 def sh_holds_env_names(names: Iterable[str]) -> bool:
@@ -2380,6 +2416,8 @@ def _build_rental_ssh_http_adapter_class(
         hijacked = False
 
         def connect(self):
+            import paramiko
+
             transport = self.ssh_transport
             if transport is None or not transport.is_active():
                 raise RentalDockerTransportDropped(
@@ -2397,7 +2435,17 @@ def _build_rental_ssh_http_adapter_class(
                     "the SSH session returned no channel for the Docker API"
                 )
             channel.settimeout(self.timeout)
-            channel.exec_command("docker system dial-stdio")
+            # paramiko waits for the exec's acknowledgement with no deadline; closing the channel ends the wait
+            deadline = threading.Timer(_DOCKER_SSH_REOPEN_TIMEOUT_SECONDS, channel.close)
+            deadline.start()
+            try:
+                channel.exec_command("docker system dial-stdio")
+            except paramiko.SSHException as exc:
+                raise RentalDockerTransportDropped(
+                    "the SSH session did not start the Docker API command on its channel"
+                ) from exc
+            finally:
+                deadline.cancel()
             self.sock = channel
             self.hijacked = False
 
@@ -2513,13 +2561,29 @@ def _build_rental_ssh_http_adapter_class(
                 self.pools[self.ssh_host] = pool
             return pool
 
-        def reopen_transport(self) -> None:
-            """Drop every pool (their channels sit on the dead transport), close the SSH session
-            and open a new one with the same key and known_hosts; the next call gets a live channel."""
+        def reopen_transport(self) -> bool:
+            """Drop every pool (their channels sit on the dead transport), open a new SSH session with the
+            same key and known_hosts and close the old one; the next call gets a live channel.
+
+            A call can also time out on a session that is still open. When the new login is refused (the
+            executor removes the uploaded key 15 min after its upload), that session stays in use: False."""
+            import paramiko
+
             with self.pools.lock:
                 self.pools.clear()
-            self.ssh_client.close()
-            self._connect()
+            session = self.ssh_client.get_transport()
+            try:
+                self._connect()
+            except paramiko.AuthenticationException:
+                if session is None or not session.is_active():
+                    raise
+                self.ssh_client.close()  # the refused login's transport
+                self.ssh_client._transport, session = session, None
+                return False
+            finally:
+                if session is not None:
+                    session.close()
+            return True
 
     RentalSSHHTTPAdapter.__name__ = "RentalSSHHTTPAdapter"
     return RentalSSHHTTPAdapter
@@ -2938,6 +3002,15 @@ def _format_exec_result_failure(result: ContainerExecResult) -> str:
 
 def _state_snapshot(info: dict, state: dict) -> ContainerStateSnapshot:
     exit_code = state.get("ExitCode")
+    # DAH-7429: the keep-alive wrapper never ends by itself, its 0 is a stop's TERM: read it as the 143 a Sysbox pod left
+    # before it was wrapped (container_gone_cause). Every other wrapped pod keeps the code Docker reports
+    if (
+        exit_code == 0
+        and state.get("Status") in _CONTAINER_GONE_STATUSES
+        and (info.get("HostConfig") or {}).get("Runtime") == "sysbox-runc"
+        and (info.get("Config") or {}).get("Entrypoint") == shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT)
+    ):
+        exit_code = 143
     restart_count = info.get("RestartCount")
     return ContainerStateSnapshot(
         status=state.get("Status"),

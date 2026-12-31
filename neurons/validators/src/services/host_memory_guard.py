@@ -26,11 +26,13 @@ logger = logging.getLogger(__name__)
 
 def host_ram_reserve_kib(host_ram_kib: float) -> float:
     """The host RAM no rental is sized into: max(RENTAL_HOST_RAM_RESERVE_GB, RENTAL_HOST_RAM_RESERVE_PERCENT of it),
-    the backend's rule. A rental's memory limit is (host - this) times its GPU share."""
-    return max(
+    at most RENTAL_HOST_RAM_RESERVE_MAX_GB, the backend's rule. A rental's memory limit is (host - this) times its GPU
+    share."""
+    reserve_kib = max(
         settings.RENTAL_HOST_RAM_RESERVE_GB * 1024 * 1024,
         host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,
     )
+    return min(reserve_kib, settings.RENTAL_HOST_RAM_RESERVE_MAX_GB * 1024 * 1024)
 
 TIMEOUT_SECONDS = 30
 MIB = 1024 * 1024

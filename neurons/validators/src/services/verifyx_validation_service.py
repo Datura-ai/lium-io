@@ -571,6 +571,9 @@ class VerifyXValidationService:
                 return None  # cut, as by the caller's wait: the caller kills the run
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 return None  # answered past the deadline (a watchdog the cap fired near it): the caller's cut, not a verdict
+            if ssh_capture.exit_status == executor_payload.PULL_NOT_ENDED:
+                logger.warning(_m("VerifyX not run: a deleted pod's pull has not ended", extra=get_extra_info(default_extra)))
+                return None  # nothing was measured: no verdict, as for a cut run
             return self.evaluate_verifyx_capture(challenge, ssh_capture, default_extra)
 
         except Exception as e:
@@ -747,7 +750,8 @@ class VerifyXValidationService:
         # A run that cannot record itself stops too. The leader first: one that has not made its group yet dies
         # before it can start the run, and the group signal then takes any run it started
         return (
-            f"{start}{{ echo $! > pid.new && mv pid.new pid && [ ! -e gone ]; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
+            executor_payload.END_KEPT_PULL
+            + f"{start}{{ echo $! > pid.new && mv pid.new pid && [ ! -e gone ]; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
             f"wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
         )
 

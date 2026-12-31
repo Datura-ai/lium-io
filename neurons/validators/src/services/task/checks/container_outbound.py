@@ -12,8 +12,9 @@ A network fails when it reaches none of OUTBOUND_TARGETS. That is a failed readi
 reaches a target and the fleet comparison does not show many nodes failing at once (then no verdict for anyone, and an
 error log alerts us). Failures are counted per network: READINGS_BEFORE_VERDICT failed readings in a row on the same
 network fail the node in the cycle that reads that network failing: an idle node fails the cycle; a rented node gets
-RentedThroughputCheck's failure (score 0) and its rental runs on. A probe that cannot start, or a cycle whose command
-returns no probe output (a dropped session), is no reading: it keeps each network's count and judges nothing.
+RentedThroughputCheck's failure (score 0) and its rental runs on. A pod inherits the idle bridge's count only within
+STREAK_GAP_SECONDS of the last idle failure. A probe that cannot start or a cycle whose command returns no probe
+output (a dropped session) keeps each network's count and judges nothing.
 """
 
 from __future__ import annotations
@@ -191,9 +192,15 @@ class ContainerOutboundCheck:
         # confirmed outages on networks this cycle does not read: only their own pass or their rental's end clears them
         counted_before = len(before)
         stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
-        if counted_before:  # saved now: a cycle that judges nothing saves no reading below, and a carried hold would expire
+        if len(before) < counted_before:  # saved before the probe: a cancelled cycle must not bring this count back
             await self._save(ctx, key, {**state, "networks": before})
-            spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow save leaves no time for the probe
+        spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow lookup or save leaves no time to probe
+
+        async def unjudged(result: CheckResult, on: list[str]) -> CheckResult:
+            if counted_before:  # saved again, or a carried hold would expire
+                await self._save(ctx, key, {**state, "networks": before})
+            return self._keep_hold(ctx, result, on, before)
+
         if networks == [RENTAL_NETWORK_NAME] and pods:
             # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
             # the pod's network, so a reading here would judge a renter's node on a network the renter does not use.
@@ -201,12 +208,12 @@ class ContainerOutboundCheck:
             statuses = {p.pod_id: p.status for p in pods}
             no_verdict = f"the rental's pods run on no network yet: {statuses}"
             unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
-            return self._keep_hold(ctx, unmeasured, [*own, *stopped], before)
+            return await unjudged(unmeasured, [*own, *stopped])
         hold_on = list(dict.fromkeys([*networks, *own, *stopped]))
 
         if spare < 0:
             skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
-            return self._keep_hold(ctx, skipped, hold_on, before)
+            return await unjudged(skipped, hold_on)
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
@@ -238,7 +245,7 @@ class ContainerOutboundCheck:
             # is no verdict and no streak
             if pod := await renter_pod_created_since_cycle_start(ctx):
                 what["no_verdict"] = f"a renter's create started during the probe: {pod}"
-                return self._keep_hold(ctx, self._result(ctx, Msg.UNMEASURED, what), hold_on, before)
+                return await unjudged(self._result(ctx, Msg.UNMEASURED, what), hold_on)
         # per network: another pod's failure never extends this one's streak; a network with no reading keeps its count.
         # Each network's own reading counts even when another network gave none; a cycle where nobody is judged
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
@@ -246,11 +253,15 @@ class ContainerOutboundCheck:
         failures = dict(before)
         # one reading per asked network (the probed networks are distinct and a fallback reading is dropped above)
         verdicts = {name: reading["verdict"] for name, reading in readings}
+        if "ok" in verdicts.values():  # a rental's network works, so the idle bridge's failures are over
+            failures.pop(RENTAL_NETWORK_NAME, None)
+        idle_age = now - seen.get(RENTAL_NETWORK_NAME, at)
+        idle_count = failures.get(RENTAL_NETWORK_NAME, 0) if idle_age <= STREAK_GAP_SECONDS else 0
         for name, here in verdicts.items():
             if here == "ok":
                 failures.pop(name, None)
             elif here == "no_egress" and judged:  # a cycle that judges no failure still takes each pass
-                failures[name] = failures.get(name, 0) + 1
+                failures[name] = max(failures.get(name, 0), idle_count) + 1
                 seen[name] = now
         failing = [
             name
@@ -261,7 +272,7 @@ class ContainerOutboundCheck:
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
-        if judged or not state or failures != before:
+        if judged or not state or counted_before or failures != before:
             seen = {name: seen.get(name, at) for name in failures}
             await self._save(ctx, key, {"at": now, "networks": failures, "seen": seen})
 

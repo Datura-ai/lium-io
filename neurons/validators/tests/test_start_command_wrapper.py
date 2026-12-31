@@ -21,7 +21,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
     _read_start_command_run,
 )
 from payload_models.payloads import ContainerCreateRequest, CustomOptions, WorkloadKind
-from services.docker_service import DockerService
+from services.docker_service import _LIUM_CIPHER_MOUNT, DockerService, _start_after_mount, container_gone_cause
 from services.rental_docker_sdk import (
     IMAGE_SHELL_PROBE_LABEL,
     IMAGE_SHELL_PROBE_SECONDS,
@@ -87,6 +87,52 @@ def test_wrapper_outlives_the_command_and_records_its_exit_code(tmp_path):
         proc.wait()
 
 
+def test_a_command_on_the_encrypted_volume_starts_once_when_the_mount_comes_after_90_seconds(tmp_path, monkeypatch):
+    # review lio#3081: after a host reboot the mount can come later than 90 s; the wrapper recorded 127 for good
+    script, mounts, ran, slept = (tmp_path / name for name in ("launch.sh", "mounts", "ran", "slept"))
+    mounts.write_text("")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleep = bin_dir / "sleep"  # a second passes at once; the volume is mounted in the 95th
+    sleep.write_text(
+        f'#!/bin/sh\n[ "$1" = 1 ] || exec {shutil.which("sleep")} "$1"\necho >> {slept}\n'
+        f"[ $(wc -l < {slept}) -eq 95 ] || exit 0\necho 'echo ran >> {ran}' > {script}\n"
+        f"echo '{_LIUM_CIPHER_MOUNT} {tmp_path} fuse.gocryptfs rw 0 0' > {mounts}\n"
+    )
+    sleep.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    command = ("sh", str(script))
+    wait = _start_after_mount(str(tmp_path), " ".join(command), str(mounts), bounded=False)
+    code_file, proc = _wrapper(tmp_path, *wait, *command)
+    assert _wait_for(lambda: code_file.exists() and code_file.read_text(), seconds=20)
+    assert (code_file.read_text().strip(), ran.read_text(), proc.poll()) == ("0", "ran\n", None)
+
+
+def test_an_image_without_sleep_waits_quietly_for_its_encrypted_volume(tmp_path, monkeypatch, capfd):
+    # review lio#3081: the wait without a limit spun on one CPU core and logged `sleep: not found` until the mount came
+    bin_dir, volume, mounts, polls = (tmp_path / name for name in ("bin", "volume", "mounts", "polls"))
+    bin_dir.mkdir()
+    volume.mkdir()
+    mounts.write_text("")
+    (bin_dir / "sh").symlink_to(shutil.which("bash"))  # Alpine's sh has `read -t` as bash does, Debian's has not
+    (bin_dir / "rm").symlink_to(shutil.which("rm"))
+    (bin_dir / "awk").write_text(f'#!/bin/sh\necho >> {polls}\nexec {shutil.which("awk")} "$@"\n')
+    (bin_dir / "awk").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    command = ("sh", str(volume / "launch.sh"))
+    wait = _start_after_mount(str(volume), " ".join(command), str(mounts), bounded=False)
+    code_file, proc = _wrapper(tmp_path, *wait, *command)
+    time.sleep(2.5)
+    assert not code_file.exists()
+    assert 1 <= len(polls.read_text().splitlines()) <= 4
+    (tmp_path / "new").write_text(f"echo ran >> {tmp_path / 'ran'}; exit 7")
+    (tmp_path / "new").rename(volume / "launch.sh")
+    mounts.write_text(f"{_LIUM_CIPHER_MOUNT} {volume} fuse.gocryptfs rw 0 0\n")
+    assert _wait_for(lambda: code_file.exists() and code_file.read_text())
+    assert (code_file.read_text().strip(), (tmp_path / "ran").read_text(), proc.poll()) == ("7", "ran\n", None)
+    assert len(capfd.readouterr().err.splitlines()) <= 2
+
+
 def test_an_image_without_sleep_idles_after_its_command(tmp_path, monkeypatch, capfd):
     # review lio#2768: `while :; do sleep 86400; done` spun on one CPU core and logged `sleep: not found` for ever
     bin_dir = tmp_path / "bin"
@@ -131,6 +177,34 @@ def test_docker_stop_term_ends_the_command_and_the_wrapper_promptly(tmp_path):
     assert proc.wait(timeout=5) == 0
     assert marker.exists()
     assert not code_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "runtime", "status", "exit_code", "cause"),
+    [
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "sysbox-runc", "exited", 0, "signaled"),
+        (["/start.sh"], "sysbox-runc", "exited", 143, "signaled"),
+        (["/start.sh"], "sysbox-runc", "exited", 0, "exited"),
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "sysbox-runc", "created", 0, "exited"),  # never started: no stop
+        # wrapped before this change too: the same snapshot as before it
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "runc", "exited", 0, "exited"),
+        (shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT), "runc", "removing", 0, "removed"),
+    ],
+    ids=["stop_wrapped", "stop_unwrapped", "own_exit", "never_started", "runc_stop", "runc_removing"],
+)
+@pytest.mark.asyncio
+async def test_a_stop_has_the_same_cause_as_before_sysbox_pods_were_wrapped(
+    entrypoint, runtime, status, exit_code, cause
+):
+    # review lio#3081: `docker stop` leaves 0 on a wrapped pod (test above), a Sysbox pod left 143 until now
+    api_client = Mock()
+    api_client.inspect_container.return_value = {
+        "Config": {"Entrypoint": entrypoint},
+        "HostConfig": {"Runtime": runtime},
+        "State": {"Status": status, "Running": False, "ExitCode": exit_code},
+    }
+    state = await RentalDockerSdkClient(api_client).inspect_container_state(container_name="pod")
+    assert container_gone_cause(state) == cause
 
 
 def test_term_after_the_command_ended_exits_promptly(tmp_path):
@@ -323,6 +397,31 @@ async def test_the_shell_probe_runs_sh_from_the_image_path_and_removes_its_conta
     api_client.remove_container.assert_called_once_with("probe", force=True, v=True)  # anonymous volumes too
 
 
+@pytest.mark.parametrize(("status", "answer"), [(0, True), (127, False)])
+@pytest.mark.asyncio
+async def test_only_the_first_create_of_an_image_waits_for_the_shell_probe(status, answer):
+    # review lio#3081: remembered by image digest, for every host and tag
+    def host(init_commit="de40ad0", exit_code=status):
+        api_client = Mock()
+        api_client.inspect_image.return_value = {"Id": f"sha256:remembered-{status}"}
+        api_client.info.return_value = {"InitCommit": {"ID": init_commit}}
+        api_client.containers.return_value = []
+        api_client.create_container.return_value = {"Id": "probe"}
+        api_client.wait.return_value = {"StatusCode": exit_code}
+        return api_client
+
+    # an end that can be the host's (killed) is not remembered
+    assert await RentalDockerSdkClient(host(exit_code=137)).image_runs_shell(image="img:tag") is False
+    first, second = host(), host()
+    assert await RentalDockerSdkClient(first).image_runs_shell(image="img:tag") is answer
+    first.create_container.assert_called_once()
+    assert await RentalDockerSdkClient(second).image_runs_shell(image="img:other") is answer
+    second.create_container.assert_not_called()
+    no_init = host(init_commit="N/A")  # the wrapped pod would fail on this host, whatever the image has
+    no_init.start.side_effect = RuntimeError("docker-init not found")
+    assert await RentalDockerSdkClient(no_init).image_runs_shell(image="img:tag") is False
+
+
 class NotFound(Exception):
     pass
 
@@ -339,7 +438,7 @@ async def test_a_vanished_shell_probe_reads_no_and_the_probe_starts_labelled_wit
     # init as the wrapped pod runs (init=bool(start_argv)), so a host with no docker-init answers no, not a failed pod;
     # no auto-remove, so a fast exit's code is still there to read
     api_client.create_host_config.assert_called_once_with(
-        network_mode="none", init=True, mem_limit="256m", pids_limit=64
+        network_mode="none", init=True, mem_limit="256m", pids_limit=64, runtime=None
     )
     assert api_client.create_container.call_args.kwargs["labels"] == {IMAGE_SHELL_PROBE_LABEL: "1"}
 
@@ -353,8 +452,9 @@ async def test_the_shell_probe_runs_the_renters_sh_with_bounded_memory_and_pids(
     api_client.containers.return_value = []
     api_client.create_container.return_value = {"Id": "probe"}
     api_client.wait.return_value = {"StatusCode": 0}
-    await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag")
+    await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag", runtime="sysbox-runc")
     host_config = api_client.create_host_config.call_args.kwargs
+    assert host_config["runtime"] == "sysbox-runc"  # the isolation its pod gets
     assert host_config["mem_limit"] == "256m"
     assert host_config["pids_limit"] == 64
 
@@ -498,9 +598,18 @@ async def test_a_pod_with_an_environment_name_sh_cannot_hold_is_not_wrapped():
     api_client.create_container.assert_not_called()
 
 
-@pytest.mark.parametrize("spec_kwargs", [{"is_sysbox": True}, {"workload_kind": WorkloadKind.FILLER}])
-def test_sysbox_and_filler_pods_keep_their_own_command(spec_kwargs):
-    spec = _run_spec(startup_commands="python train.py", **spec_kwargs)
+def test_a_sysbox_pod_is_wrapped_too():
+    spec = _run_spec(startup_commands="python train.py", is_sysbox=True)
+    assert (spec.entrypoint, spec.command, spec.init, spec.runtime) == (
+        START_COMMAND_WRAPPER_ENTRYPOINT,
+        ("/start.sh", "python", "train.py"),
+        True,
+        "sysbox-runc",
+    )
+
+
+def test_a_filler_keeps_its_own_command():
+    spec = _run_spec(startup_commands="python train.py", workload_kind=WorkloadKind.FILLER)
     assert (spec.entrypoint, spec.command, spec.init) == (None, ("python", "train.py"), False)
     assert "init" not in _build_host_config_kwargs(spec)
 

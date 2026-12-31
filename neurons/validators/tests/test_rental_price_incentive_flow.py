@@ -888,7 +888,7 @@ def test_pcc_2528_split_node_falls_back_when_8_bucket_over_cap(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_rate", ["get_tao_price", "get_miner_pool_ratio"])
+@pytest.mark.parametrize("missing_rate", ["get_tao_price", "get_alpha_rate", "get_miner_pool_ratio"])
 async def test_a_cycle_with_a_missing_rate_keeps_the_previous_weights(
     missing_rate,
     validator_with_rental_price,
@@ -924,7 +924,7 @@ async def test_a_cycle_with_a_missing_rate_keeps_the_previous_weights(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_rate", ["get_tao_price", "get_miner_pool_ratio"])
+@pytest.mark.parametrize("missing_rate", ["get_tao_price", "get_alpha_rate", "get_miner_pool_ratio"])
 async def test_a_cycle_with_a_missing_rate_still_sends_the_reports_kept_from_earlier_cycles(
     missing_rate,
     validator_with_rental_price,

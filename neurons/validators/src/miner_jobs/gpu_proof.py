@@ -3,17 +3,24 @@
 Standard library only. It reads one JSON request per line and answers with one JSON line, followed by `size` raw bytes
 when the answer has a payload. For each piece of work it first sends only `root`, the SHA-256 of a list that fixes the
 whole result (a digest per matrix row, a digest per read of the memory). The validator picks what it checks after that, and
-the list and the picked rows or reads go out on its next request. The process ends when stdin closes.
+the list and the picked rows or reads go out on its next request. The process ends when stdin closes, also in the middle
+of a piece of work: that is how the validator gives the card back when a rental starts.
 """
 
 import hashlib
 import json
+import os
+import queue
+import signal
 import sys
+import threading
 from ctypes import CDLL, POINTER, byref, c_char_p, c_double, c_int, c_ulonglong, c_void_p, create_string_buffer
 
 LIBRARY = "/usr/lib/libdmcompverify.so"
 # of the card's free memory; the rest is for the read's own buffers
 VRAM_FRACTION = 0.9
+# a little more than the validator gives a card; a lost connection may never close stdin
+MAX_SECONDS = 100
 
 
 def reply(payload=b"", **answer):
@@ -83,9 +90,18 @@ class Card:
         reply(ok=True)
 
 
-def main():
-    card = None
+def listen(requests):
     for line in iter(sys.stdin.readline, ""):
+        requests.put(line)
+    os._exit(0)  # the main thread can be inside a CUDA call
+
+
+def main():
+    signal.alarm(MAX_SECONDS)  # the default action ends the process, whatever it is doing
+    card, requests = None, queue.Queue()
+    threading.Thread(target=listen, args=(requests,), daemon=True).start()
+    while True:
+        line = requests.get()
         try:
             request = json.loads(line)
             card = card or Card()

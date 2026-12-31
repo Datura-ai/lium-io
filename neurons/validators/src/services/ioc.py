@@ -12,7 +12,6 @@ from services.executor_connectivity.external_probe import external_port_probe
 from services.executor_connectivity.port_verifiers import BatchVerifier, FallbackVerifier, SemiBatchVerifier
 from services.executor_connectivity.orchestrator import ConnectivityOrchestrator
 from services.executor_connectivity_service import ExecutorConnectivityService
-from services.file_encrypt_service import FileEncryptService
 from services.matrix_validation_service import ValidationService
 from services.container_service import ContainerService
 from services.miner_service import MinerService
@@ -35,9 +34,6 @@ async def initiate_services():
 
     ioc["SSHService"] = SSHService()
     ioc["RedisService"] = RedisService()
-    ioc["FileEncryptService"] = FileEncryptService(
-        ssh_service=ioc["SSHService"],
-    )
     ioc["ValidationService"] = ValidationService()
     ioc["VerifyXValidationService"] = VerifyXValidationService()
     ioc["AttestationService"] = AttestationService(redis_service=ioc["RedisService"])

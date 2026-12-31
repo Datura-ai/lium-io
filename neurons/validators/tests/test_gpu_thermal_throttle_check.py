@@ -8,7 +8,6 @@ reasons. The check is non-fatal and observe-only: a warning event, the score unc
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,7 +16,6 @@ import json
 import pytest
 from neurons.validators.tests.helpers import (
     FakeRedis,
-    build_scrape_namespace,
     build_services,
     build_state,
 )
@@ -29,7 +27,6 @@ from services.task.checks.rented_gpu_drop import RentedGpuDropCheck
 from services.task.messages import GpuThermalThrottleMessages as Msg
 from services.task.pipeline_factory import PipelineFactory
 
-SRC = Path(__file__).resolve().parents[1] / "src"
 
 SW_THERMAL = 0x20
 HW_THERMAL = 0x40
@@ -493,48 +490,6 @@ def test_the_check_runs_right_after_the_rented_gpu_drop_check(build):
     ids = [check.check_id for check in build()]
 
     assert ids.index(GpuThermalThrottleCheck.check_id) == ids.index(RentedGpuDropCheck.check_id) + 3
-
-
-# --------------------------------------------------------------------------------------------------
-# scrape: the clocks-event reasons fall back to the pre-535 name
-# --------------------------------------------------------------------------------------------------
-class _FakeNvmlError(Exception):
-    pass
-
-
-def test_clocks_event_reasons_fall_back_to_the_throttle_reasons_call():
-    calls: list[str] = []
-
-    def fake_pointer(name):
-        calls.append(name)
-        if name == "nvmlDeviceGetCurrentClocksEventReasons":
-            raise _FakeNvmlError(name)
-
-        def fn(handle, reasons_ref):
-            reasons_ref._obj.value = SW_THERMAL
-            return 0
-
-        return fn
-
-    import ctypes
-
-    scrape = build_scrape_namespace(
-        SRC / "miner_jobs" / "machine_scrape.py",
-        {"nvmlDeviceGetClocksEventReasons"},
-        {
-            "c_ulonglong": ctypes.c_ulonglong,
-            "byref": ctypes.byref,
-            "NVMLError": _FakeNvmlError,
-            "_nvmlGetFunctionPointer": fake_pointer,
-            "_nvmlCheckReturn": lambda ret: None,
-        },
-    )
-
-    assert scrape["nvmlDeviceGetClocksEventReasons"](object()) == SW_THERMAL
-    assert calls == [
-        "nvmlDeviceGetCurrentClocksEventReasons",
-        "nvmlDeviceGetCurrentClocksThrottleReasons",
-    ]
 
 
 @pytest.mark.asyncio

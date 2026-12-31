@@ -6,12 +6,16 @@ import asyncio
 import hashlib
 import json
 import struct
+import subprocess
+import sys
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from services.redis_service import create_started_at_key
 from services.task.checks import gpu_proof as module
 from services.task.checks.gpu_proof import GpuProofCheck
 
@@ -57,9 +61,22 @@ class FakeNode:
 
     def __init__(self, cheat: str | None = None):
         self.cheat, self.ops, self.closed, self.out = cheat, [], False, asyncio.StreamReader()
-        self.stdin, self.stdout = SimpleNamespace(write=self.write), self.out
+        self.ended, self.killed = asyncio.Event(), False
+        self.stdin, self.stdout = SimpleNamespace(write=self.write, write_eof=self.write_eof), self.out
+
+    def write_eof(self):
+        if self.cheat != "does not end":
+            self.ended.set()
+
+    async def wait_closed(self):
+        await self.ended.wait()
+
+    def kill(self):
+        self.killed = True
 
     def close(self):
+        # a process still at work is not left behind
+        assert self.ended.is_set() or self.killed
         self.closed = True
 
     def answer(self, payload=b"", **fields):
@@ -75,6 +92,10 @@ class FakeNode:
         self.ops.append(op)
         if self.cheat == "old library":
             self.answer(ok=False, error="library")
+        elif self.cheat == "huge time" and op == "work":
+            self.answer(root="", card_ms=10**400)
+        elif self.cheat == "nested answer":
+            self.out.feed_data(b"[" * 50_000 + b"\n")
         elif self.cheat != f"silent {op}":
             getattr(self, op)(**request)
 
@@ -121,7 +142,7 @@ class FakeNode:
         self.answer(self.list + b"".join(self.passes[i] for i in picks))
 
 
-async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting=(False,), first_pass=False, cards=2, open_seconds=0.2, poll=None):
+async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting=(False,), first_pass=False, cards=2, open_seconds=0.2, poll=None, created=(None,)):
     """The check's result, its GPU_PROOF_SHADOW fields (None: nothing logged) and the fake cards."""
     nodes: list[FakeNode] = []
 
@@ -130,9 +151,16 @@ async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting
         nodes.append(FakeNode(cheat))
         return nodes[-1]
 
-    renting = list(renting)
+    renting, created = list(renting), list(created)
+    created_key = create_started_at_key("miner-hotkey", EXECUTOR.uuid)
+
+    async def get(key):
+        if key != created_key:
+            return stamp
+        return created.pop(0) if len(created) > 1 else created[0]
+
     services = build_services()
-    services.redis.get = AsyncMock(return_value=stamp)
+    services.redis.get = get
     services.redis.set = AsyncMock()
     services.redis.renting_in_progress = AsyncMock(side_effect=poll or (lambda *_: renting.pop(0) if len(renting) > 1 else renting[0]))
     services.backend.get_rented_executors_now = AsyncMock(return_value=fresh)
@@ -180,6 +208,8 @@ async def test_an_honest_node_opens_everything():
         ("silent sums", "sums: late"),
         ("absurd blocks", "fill: wrong block count"),
         ("old library", "hello: library"),
+        ("huge time", "OverflowError"),
+        ("nested answer", "RecursionError"),
     ],
 )
 async def test_a_card_that_does_not_do_the_work_is_logged(cheat, outcome):
@@ -201,6 +231,10 @@ async def test_beside_a_filler_the_memory_is_not_filled():
         {"fresh": RENTED},
         {"fresh": None},
         {"renting": [True]},
+        {"renting": [False, True]},
+        # acknowledged already: the pending mark is gone and the snapshot does not have the pod yet
+        {"created": ["1"]},
+        {"created": [None, "1"]},
         {"stamp": str(9e12)},
         {"stamp": None},
         {"cards": 0},
@@ -211,10 +245,28 @@ async def test_nothing_runs_on_the_node(why_not):
     assert logged is None and not nodes
 
 
-async def test_it_stops_when_a_rental_starts():
-    result, logged, nodes, _ = await run("silent work", renting=[False, False, True])
+@pytest.mark.parametrize("started", [{"renting": [False, False, False, True]}, {"created": [None, None, None, "1"]}])
+async def test_it_stops_when_a_rental_starts(started):
+    result, logged, nodes, _ = await run("silent work", **started)
     assert logged is None and nodes and all(node.closed for node in nodes)
     assert result.event.what_we_saw["reason"] == "stopped: a rental started"
+
+
+async def test_it_stops_when_the_rental_state_does_not_answer():
+    asked = 0
+
+    async def poll(*_):
+        nonlocal asked
+        asked += 1
+        if asked > 3:
+            await asyncio.sleep(60)
+        return False
+
+    with patch.object(module, "RENT_ANSWER_SECONDS", 0.05):
+        async with asyncio.timeout(5):
+            result, logged, nodes, _ = await run("silent work", poll=poll)
+    assert logged is None and nodes and all(node.closed for node in nodes)
+    assert result.event.what_we_saw["reason"] == "stopped: rental state unknown"
 
 
 async def test_it_ends_when_redis_loses_a_cancel():
@@ -233,3 +285,44 @@ async def test_it_ends_when_redis_loses_a_cancel():
 async def test_a_new_node_is_due_on_its_next_run():
     _, _, _, stamped = await run(stamp=None, first_pass=True)
     assert float(stamped.await_args.args[1]) == 0
+
+
+async def test_a_process_that_does_not_end_is_killed():
+    with patch.object(module, "END_SECONDS", 0.05):
+        _, _, nodes, _ = await run("does not end")
+    assert all(node.killed and node.closed for node in nodes)
+
+
+async def test_a_failed_card_does_not_leave_the_others_running():
+    ended = []
+
+    async def prove_card(ssh, card, *, scan):
+        if card == "GPU-0":
+            raise ValueError
+        try:
+            await asyncio.sleep(60)
+        finally:
+            ended.append(card)
+
+    with patch.object(module, "prove_card", prove_card):
+        result, logged, _, _ = await run(cards=3)
+    assert logged is None and result.event.what_we_saw["reason"] == "failed to run"
+    assert sorted(ended) == ["GPU-1", "GPU-2"]
+
+
+@pytest.mark.parametrize("ends", ["stdin closed", "time limit"])
+async def test_the_node_process_ends_inside_a_library_call(ends):
+    # a C call that lasts a minute stands for the CUDA call
+    busy = "class Card:\n    def hello(self):\n        reply(ok=True)\n        CDLL(None).sleep(60)\n\n\nmain()"
+    source = module.NODE_SOURCE.removesuffix("main()\n") + busy
+    if ends == "time limit":
+        source = source.replace("MAX_SECONDS = 100", "MAX_SECONDS = 1")
+    with subprocess.Popen([sys.executable, "-I", "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        process.stdin.write(b'{"op": "hello"}\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline())["ok"]
+        started = time.monotonic()
+        if ends == "stdin closed":
+            process.stdin.close()
+        process.wait(timeout=10)
+    assert time.monotonic() - started < 5

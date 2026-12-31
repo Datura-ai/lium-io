@@ -30,7 +30,7 @@ from services.task.availability import (
     ReachTarget,
     silence_availability_errors_on_our_own_outage,
 )
-from tests.test_express_lane import _cycle_inputs, _executor_info, _job_result
+from tests.test_express_lane import _executor_info, _job_result
 
 MINER_HOTKEY = "5MinerHotkeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 OTHER_MINER_HOTKEY = "5OtherMinerHotkeyBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
@@ -217,11 +217,7 @@ def test_not_listed_rows_are_not_silenced_and_do_not_pad_the_checked_count():
 
 
 @pytest.fixture
-def rest_service(mocker, monkeypatch, tmp_path):
-    import services.file_encrypt_service as file_encrypt_service
-
-    # the cycle inputs name a job-files directory that must exist; keep it under pytest's tmp_path
-    monkeypatch.setattr(file_encrypt_service, "JOB_FILES_ROOT", tmp_path)
+def rest_service(mocker, monkeypatch):
     my_key = Mock(ss58_address="validator-hotkey")
     my_key.sign.return_value = b"\x01\x02\x03"
     mocker.patch(
@@ -260,7 +256,6 @@ def rest_service(mocker, monkeypatch, tmp_path):
 async def request(service: MinerService, rented_data: RentedExecutorsResponse):
     return await service.request_job_to_miner(
         payload=make_payload(),
-        encrypted_files=_cycle_inputs().encrypted_files,
         rented_data=rented_data,
         default_docker_image_digests={},
     )

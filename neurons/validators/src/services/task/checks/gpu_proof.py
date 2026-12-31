@@ -20,6 +20,7 @@ import asyncssh
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services import executor_payload
+from services.redis_service import create_started_at_key
 
 from ..messages import GpuProofMessages as Msg
 from ..messages import render_message
@@ -50,10 +51,14 @@ BLOCKS = 8
 READ_PASSES = 16
 PASSES_CHECKED = 2
 # more than any card's memory; the node reports the count
-MAX_BLOCKS = 1 << 20
+MAX_BLOCKS = 1 << 19
 
 STEP_SECONDS = 60
 CARD_SECONDS = 90
+# how long a card's process may take to end once its stdin is closed
+END_SECONDS = 5
+# how long the test runs on without knowing whether a rental has started
+RENT_ANSWER_SECONDS = 2
 # one SSH channel per card; OpenSSH allows 10 per connection
 MAX_CONCURRENT_CARDS = 8
 # what the rental probe, scoring and the rest of the run still need after this check
@@ -105,13 +110,16 @@ class GpuProofCheck:
         waves = math.ceil(len(cards) / MAX_CONCURRENT_CARDS)
         if task_seconds_left(ctx) < _RESERVE_SECONDS + waves * CARD_SECONDS:
             return "no time left"
+        # before the snapshot too: a create that ends while it is read is in neither the snapshot nor the pending marks
+        if await _rent_in_progress(ctx):
+            return "rent in progress"
         fresh = await ctx.services.backend.get_rented_executors_now()
         if fresh is None:
             return "rented state unknown"
         rented = fresh.executors.get(uuid)
         if rented is not None and rented.pods:
             return "rented"
-        if await redis.renting_in_progress(ctx.miner_hotkey, uuid):
+        if await _rent_in_progress(ctx):
             return "rent in progress"
         filler = _has_filler(ctx.state.rented_data, ctx) or _has_filler(fresh, ctx)
 
@@ -122,17 +130,24 @@ class GpuProofCheck:
             async with gate:
                 return await prove_card(ctx.ssh, card, scan=not filler)
 
-        work = asyncio.ensure_future(asyncio.gather(*(one(card) for card in cards)))
+        tasks = [asyncio.ensure_future(one(card)) for card in cards]
+        work = asyncio.gather(*tasks)
         try:
-            # Redis is asked here, not in a task of its own: its client can lose a cancel, and the check would hang
             while not work.done():
-                if await redis.renting_in_progress(ctx.miner_hotkey, uuid):
+                asked = asyncio.ensure_future(_rent_in_progress(ctx))
+                await asyncio.wait({asked}, timeout=RENT_ANSWER_SECONDS)
+                if not asked.done():
+                    asked.cancel()  # not awaited: the Redis client can lose a cancel, and the check would hang
+                    return "stopped: rental state unknown"
+                if asked.result():
                     return "stopped: a rental started"
                 await asyncio.wait({work}, timeout=1)
             proofs = work.result()
         finally:
-            work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
+            # each card by itself: cancelling a gather that has failed leaves its other tasks running
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(work, *tasks, return_exceptions=True)
 
         loop = asyncio.get_running_loop()
         results = [await loop.run_in_executor(_CHECK_POOL, judge, load_library(), proof) for proof in proofs]
@@ -152,6 +167,16 @@ class GpuProofCheck:
             )
         )
         return "measured"
+
+
+async def _rent_in_progress(ctx: Context) -> bool:
+    """A create that runs, or a renter's create of the last minutes: its stamp outlives the pending mark, which is gone
+    once the create is acknowledged, maybe before the rental data has the pod."""
+    redis, uuid = ctx.services.redis, ctx.executor.uuid
+    return (
+        await redis.renting_in_progress(ctx.miner_hotkey, uuid)
+        or await redis.get(create_started_at_key(ctx.miner_hotkey, uuid)) is not None
+    )
 
 
 @dataclass
@@ -230,12 +255,26 @@ async def prove_card(ssh: asyncssh.SSHClientConnection, card: str, *, scan: bool
             await _exchange(_Session(process), proof, scan)
     except _NodeError as exc:
         proof.error = str(exc)
-    except (TimeoutError, asyncssh.Error, OSError) as exc:
+    except Exception as exc:  # noqa: BLE001 - whatever a node answers is the outcome of this card only
         proof.error = type(exc).__name__
     finally:
         if process is not None:
-            process.close()
+            await _end(process)
     return proof
+
+
+async def _end(process: asyncssh.SSHClientProcess) -> None:
+    """Closing stdin ends the process on the node, and with it the memory it holds; wait until it has ended."""
+    try:
+        process.stdin.write_eof()
+        async with asyncio.timeout(END_SECONDS):
+            await process.wait_closed()
+    except TimeoutError:
+        process.kill()
+    except (asyncssh.Error, OSError):
+        pass  # the connection is gone; the process has its own time limit
+    finally:
+        process.close()
 
 
 async def _exchange(node: _Session, proof: CardProof, scan: bool) -> None:

@@ -14,6 +14,7 @@ class InvalidationReason(StrEnum):
     NODE_REBOOTED = "invalidated_node_rebooted"
     SYSBOX_DOWN = "invalidated_sysbox_down"
     NO_SAVED_DOWNLOAD_SPEED = "invalidated_no_saved_download_speed"
+    RENTED_NETWORK_FAILED = "invalidated_rented_network_failed"
     RULE_FAILED = "invalidated_rule_failed"
 
 
@@ -29,6 +30,8 @@ class NodeState:
     gpus_changed_at: float
     ports_changed_at: float
     rebooted_at: float
+    # when RentedThroughputCheck last failed the network side, 0 once it passes; a state saved before the field has none
+    rented_network_failed_at: float = 0.0
 
 
 def updated_node_state(
@@ -42,6 +45,7 @@ def updated_node_state(
         gpus_changed_at=last_seen.gpus_changed_at if last_seen and last_seen.gpu_uuids == gpu_uuids else now,
         ports_changed_at=last_seen.ports_changed_at if last_seen and last_seen.port_setup == port_setup else now,
         rebooted_at=last_seen.rebooted_at if last_seen and last_seen.boot_id == boot_id else now,
+        rented_network_failed_at=last_seen.rented_network_failed_at if last_seen else 0.0,
     )
 
 
@@ -61,6 +65,7 @@ class InvalidateRule:
     gpus_changed: bool = False
     ports_changed: bool = False
     rebooted: bool = False
+    rented_network_failed: bool = False
     # conditions of one check that are not a change of the node
     extra_rules: tuple[ExtraRule, ...] = ()
 
@@ -75,6 +80,8 @@ def invalidation_reason(
         return InvalidationReason.PORTS_CHANGED
     if rule.rebooted and measured_at < node.rebooted_at:
         return InvalidationReason.NODE_REBOOTED
+    if rule.rented_network_failed and measured_at < node.rented_network_failed_at:
+        return InvalidationReason.RENTED_NETWORK_FAILED
     for extra_rule in rule.extra_rules:
         if reason := extra_rule(facts):
             return reason
@@ -93,3 +100,6 @@ def no_saved_download_speed(facts: CycleFacts) -> InvalidationReason | None:
 PORT_CONNECTIVITY_RULE = InvalidateRule(gpus_changed=True, ports_changed=True, extra_rules=(sysbox_is_down,))
 VERIFYX_RULE = InvalidateRule(gpus_changed=True, extra_rules=(no_saved_download_speed,))
 CAPABILITY_RULE = InvalidateRule(gpus_changed=True, rebooted=True)
+CONTAINER_DOWNLOAD_SPEED_RULE = InvalidateRule(rented_network_failed=True)
+# only the interval ends a clean pull
+REGISTRY_PULL_RULE = InvalidateRule()

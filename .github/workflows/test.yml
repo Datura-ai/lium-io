@@ -38,6 +38,12 @@ concurrency:
   group: tests-${{ github.event.pull_request.number || github.sha }}${{ github.event_name == 'pull_request_review' && (github.event.review.state != 'approved' || !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.review.author_association)) && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}
 
+# A stalled `git fetch` in actions/checkout has no limit of its own: one took 8 minutes and used up the job's time. Under
+# 1,000 bytes a second for 30 seconds git gives up, and checkout tries again (three attempts).
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 30
+
 jobs:
   route:
     # a comment, request-changes or outside review starts a run too; it skips every job (no minutes).

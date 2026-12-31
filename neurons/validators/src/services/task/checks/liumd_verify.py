@@ -414,6 +414,8 @@ class LiumdVerifyCheck:
         try:
             return await self._call(ctx, budget, matmul, verifyx)
         except _NothingToSend as exc:
+            if exc.reason == "pull_not_ended":  # liumd never ran: the SSH checks take their turn
+                return self._fallback(ctx, "call", exc.reason, exc.detail)
             return self._miss(ctx, exc.reason, exc.detail)
 
     async def _call(
