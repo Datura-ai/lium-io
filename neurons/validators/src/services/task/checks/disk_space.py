@@ -49,6 +49,18 @@ def kept_volume_kb(ctx: Context) -> float:
     return sum(size for size in sizes if math.isfinite(size) and size > 0)
 
 
+def kept_volume_note(ctx: Context) -> str:
+    """First words of a disk failure on a node that holds a stopped renter's files, else "": an owner told only to
+    free space deletes them."""
+    kept_kb = kept_volume_kb(ctx)
+    if not kept_kb:
+        return ""
+    return (
+        f"Do not delete the Docker volumes named volume_*: {kept_kb / KB_PER_GB:.0f} GB on this node are the files of "
+        "a renter whose pod is stopped and may start again. Lium removes them when the time they are kept for ends. "
+    )
+
+
 def split_disk(ctx: Context, pods: list, free_kb: float) -> dict[str, Any] | None:
     """Disk verdict for the free splits of a partly rented split node, or None when it does not apply.
 
@@ -181,6 +193,10 @@ class DiskSpaceCheck:
             state = replace(ctx.state, specs={**ctx.state.specs, "split_disk": per_split})
             return CheckResult(passed=True, event=event, updates={"state": state})
         event = render_message(
-            template, ctx=ctx, check_id=self.check_id, what=what, remediation=measured + template.remediation
+            template,
+            ctx=ctx,
+            check_id=self.check_id,
+            what=what,
+            remediation=measured + kept_volume_note(ctx) + template.remediation,
         )
         return CheckResult(passed=False, event=event)

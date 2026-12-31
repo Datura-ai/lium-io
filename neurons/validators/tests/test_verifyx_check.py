@@ -1306,3 +1306,28 @@ async def test_a_kept_volume_claim_never_lowers_the_storage_floor(context_factor
 
     overrides = verifyx_service.called_with.get("challenge_config_overrides") or {}
     assert "storage_min_available_gb" not in overrides
+
+
+@pytest.mark.parametrize(
+    "error, kept_ids, warned",
+    [
+        ("Insufficient storage: 58 GB available, 100 GB required", [_KEPT_POD], True),
+        ("Insufficient storage: 58 GB available, 100 GB required", [], False),
+        ("Insufficient memory", [_KEPT_POD], False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_storage_failure_tells_the_owner_to_leave_a_stopped_renters_files(
+    context_factory, error, kept_ids, warned
+):
+    ctx = context_factory(
+        services=build_services(verifyx=_VerifyXServiceReturning(MockVerifyXResponse(error=error, diagnostics=None))),
+        config=build_context_config(),
+        state=_kept_volume_state({f"volume_{_KEPT_POD}": 500 * _KB_PER_GB}, kept_ids),
+    )
+
+    result = await VerifyXCheck().run(ctx)
+
+    assert result.passed is False
+    assert ("Do not delete the Docker volumes" in result.event.remediation) is warned
+    assert result.event.remediation.endswith(Msg.VERIFY_FAILED.remediation)
