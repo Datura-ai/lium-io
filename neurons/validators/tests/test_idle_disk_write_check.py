@@ -308,6 +308,28 @@ async def test_a_write_cut_by_the_task_end_is_retried_within_the_hour_not_the_da
     assert writes(runner) == 1
 
 
+async def test_a_slow_disk_is_read_again_after_an_hour_until_it_passes():
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock)
+        for minutes, mb_per_s, count in [(0, 13, 1), (59, 13, 1), (1, 13, 2), (60, 400, 3), (60, 400, 3), (1380, 400, 4)]:
+            clock.now += minutes * 60
+            runner.answers = [IDLE, write(mb_per_s)]
+            await IdleDiskWriteCheck().run(ctx)
+            assert writes(runner) == count
+
+
+@pytest.mark.parametrize("nothing", ["", "lium_disk bytes=0 start=0.00 end=150.00 rc=124\n"])
+async def test_a_write_that_measured_nothing_is_retried_every_hour_until_a_reading_passes(nothing):
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock, IDLE, write(13))
+        await IdleDiskWriteCheck().run(ctx)
+        for hour in range(1, 75):  # past the three days a reading is kept
+            clock.now += 3600
+            runner.answers = [IDLE, nothing]
+            await IdleDiskWriteCheck().run(ctx)
+            assert writes(runner) == hour + 1
+
+
 GIB = 1024**3
 NO_RENTS = RentedExecutorsResponse(executors={})
 # the 256 MiB write reads ~3 GB/s, the drive then holds ~90 MB/s once its cache is full

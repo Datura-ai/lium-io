@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 import requests
 import urllib3
@@ -403,6 +403,13 @@ def require_rental_docker_ssh_host_key(executor_info: ExecutorSSHInfo) -> str:
     if not reports_registered_host_key(executor_info):
         raise RentalDockerConnectionError("Executor ssh_host_key is not the host key registered for its hostname")
     return host_key
+
+
+class ContainerImage(NamedTuple):
+    """The image a container was created from: its ID and the name it was asked by (`repo:tag` or `repo@sha256:…`)."""
+
+    image_id: str
+    image_name: str
 
 
 @dataclass(slots=True)
@@ -1147,13 +1154,18 @@ class RentalDockerSdkClient:
 
     async def container_image_id(self, *, container: str) -> str:
         """The image ID (`sha256:…`) the container was created from; a later tag move does not change it."""
+        return (await self.container_image(container=container)).image_id
+
+    async def container_image(self, *, container: str) -> ContainerImage:
         try:
             info = await _in_docker_thread(self._api_client.inspect_container, container)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect container failed", exc)
             ) from exc
-        return str(info.get("Image") or "")
+        return ContainerImage(
+            image_id=str(info.get("Image") or ""), image_name=str((info.get("Config") or {}).get("Image") or "")
+        )
 
     async def container_status(self, *, container_name: str) -> str | None:
         """Return the container's ``State.Status`` (``running``, ``exited``, ``removing``, …), or
@@ -1347,7 +1359,8 @@ class RentalDockerSdkClient:
             image = await _in_docker_thread(self._api_client.inspect_image, image_id)
         except Exception as exc:
             raise RentalDockerOperationError(_wrap_error_message("Docker SDK inspect image failed", exc)) from exc
-        if image.get("RepoTags"):
+        # Docker's containerd image store lists an image pulled by digest here too, as name@sha256:…
+        if any("@" not in name for name in image.get("RepoTags") or []):
             return False
         await self._call_api(image_id, operation_label="remove image", api_method=self._api_client.remove_image)
         return True

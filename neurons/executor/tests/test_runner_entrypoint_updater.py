@@ -43,6 +43,8 @@ DOCKER_STUB = textwrap.dedent(
         "inspect --format {{range "*" wt1") printf '%s\\n' com.docker.compose.config-hash=abc \\
             com.docker.compose.oneoff=False com.docker.compose.project=executor \\
             com.docker.compose.service=watchtower org.opencontainers.image.title=watchtower ;;
+        "image ls --filter dangling=true "*) printf '%s\\n' "<none> sha256:a" "daturaai/lium-watchtower sha256:b" "python sha256:c" "daturaai/pytorch sha256:d" ;;
+        "image rm sha256:b") exit 1 ;;
         "pull "*) exit "${STUB_PULL_EXIT:-0}" ;;
         "image inspect --format {{.Os}}/{{.Architecture}} "*) echo "${STUB_IMAGE_PLATFORM-linux/amd64}" ;;
         "version --format {{.Server.Os}}/{{.Server.Arch}}") echo "linux/amd64" ;;
@@ -312,3 +314,12 @@ def test_the_host_keeps_the_running_release_as_latest(tmp_path, staging, tagged)
     assert (tag in calls) is tagged
     if tagged:
         assert calls.index("compose up --pull always --detach --wait --force-recreate") < calls.index(tag)
+
+
+def test_an_image_rented_by_digest_stays_on_the_host(tmp_path):
+    # DAH-8833: it has no tag, so `docker image prune` took it at every runner start and the next pod downloaded it again
+    _, calls = run(tmp_path, EXECUTOR, STUB_UPDATER_IMAGE="daturaai/lium-watchtower:1.2.6")
+
+    assert [c for c in calls if c.startswith("image rm ")] == ["image rm sha256:a", "image rm sha256:b"]
+    assert not [c for c in calls if "prune" in c]
+    assert "compose logs -f" in calls  # an image Docker refuses to remove does not end the runner

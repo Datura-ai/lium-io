@@ -3266,12 +3266,18 @@ async def test_a_clean_kept_leftover_slow_to_remove_never_fails_the_edit(svc, mo
 
 
 @pytest.mark.parametrize(
-    ("pid", "path", "out"),
-    [("0", "/root", "unmounted"), ("self", "/proc", "mounted"), ("self", "/no/such/mount", "unmounted"), ("999999999", "/root", None)],
-    ids=["stopped", "mounted", "unmounted", "unreadable"],
+    ("pid", "path", "host_pids", "out"),
+    [
+        ("0", "/root", True, "unmounted"),
+        ("self", "/proc", True, "mounted"),
+        ("self", "/no/such/mount", True, "unmounted"),
+        ("999999999", "/root", True, "unmounted"),
+        ("999999999", "/root", False, None),
+    ],
+    ids=["stopped", "mounted", "unmounted", "process_gone", "unreadable"],
 )
-def test_the_mount_read_runs_in_a_real_shell(pid, path, out):
-    # a stopped container (Pid 0) has no mount; a Pid without a readable mountinfo is unknown
+def test_the_mount_read_runs_in_a_real_shell(pid, path, host_pids, out):
+    # a container without a process has no mount; one whose process this shell cannot see is unknown
     import os
     import subprocess
 
@@ -3288,6 +3294,7 @@ def test_the_mount_read_runs_in_a_real_shell(pid, path, out):
     swap._run = _record
     asyncio.run(swap._plaintext_mounted("pod_x"))
     command = commands[0].replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", f"echo {os.getpid() if pid == 'self' else pid}")
+    command = command.replace("pgrep -x dockerd", str(host_pids).lower())
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
 
     assert (done.stdout.strip() if done.returncode == 0 else None) == out
@@ -3325,7 +3332,7 @@ def test_the_mount_read_finds_the_encrypted_mount_wherever_the_workspace_resolve
     command = (
         commands[0]
         .replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", "echo 4242")
-        .replace("/proc/$p/mountinfo", f"{tmp_path}/proc/$p/mountinfo")
+        .replace("/proc/$p", f"{tmp_path}/proc/$p")
     )
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
 

@@ -10,6 +10,7 @@ import asyncssh
 import bittensor
 import pytest
 from datura.requests.validator_requests import VerifyXStep
+from services.executor_payload import PULL_NOT_ENDED
 from services.liumd_exec_client import (
     MAX_STDERR_BYTES,
     REFUSAL_ERRORS_BY_EXIT,
@@ -221,11 +222,12 @@ def _unavailable_cases(intent):
         ("transport", FakeConnection(raises=asyncssh.ConnectionLost("gone"))),
         ("unexpected_exit", FakeConnection(FakeProcess(_answer(intent), 1, stderr=b"panicked\n"))),
         ("transport", FakeConnection(FakeProcess(_answer(intent), None, stderr=b"panicked\n"))),
+        ("pull_not_ended", FakeConnection(FakeProcess(b"", PULL_NOT_ENDED))),
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", range(9))
+@pytest.mark.parametrize("case", range(10))
 async def test_anything_but_an_answer_or_refusal_is_unavailable(keypair, intent, case):
     reason, conn = _unavailable_cases(intent)[case]
 

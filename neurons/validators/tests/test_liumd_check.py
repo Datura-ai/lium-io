@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import services.task.checks.liumd_verify as liumd
@@ -138,6 +138,17 @@ async def test_enforce_fails_closed_on_a_refusal(monkeypatch):
     result = await check.run(ctx)
 
     assert result.passed is False
+
+
+@pytest.mark.asyncio
+async def test_enforce_leaves_a_run_that_measured_nothing_to_the_ssh_checks(monkeypatch):
+    """DAH-8833: a deleted pod's pull outlasted the wait before the run, which is not the node's fault."""
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    client = SimpleNamespace(run=AsyncMock(side_effect=LiumdUnavailable("pull_not_ended", "")))
+
+    result = await LiumdVerifyCheck(lambda *_: client, mode="enforce").run(_context(validation=_matmul_validation()))
+
+    assert result.passed is True and result.event.reason_code == "LOCAL_VERIFY_FALLBACK"
 
 
 @pytest.mark.asyncio

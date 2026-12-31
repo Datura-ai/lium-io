@@ -6,6 +6,9 @@ import asyncio
 import hashlib
 import json
 import struct
+import subprocess
+import sys
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -58,9 +61,22 @@ class FakeNode:
 
     def __init__(self, cheat: str | None = None):
         self.cheat, self.ops, self.closed, self.out = cheat, [], False, asyncio.StreamReader()
-        self.stdin, self.stdout = SimpleNamespace(write=self.write), self.out
+        self.ended, self.killed = asyncio.Event(), False
+        self.stdin, self.stdout = SimpleNamespace(write=self.write, write_eof=self.write_eof), self.out
+
+    def write_eof(self):
+        if self.cheat != "does not end":
+            self.ended.set()
+
+    async def wait_closed(self):
+        await self.ended.wait()
+
+    def kill(self):
+        self.killed = True
 
     def close(self):
+        # a process still at work is not left behind
+        assert self.ended.is_set() or self.killed
         self.closed = True
 
     def answer(self, payload=b"", **fields):
@@ -76,6 +92,10 @@ class FakeNode:
         self.ops.append(op)
         if self.cheat == "old library":
             self.answer(ok=False, error="library")
+        elif self.cheat == "huge time" and op == "work":
+            self.answer(root="", card_ms=10**400)
+        elif self.cheat == "nested answer":
+            self.out.feed_data(b"[" * 50_000 + b"\n")
         elif self.cheat != f"silent {op}":
             getattr(self, op)(**request)
 
@@ -188,6 +208,8 @@ async def test_an_honest_node_opens_everything():
         ("silent sums", "sums: late"),
         ("absurd blocks", "fill: wrong block count"),
         ("old library", "hello: library"),
+        ("huge time", "OverflowError"),
+        ("nested answer", "RecursionError"),
     ],
 )
 async def test_a_card_that_does_not_do_the_work_is_logged(cheat, outcome):
@@ -263,3 +285,44 @@ async def test_it_ends_when_redis_loses_a_cancel():
 async def test_a_new_node_is_due_on_its_next_run():
     _, _, _, stamped = await run(stamp=None, first_pass=True)
     assert float(stamped.await_args.args[1]) == 0
+
+
+async def test_a_process_that_does_not_end_is_killed():
+    with patch.object(module, "END_SECONDS", 0.05):
+        _, _, nodes, _ = await run("does not end")
+    assert all(node.killed and node.closed for node in nodes)
+
+
+async def test_a_failed_card_does_not_leave_the_others_running():
+    ended = []
+
+    async def prove_card(ssh, card, *, scan):
+        if card == "GPU-0":
+            raise ValueError
+        try:
+            await asyncio.sleep(60)
+        finally:
+            ended.append(card)
+
+    with patch.object(module, "prove_card", prove_card):
+        result, logged, _, _ = await run(cards=3)
+    assert logged is None and result.event.what_we_saw["reason"] == "failed to run"
+    assert sorted(ended) == ["GPU-1", "GPU-2"]
+
+
+@pytest.mark.parametrize("ends", ["stdin closed", "time limit"])
+async def test_the_node_process_ends_inside_a_library_call(ends):
+    # a C call that lasts a minute stands for the CUDA call
+    busy = "class Card:\n    def hello(self):\n        reply(ok=True)\n        CDLL(None).sleep(60)\n\n\nmain()"
+    source = module.NODE_SOURCE.removesuffix("main()\n") + busy
+    if ends == "time limit":
+        source = source.replace("MAX_SECONDS = 100", "MAX_SECONDS = 1")
+    with subprocess.Popen([sys.executable, "-I", "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        process.stdin.write(b'{"op": "hello"}\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline())["ok"]
+        started = time.monotonic()
+        if ends == "stdin closed":
+            process.stdin.close()
+        process.wait(timeout=10)
+    assert time.monotonic() - started < 5

@@ -1227,10 +1227,11 @@ async def test_tenant_enforcement_hands_recovery_the_backend_plaintext_path(cont
     assert recovery_kwargs["local_volume_path"] == "/workspace"
 
 
+@pytest.mark.parametrize("exited_again", [False, True])
 @pytest.mark.asyncio
-async def test_tenant_enforcement_reports_recovery_to_the_backend(context_factory):
-    # the renter has to learn their pod went down because the provider's host restarted
-    ssh = DummySSHClient(pod_running=False, ssh_keys=["ssh-rsa recovered"])
+async def test_tenant_enforcement_reports_recovery_to_the_backend(context_factory, exited_again):
+    # the renter has to learn their pod went down because the provider's host restarted; not of a pod that is no use yet
+    ssh = (NotEnteredPodSSHClient if exited_again else DummySSHClient)(pod_running=False, ssh_keys=["ssh-rsa recovered"])
     docker = AsyncMock()
 
     async def bring_pod_back_up(**kwargs):
@@ -1244,7 +1245,8 @@ async def test_tenant_enforcement_reports_recovery_to_the_backend(context_factor
     result = await TenantEnforcementCheck().run(ctx)
 
     assert result.passed is True
-    assert backend.host_reboot_recoveries == [("pod-1", ssh.container_finished_at)]
+    assert _pod_states(result)["pod-1"] == ("unknown" if exited_again else "running")
+    assert backend.host_reboot_recoveries == ([] if exited_again else [("pod-1", ssh.container_finished_at)])
 
 
 @pytest.mark.asyncio
@@ -1356,7 +1358,69 @@ async def test_tenant_enforcement_renames_back_a_stranded_parked_container(
         assert result.updates["default_extra"]["recovered_pods"] == ["pod_pod-1"]
         kwargs = docker.recover_parked_pod_container.await_args.kwargs
         assert (kwargs["container_name"], kwargs["local_volume_path"]) == ("pod_pod-1", "/workspace")
+        assert kwargs["start_stopped"] is False  # a stopped pod that takes the name back meanwhile stays stopped
         lock.release.assert_awaited_once()
+
+
+class StoppedPodSSHClient(DummySSHClient):
+    """A pod that exited at 16:59:21 UTC on 3 Aug 2026, on a host whose last boot is `booted_at`."""
+
+    booted_at = "2026-08-03T17:06:00Z"
+    container_error = ""
+
+    async def run(self, command: str):
+        result = await super().run(command)
+        if "/proc/stat" in command:
+            result.stdout = f"{int(datetime.fromisoformat(self.booted_at).timestamp())}\n"
+        elif "docker inspect" in command and "{{.State.Running}}" not in command:
+            result.stdout = json.dumps({**json.loads(result.stdout), "Error": self.container_error})
+        return result
+
+
+@pytest.mark.parametrize(
+    "booted_at, container_error, pod_status, started",
+    [
+        pytest.param("2026-08-03T17:06:00Z", "", "RUNNING", True, id="host_rebooted_since"),
+        pytest.param("2026-08-01T00:00:00Z", "", "RUNNING", False, id="stopped_without_a_reboot"),
+        pytest.param("2026-08-03T17:06:00Z", "unknown device", "RUNNING", False, id="docker_tried_and_failed"),
+        pytest.param("2026-08-03T17:06:00Z", "", "REBOOT_PENDING", False, id="the_backend_is_rebooting_it"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_pod_left_stopped_by_a_host_reboot_is_started(
+    context_factory, booted_at, container_error, pod_status, started
+):
+    # node eee94abf, 21 Dec 2026: back online at 13:46, its renter's pod down until 14:40
+    ssh = StoppedPodSSHClient(pod_running=False, ssh_keys=["ssh-rsa recovered"])
+    ssh.booted_at, ssh.container_error = booted_at, container_error
+    docker = AsyncMock()
+    docker.recover_pod_after_stale_vloopback_mount.return_value = False
+
+    async def start(**kwargs):
+        ssh.pod_running = True
+        return True
+
+    docker.recover_parked_pod_container.side_effect = start
+    redis = Mock(
+        get=AsyncMock(return_value=None),
+        backend_create_inflight=AsyncMock(return_value=False),
+        renting_in_progress=AsyncMock(return_value=False),
+        executor_create_lock=Mock(
+            return_value=Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+        ),
+    )
+    backend = DummyBackendClient(active=True, status=pod_status)
+    ctx = build_recovery_context(context_factory, ssh, docker, backend=backend, redis=redis)
+    ctx.state.rented_data.executors["executor-123"].pods[0].status = pod_status
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is started, result.event
+    if started:
+        assert docker.recover_parked_pod_container.await_args.kwargs["start_stopped"] is True
+        assert backend.host_reboot_recoveries == [("pod-1", ssh.container_finished_at)]
+    else:
+        docker.recover_parked_pod_container.assert_not_awaited()
 
 
 def _parked_recovery_ctx(context_factory, docker):
@@ -1715,6 +1779,71 @@ async def test_tenant_enforcement_defers_only_a_confirmed_stop_of_an_unmounted_p
         assert _pod_states(result)["pod-1"] == "unknown"
 
 
+class NotEnteredPodSSHClient(DummySSHClient):
+    """Docker lists the pod as running, but the runtime could not enter it for the keys read."""
+
+    main_process_exited = True
+    refusal = "OCI runtime exec failed: process_linux.go:119: executing setns process caused: exit status 1"
+
+    async def run(self, command: str):
+        result = await super().run(command)
+        if "authorized_keys" in command:
+            result.exit_status = 126
+            result.stdout = self.refusal
+        elif "/proc/$p/task/" in command:
+            result.exit_status = 0 if self.main_process_exited else 1
+        elif "{{json .State}}" in command and self.pod_running:
+            result.stdout = json.dumps({"Status": "running"})
+        return result
+
+
+@pytest.mark.parametrize(
+    "main_process_exited, unmounted, state",
+    [
+        pytest.param(True, False, "unknown", id="exited"),
+        pytest.param(True, True, "unknown", id="exited_and_docker_cannot_stop_it"),
+        # the refusal's text alone can come from the renter's own `cat`
+        pytest.param(False, False, "running", id="alive"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_pod_whose_main_process_exited_is_never_reported_running(
+    context_factory, main_process_exited, unmounted, state
+):
+    # DAH-9149: Docker went on calling it running for two hours after a host outage
+    ssh = NotEnteredPodSSHClient(pod_running=True)
+    ssh.main_process_exited = main_process_exited
+    docker = AsyncMock()
+    docker.encrypted_volume_mount_missing.return_value = unmounted
+    docker.restore_volume_mount_of_running_container.return_value = False
+    docker.unmounted_stop_outcome.return_value = "failed"
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    ctx = build_recovery_context(context_factory, ssh, docker, redis=_recovery_redis(lock, {}))
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is not unmounted, result.event
+    assert _pod_states(result)["pod-1"] == state
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param("OCI runtime exec failed: exec failed: cannot exec a container that has stopped", id="sysbox"),
+        pytest.param("exec failed: unable to start container process: error executing setns process", id="exit_code_only"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_refused_exec_of_an_exited_main_process_is_read_as_exited_and_as_no_keys(refusal):
+    ssh = NotEnteredPodSSHClient(pod_running=True)
+    ssh.refusal = refusal
+
+    read = await rented_machine_module._check_pod_running_and_read_authorized_keys(ssh, "pod_1")
+
+    assert read.main_process_exited is True
+    assert read.authorized_keys is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("running_under_lock", [True, False])
 async def test_tenant_enforcement_forgets_a_pending_recovery_stop_of_a_running_pod(context_factory, running_under_lock):
@@ -1952,7 +2081,7 @@ async def test_tenant_enforcement_starts_next_cycle_a_pod_it_stopped_while_the_b
         return False
 
     async def start_marked(**kwargs):  # as the real one: starts a marked pod once the path is known
-        if not (kwargs["stopped_by_recovery"] and kwargs["local_volume_path"]):
+        if not (kwargs["start_stopped"] and kwargs["local_volume_path"]):
             return False
         marks.clear()
         ssh.pod_running = True
