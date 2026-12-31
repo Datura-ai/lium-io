@@ -251,6 +251,51 @@ def test_a_listed_copy_that_lost_its_endpoint_takes_no_score_from_the_other_copy
     _assert_untouched(far)
 
 
+def test_a_listed_copy_that_loses_its_gpu_to_a_sibling_takes_no_score_from_the_other_copy():
+    listed = _result(NODE, gpu_uuids=("GPU-1",))
+    sibling = _result("uuid-b", address="192.0.2.4", gpu_uuids=("GPU-1",), is_rented=True)
+    far = _result(NODE, address=FAR)
+
+    _settle({ALICE: [listed, sibling], BOB: [far]}, {NODE: ALICE})
+
+    assert (listed.score, listed.failure_reason_code) == (0, GPU_ALIAS_REASON)
+    _assert_untouched(sibling)
+    _assert_untouched(far)
+
+
+def test_a_listed_copy_that_loses_its_gpu_to_a_sibling_does_not_win_a_shared_endpoint():
+    listed = _result(NODE, gpu_uuids=("GPU-1",))
+    sibling = _result("uuid-b", address="192.0.2.4", gpu_uuids=("GPU-1",), is_rented=True)
+    other = _result(NODE)
+
+    _settle({ALICE: [listed, sibling], BOB: [other]}, {NODE: ALICE})
+
+    assert listed.score == 0
+    _assert_untouched(sibling)
+    _assert_untouched(other)
+
+
+def test_one_endpoint_with_a_rented_and_an_idle_node():
+    rented, idle = _result(NODE, is_rented=True), _result("uuid-b")
+
+    _settle({ALICE: [rented], BOB: [idle]}, {NODE: CHARLIE})
+
+    _assert_untouched(rented)
+    _assert_zeroed(idle, kept_by=ALICE)
+
+
+def test_an_endpoint_goes_to_the_copy_whose_uuid_did_not_score_elsewhere():
+    # BOB sorts first, but its UUID scores under ALICE on another endpoint
+    listed, copy, own = _result(NODE), _result(NODE, address=FAR), _result("uuid-b", address=FAR)
+
+    _settle({ALICE: [listed], BOB: [copy], CHARLIE: [own]}, {NODE: ALICE})
+
+    _assert_untouched(listed)
+    _assert_untouched(own)
+    _assert_zeroed(copy, kept_by=CHARLIE)
+    assert specs_to_publish([copy]) == []
+
+
 def test_a_single_hotkey_is_unaffected():
     own_repeat = [_result("uuid-a"), _result("uuid-b")]
     other = [_result("uuid-x", address="203.0.113.9", gpu_uuids=("GPU-7",))]
