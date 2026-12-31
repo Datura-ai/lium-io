@@ -1403,13 +1403,31 @@ async def test_delete_helpers_call_sdk_volume_apis():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("repo_tags", "expect_removed"), [([], True), (["daturaai/pytorch:latest"], False)])
+@pytest.mark.parametrize(
+    ("repo_tags", "expect_removed"),
+    [
+        ([], True),
+        (["python@sha256:abc"], True),
+        (["daturaai/pytorch:latest"], False),
+        (["python@sha256:abc", "python:3"], False),
+    ],
+)
 async def test_an_image_is_removed_by_id_only_once_no_tag_names_it(repo_tags, expect_removed):
     api_client = FakeApiClient()
     api_client.repo_tags = repo_tags
 
     assert await RentalDockerSdkClient(api_client).remove_image_if_untagged(image_id="sha256:pod") is expect_removed
     assert api_client.removed_images == (["sha256:pod"] if expect_removed else [])
+
+
+@pytest.mark.asyncio
+async def test_container_image_gives_the_id_and_the_name_the_container_was_created_with():
+    api_client = FakeApiClient()
+    api_client.container_states = [{"Image": "sha256:pod", "Config": {"Image": "ghcr.io/org/app@sha256:abc"}}]
+    client = RentalDockerSdkClient(api_client)
+
+    assert await client.container_image(container="pod") == ("sha256:pod", "ghcr.io/org/app@sha256:abc")
+    assert await client.container_image_id(container="pod") == "sha256:pod"
 
 
 @pytest.mark.asyncio

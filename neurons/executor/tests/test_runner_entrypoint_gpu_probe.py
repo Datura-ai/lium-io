@@ -81,7 +81,7 @@ def test_probe_fails_with_driver_mismatch_keeps_running_executor(tmp_path):
 
     assert "run --rm --gpus all --label io.lium.executor-runner.probe=nvidia-runtime --entrypoint true sha256:executorimage" in calls
     assert not recreated(calls)
-    assert not any(c.startswith("image prune") for c in calls)
+    assert not any(c.startswith("image ls --filter dangling=true") for c in calls)
     assert result.returncode != 0
     held = [line for line in result.stdout.splitlines() if line.startswith("Update held")]
     assert len(held) == 1
@@ -148,7 +148,7 @@ def test_previous_image_still_in_use_is_kept_and_the_update_goes_on(tmp_path):
 
     assert "image rm sha256:previous" in calls
     assert "Removed old" not in result.stdout
-    assert "image prune -f" in calls
+    assert any(c.startswith("image ls --filter dangling=true") for c in calls)
 
 
 def test_a_hanging_probe_holds_the_update(tmp_path):
@@ -199,7 +199,7 @@ def test_old_images_are_kept_when_the_running_image_cannot_be_tagged(tmp_path):
     assert "tag sha256:executorimage daturaai/compute-subnet-executor:latest" in calls
     assert not any(c.startswith("image rm") for c in calls)
     assert recreated(calls)
-    assert "image prune -f" in calls
+    assert any(c.startswith("image ls --filter dangling=true") for c in calls)
     assert any(c.startswith("compose logs") for c in calls)
 
 

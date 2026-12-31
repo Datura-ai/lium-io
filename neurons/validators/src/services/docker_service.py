@@ -124,12 +124,14 @@ from services.const import (
     FILLER_CONTAINER_PREFIX,
     GPU_WEDGE_SWEEP_SETTLE_SECONDS,
     MAX_POD_PORT_MAPPINGS,
+    MAX_DISK_UTILIZATION_PERCENT,
     MIN_POD_PORT_COUNT,
     POD_CONTAINER_PREFIX,
     POD_PORTS_PENDING_TTL_SECONDS,
     PREFERRED_POD_PORTS,
 )
 from services.container_cleanup import (
+    FREE_DISK_UNDER_DOCKER_ROOT,
     NO_EXEC_FILLER_IMAGE_REPOSITORIES,
     REMOVE_CACHE_SWEEP_CONTAINER,
     evict_cache_volumes_oldest_first,
@@ -205,6 +207,7 @@ from services.image_flatten import (
     ImageDiskFacts,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
+    containerd_store_refusal,
     flatten_copy_bytes,
     flatten_image_on_host,
     flatten_lease_release_command,
@@ -1151,6 +1154,22 @@ def _parse_remove_and_list_containers(stdout: str) -> RemoveAndListContainersOut
     return RemoveAndListContainersOutput(
         rm_exit_status, parse_container_listing(names) if ps_statuses == ["0"] else None
     )
+
+
+async def _image_disk_is_low(ssh_client: asyncssh.SSHClientConnection) -> bool:
+    """The disk Docker keeps images on has less free than the rental listing asks for, or is fuller than the
+    executor's own image prune allows; images on another disk than Docker's, or a failed read, count as low."""
+    run = partial(ssh_client.run, check=True, timeout=30)
+    try:
+        driver = (await run("/usr/bin/docker info --format '{{.Driver}}'")).stdout.strip()
+        # the containerd store (overlayfs) can keep images outside Docker's root, the only disk read here
+        if driver != "overlay2" and (driver != "overlayfs" or await containerd_store_refusal(ssh_client)):
+            return True
+        df = (await run(FREE_DISK_UNDER_DOCKER_ROOT)).stdout
+        free, used = parse_df_available_bytes(df), int(df.strip().splitlines()[1].split()[2])
+        return free < DPHN_CACHE_LISTING_FLOOR_GB * 1024**3 or used * 100 > MAX_DISK_UTILIZATION_PERCENT * (used + free)
+    except Exception:
+        return True
 
 
 def _docker_root_dir_shell() -> str:
@@ -3665,6 +3684,18 @@ class _InflightCreateRegistry:
 # In-process: a pod's create and delete are driven by the same validator event loop. Move it to
 # Redis if the two ever land in different processes.
 inflight_creates = _InflightCreateRegistry()
+
+# DAH-8833: ends a kept pull ($p) while a speed check runs on the node (VerifyX over SSH or liumd's worker, the container
+# download probe; before its sample each waits for that end, END_KEPT_PULL) or past the limits of `_image_disk_is_low`:
+# the executor container's `/` is on Docker's disk. The pattern matches neither its own shell nor an image's name.
+_WATCH_KEPT_PULL = (
+    "while kill -0 $p && ! pgrep -f 'verifyx_executor.py --see[d]| verifyx-worke[r]|lium_dl_net nam[e]' && "
+    "df -P -B1 / | awk 'NR==2 "
+    f"{{ok = $4 >= {DPHN_CACHE_LISTING_FLOOR_GB * 1024**3} && $3*100 <= {MAX_DISK_UTILIZATION_PERCENT}*($3+$4)}} "
+    "END {exit !ok}'; do sleep 1; done; kill $p"
+)
+# the image of each node's last kept pull; in-process like inflight_creates, and the timeout ends one a restart forgets
+_kept_pulls: dict[ExecutorKey, str] = {}
 
 
 class _CreateStepsAfterReplyRegistry:
@@ -13158,6 +13189,51 @@ class DockerService:
             await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
         return await step_task
 
+    @staticmethod
+    async def _leave_pull(
+        ssh_client: asyncssh.SSHClientConnection,
+        docker_client: RentalDockerSdkClient,
+        payload: ContainerCreateRequest,
+    ) -> None:
+        """End a deleted pod's pull but keep its download for the next start of this image on the node.
+
+        On overlay2 dockerd drops every layer of a pull, finished ones too, when its last client leaves, so a renter
+        who gives up on a slow node began at zero with each new try. A detached `docker pull` joins the download
+        before ours leaves it. It has no registry login: a private image still starts over.
+        """
+        if payload.workload_kind == WorkloadKind.FILLER or payload.docker_username:
+            return await docker_client.aclose()
+
+        async def hand_over() -> None:
+            try:
+                _kept_pulls[executor_key(payload)] = payload.docker_image
+                log = executor_payload.KEPT_PULL_LOG + secrets.token_hex(4)
+                pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
+                # it has joined once it lists the layers; it is gone when a speed check runs
+                await ssh_client.run(
+                    f"nohup sh -c {shlex.quote(pull)} >{log} 2>&1 </dev/null & "
+                    f"for i in $(seq 40); do sleep 0.2; kill -0 $! && ! grep -q 'fs layer' {log} || break; done"
+                )
+            finally:
+                await docker_client.aclose()
+            # a speed check that starts meanwhile waits for this (END_KEPT_PULL); when the close above fails or
+            # outlasts the timeout the log stays, and the check measures nothing
+            await ssh_client.run(f"rm -f {log}")
+
+        low = False
+
+        async def read_disk() -> None:
+            nonlocal low
+            low = await _image_disk_is_low(ssh_client)
+
+        # The delete waits for this. A node too busy to answer in time keeps the download: its own watch reads the disk.
+        try:
+            async with asyncio.timeout(15):
+                await asyncio.gather(hand_over(), read_disk())
+        finally:
+            if low:
+                await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=5)
+
     def _explain_container_killed_during_bootstrap(
         self,
         gone: ContainerGoneBeforeExec,
@@ -14294,6 +14370,12 @@ class DockerService:
                 )
                 prev_timestamp = now_ms()
 
+                own_pull = None if is_custom_build else payload.docker_image
+                if not image_present and _kept_pulls.pop(executor_key(payload), own_pull) != own_pull:
+                    # a download nobody waits for must not slow this pull or build
+                    with contextlib.suppress(Exception):
+                        await ssh_client.run(executor_payload.END_KEPT_PULL, timeout=10)
+
                 # When `dockerfile_content` is set, build the image on the executor
                 # instead of pulling. Otherwise pull the requested image through the
                 # rental Docker SDK client.
@@ -14376,7 +14458,7 @@ class DockerService:
                                     call=lambda: docker_client.pull(image=payload.docker_image),
                                     image=payload.docker_image,
                                 ),
-                                on_cancel=lambda: docker_client.aclose(),
+                                on_cancel=lambda: self._leave_pull(ssh_client, docker_client, payload),
                                 settle_early_probes=settle_early_probes,
                             )
                         except _CreateCancelledByDelete:
@@ -19075,9 +19157,9 @@ class DockerService:
                         )
 
                 # DAH-6314: the image this pod ran, removed after the pod if a re-pull left it untagged
-                image_id = ""
+                image_id = image_name = ""
                 with _best_effort_delete_step(log, "read_pod_image_id"):
-                    image_id = await docker_client.container_image_id(container=payload.container_name)
+                    image_id, image_name = await docker_client.container_image(container=payload.container_name)
 
                 # a failed or skipped first wipe keeps the SDK stop: its fresh SSH dial may fail while the open
                 # Docker connection is healthy, and the own-connection wait would then skip the grace
@@ -19176,16 +19258,6 @@ class DockerService:
                         payload.miner_hotkey, payload.executor_id,
                     )
 
-                # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
-                # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
-                if image_id:
-                    with _best_effort_delete_step(log, "remove_untagged_pod_image"):
-                        await run_logged_rental_docker_sdk_operation(
-                            operation="remove_untagged_image",
-                            log_extra=default_extra,
-                            call=partial(docker_client.remove_image_if_untagged, image_id=image_id),
-                        )
-
                 # DAH-3467: after a removal confirmed by inspect, a volume dockerd still holds is
                 # retried before the step gives it up; every volume failure stays best-effort. A
                 # re-ask after DeletionInProgress finds the container absent, not confirmed by
@@ -19225,6 +19297,18 @@ class DockerService:
                         )
                         await self.remove_s3fs_volume_plugin(
                             ssh_client=ssh_client, volume_name=payload.external_volume
+                        )
+
+                # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
+                # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
+                # An image rented by digest never has a tag: it stays for the next pod while the disk has room, read
+                # after the volumes are gone. The node's own prune runs only while no pod is on it.
+                if image_id and ("@" not in image_name or await _image_disk_is_low(ssh_client)):
+                    with _best_effort_delete_step(log, "remove_untagged_pod_image"):
+                        await run_logged_rental_docker_sdk_operation(
+                            operation="remove_untagged_image",
+                            log_extra=default_extra,
+                            call=partial(docker_client.remove_image_if_untagged, image_id=image_id),
                         )
 
                 # the delete completed (the volumes are gone or given up): the next delete for this
