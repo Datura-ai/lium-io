@@ -258,7 +258,7 @@ def test_one_spot_node_keeps_its_rate_while_the_model_earns_more():
 
 
 def test_spot_nodes_of_a_model_share_what_its_fillers_earn(caplog):
-    # Fish: n $/h of B300 filler earnings is split across all spot nodes, not paid per node
+    # n $/h of B300 filler earnings is split across all spot nodes, not paid per node
     earnings = 8 * 2.0
     spots = [_spot(f"spot-{i}", filler_revenue_per_gpu_hour=2.0, filler_revenue_usd_per_hour=earnings) for i in range(4)]
     secure = _node("secure-1")

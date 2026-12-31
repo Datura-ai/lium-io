@@ -78,7 +78,7 @@ def test_one_idle_node_per_family_is_paid_in_full():
 
 
 def test_every_gpu_model_has_a_positive_idle_cap_and_a_rate():
-    """Regression: a model whose base model had an empty cap earned nothing while free (DAH-5070, Fish 23 Oct)."""
+    """Regression: a model whose base model had an empty cap earned nothing while free (DAH-5070)."""
     for gpu_model, base_model in BASE_GPU_MAP.items():
         if base_model in NO_IDLE_PAY_BASE_MODELS:
             assert MAX_UNRENTED_GPUS_BY_TYPE[base_model] == {}, gpu_model

@@ -48,7 +48,7 @@ FILLER_REVENUE_PAY_FACTOR = 0.9
 # DAH-8593: 0.8, so that Lium keeps at least 20% of what Default Jobs earn on a floored secure node (was 1.0).
 SECURE_FILLER_REVENUE_FLOOR_FACTOR = 0.8
 # The share of an idle secure node's pay that an idle spot node of the same configuration earns at most
-# (Fish, 6 Nov 2026, DAH-5930): spot idle pay stays below secure idle pay, to keep secure supply worth offering.
+# (DAH-5930): spot idle pay stays below secure idle pay, to keep secure supply worth offering.
 # DAH-8593: the secure pay after its bucket cap and its floor, not the listed rate.
 SPOT_IDLE_SECURE_RATE_SHARE = 0.8
 # The share of the secure rental incentive that a rented spot node earns (ENABLE_SPOT_RENTAL_INCENTIVE).
@@ -695,7 +695,7 @@ class RentalPriceIncentive(DefaultIncentive):
             self._unbucketed_rental_cost += result.gpu_count * result.flex_spot_half_rate
 
     def _dilute_spot_pay_over_cap(self) -> None:
-        """DAH-5944 (Fish): idle spot GPUs of a GPU model and bucket are capped at the secure cap, in a
+        """DAH-5944: idle spot GPUs of a GPU model and bucket are capped at the secure cap, in a
         pool of their own (spot never counts against secure caps, nor secure against spot). Above the
         cap every spot rate there is scaled by min(count, cap) / count, before the DAH-5128 pool."""
         for base_model, result in self._spot_cap_members:
@@ -705,7 +705,7 @@ class RentalPriceIncentive(DefaultIncentive):
             result.effective_rate *= result.spot_cap_multiplier
 
     def _spot_pay_within_filler_earnings(self) -> float:
-        """DAH-5128 (Fish): a GPU model's idle spot nodes share FILLER_REVENUE_PAY_FACTOR x what the model's
+        """DAH-5128: a GPU model's idle spot nodes share FILLER_REVENUE_PAY_FACTOR x what the model's
         fillers earn per hour; they are not each paid an expected rate. When their spot rates add up to more,
         every one is scaled by the same multiplier, so a new spot node dilutes the others and the total stays put.
         Returns the USD/hour they are paid in all."""

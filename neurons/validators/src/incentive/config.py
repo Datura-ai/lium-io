@@ -98,8 +98,7 @@ RENTAL_PRICES_PER_HOUR.update({
     "NVIDIA Quadro RTX 8000": 0.21,
     "NVIDIA CMP 170HX": 0.30,
 })
-# Every other GPU model gets the unrented incentive too (DAH-5070, Fish 23 Oct 2026: "make sure all gpu types get idle
-# pay"). Anchors are the backend's MACHINE_PRICES, except the two noted below; rows are in lium-core's defaults too.
+# Every other GPU model gets the unrented incentive too (DAH-5070). Anchors are the backend's MACHINE_PRICES, except the two noted below; rows are in lium-core's defaults too.
 RENTAL_PRICES_PER_HOUR.update({
     "NVIDIA GeForce RTX 5090 D": 0.15,
     "NVIDIA GeForce RTX 5070": 0.09,
@@ -145,7 +144,7 @@ RENTAL_PRICES_PER_HOUR.update({
     "NVIDIA GeForce GTX 1060": 0.09,
     "NVIDIA Tesla M40": 0.08,
 })
-# A100 40GB (DAH-5088, Fish 30 Oct 2026: "give idle rates once you figure out what they are worth"): no Lium rentals
+# A100 40GB (DAH-5088): no Lium rentals
 # yet, so the anchor is the 30 Oct vast.ai median (listed and rented offers) times 0.668, the median Lium/vast price
 # ratio of the A100 80GB PCIe and SXM4, RTX A6000, L40S and RTX 4090, rounded to the cent. Not an A100 80GB rate.
 RENTAL_PRICES_PER_HOUR.update({
