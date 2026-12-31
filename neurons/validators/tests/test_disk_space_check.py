@@ -369,3 +369,7 @@ async def test_a_kept_volume_counts_as_free_toward_the_utilization_cap(
 
     assert result.event.reason_code == reason
     assert result.passed is (reason == Msg.OK.reason)
+    if reason == Msg.FREE_TOO_LOW.reason:
+        assert "Do not delete the Docker volumes named volume_*: they take 100.0 GB" in result.event.remediation
+    else:
+        assert "Do not delete" not in result.event.remediation
