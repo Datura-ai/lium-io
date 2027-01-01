@@ -561,6 +561,28 @@ async def df_available_bytes(ssh_client: asyncssh.SSHClientConnection, host_path
     return parse_df_available_bytes(result.stdout or "")
 
 
+def docker_root_dir_shell() -> str:
+    """Sets $root to Docker's data root, printing `ROOTERR\t<exit status> <stderr>` when `docker info`
+    gives none. Some hosts' `docker info` prints no DockerRootDir while the volume API answers in the
+    same trip, so the root is then read from a local volume's Mountpoint (<root>/volumes/<name>/_data).
+    shortcut: a host with no local volume stays unknown (its reason names docker info's error); read the
+    root from a throwaway volume if the reasons show such hosts.
+    One `docker info` call with stdout and stderr together, the root on its own tagged line: no temporary
+    file (a host without a writable /tmp lost the root to it) and no second call (a slow failing docker info
+    would cost its time twice)."""
+    return (
+        "info=\"$(/usr/bin/docker info --format 'DOCKERROOT={{.DockerRootDir}}' 2>&1)\"; info_status=$?; "
+        "root=\"$(printf '%s\\n' \"$info\" | sed -n 's/^DOCKERROOT=//p' | head -n 1)\"; "
+        'case "$root" in /*) ;; *) '
+        "info_err=\"$(printf '%s\\n' \"$info\" | grep -v '^DOCKERROOT=' | head -c 300 | tr '\\n' ' ')\"; "
+        "printf 'ROOTERR\\t%s %s\\n' \"$info_status\" \"$info_err\"; "
+        "mount=\"$(/usr/bin/docker volume ls -q --filter driver=local | head -n 1 "
+        "| xargs -r /usr/bin/docker volume inspect --format '{{.Mountpoint}}')\"; "
+        # the name holds no "/", so the last /volumes/ is the one before it
+        'case "$mount" in /*/volumes/*/_data) root="${mount%/volumes/*}" ;; *) root="" ;; esac ;; esac; '
+    )
+
+
 def df_command(host_path_shell_word: str) -> str:
     """The helper-container df invocation `df_available_bytes` runs; shared with the volume host
     probe so both measure free disk the same way. `host_path_shell_word` is already a shell word
