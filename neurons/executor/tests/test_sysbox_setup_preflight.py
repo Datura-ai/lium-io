@@ -934,6 +934,39 @@ def test_install_stops_before_it_touches_a_container_when_sysbox_is_held(tmp_pat
     assert not [c for c in _docker_calls(tmp_path) if c.startswith("stop")]
 
 
+@pytest.mark.parametrize(
+    ("locked_at", "error"),
+    [   # apt 2.4 and 2.8 after the wait: dpkg's frontend lock, then its database lock
+        ("check", "Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?"),
+        ("install", "Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?"),
+    ],
+)
+def test_install_waits_for_another_apt_once_and_before_it_touches_a_container(tmp_path, locked_at, error):
+    stubs = _bin_dir(tmp_path, with_jq=False)
+    (stubs / "mktemp").symlink_to(shutil.which("mktemp"))
+    apt_get = stubs / "apt-get"
+    apt_get.write_text(
+        f'#!/bin/bash\necho "$1" >> "{tmp_path}/apt-calls"\n[ "$1" = {locked_at} ] || exit 0\n'
+        f'echo "E: {error}"\nexit 100\n'
+    )
+    apt_get.chmod(0o755)
+    proc = run_script(
+        tmp_path,
+        env={"STUB_SYSBOX_VERSION": "0.6.6", "STUB_RUNNING": "filler_abc", "STUB_ALL_CONTAINERS": "aaa filler_abc", "APT_ROOT": str(tmp_path / "root")},
+        files={"etc/apt/sources.list.d/nvidia.list": "deb https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /\n"},
+    )
+    assert proc.returncode == 1
+    assert error in proc.stdout, proc.stdout + proc.stderr
+    apt_calls = (tmp_path / "apt-calls").read_text().split()
+    stopped = [c for c in _docker_calls(tmp_path) if c.startswith("stop")]
+    if locked_at == "check":
+        assert apt_calls == ["check"]
+        assert "Nothing was changed." in proc.stdout
+        assert not stopped
+    else:  # another apt took the lock in between: no second try, which would wait as long again
+        assert apt_calls == ["check", "update", "install"]
+
+
 def test_install_goes_on_when_the_package_lists_cannot_all_be_read(tmp_path):
     stubs = _bin_dir(tmp_path, with_jq=False)
     (stubs / "mktemp").symlink_to(shutil.which("mktemp"))

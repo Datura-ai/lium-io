@@ -168,6 +168,11 @@ apt_install() {
     rm -f "$log"
 }
 
+apt_locked() {
+    # did the last apt_install fail on another apt's lock? The first text is apt's after a wait, the second without one
+    [[ "$LAST_FAIL" = *"is another process using it?"* || "$LAST_FAIL" = *"Could not get lock"* ]]
+}
+
 ensure_nvidia_container_toolkit_repo() {
     # nvidia-container-toolkit ships from NVIDIA's apt repository, not Ubuntu's. Drivers installed
     # from the Ubuntu archive or a .run file leave no such repository behind, so add it (NVIDIA's
@@ -2470,6 +2475,15 @@ if [ "$SKIP_INSTALL" = false ] && apt-mark showhold 2>/dev/null | grep -x sysbox
     fail "sysbox-ce is on hold in apt. Run 'sudo apt-mark unhold sysbox-ce', then run this again. Nothing was changed."
     exit 1
 fi
+# the wait for another apt belongs here too: with the executor down it would be downtime. Any other error of
+# `check` is left to the install below, which can repair a missing dependency
+if ! apt_install check -qq; then
+    if apt_locked; then
+        fail "Another program still uses apt after 5 minutes. Run this again when it is done. Nothing was changed. ($LAST_FAIL)"
+        exit 1
+    fi
+    LAST_FAIL=""
+fi
 
 # ── 3. Check running containers ─────────────────────────
 
@@ -2602,6 +2616,7 @@ ensure_nvidia_container_toolkit_repo || exit 1
 apt_install update -qq || { LAST_FAIL=""; warn "Went on with the package lists apt could read."; }
 # fuse3 before the .deb: its postinst starts sysbox-fs, which needs fusermount3 (see check_fuse3)
 if ! apt_install install -y -qq nvidia-container-toolkit jq fuse3; then
+    ! apt_locked || exit 1   # a second try would wait another 5 minutes with the executor down
     # the docs tell providers to hold nvidia-*, and apt refuses to upgrade a held package
     apt_install install -y -qq --no-upgrade nvidia-container-toolkit jq fuse3 || exit 1
     LAST_FAIL=""
