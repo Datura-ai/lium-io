@@ -144,15 +144,16 @@ STUBS = {
     # records "<seconds> <command>" in .stub-docker/timeouts, then runs the command
     "timeout": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/timeouts"\nshift\nexec "$@"\n',
     "systemctl": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/systemctl"\n',
-    # `ip route` gives the default route; `ip route get X` routes X via it unless X matches STUB_IP_LOCAL (a local subnet);
-    # `ip route show root NET` names a route inside NET when NET matches STUB_IP_PART
+    # `ip -o -4 route show table all match|root NET`: STUB_DEFAULT_ROUTE covers every NET, a route of its own covers NET
+    # when it matches STUB_IP_LOCAL, and one inside it exists when it matches STUB_IP_PART
     "ip": textwrap.dedent(
         """\
         #!/bin/bash
-        case "$1 $2" in
-            "route ") echo "default via 192.0.2.1 dev eth0" ;;
-            "route get") if [[ "$3" =~ ^(${STUB_IP_LOCAL:-none}) ]]; then echo "$3 dev br0 src $3"; else echo "$3 via 192.0.2.1 dev eth0"; fi ;;
-            "route show") if [[ "$4" =~ ^(${STUB_IP_PART:-none}) ]]; then echo "${4%.0.0/16}.16.0/20 dev eth0"; fi ;;
+        [ -z "${STUB_IP_FAILS:-}" ] || exit 1
+        case "$7" in
+            match) echo "${STUB_DEFAULT_ROUTE:-default via 192.0.2.1 dev eth0}"
+                   if [[ "$8" =~ ^(${STUB_IP_LOCAL:-none}) ]]; then echo "$8 dev br0 proto kernel scope link"; fi ;;
+            root) if [[ "$8" =~ ^(${STUB_IP_PART:-none}) ]]; then echo "${8%.0.0/16}.16.0/20 dev eth0"; fi ;;
         esac
         """
     ),
@@ -923,6 +924,31 @@ def test_install_mode_keeps_a_default_job_that_was_already_stopped(tmp_path):
     assert not [c for c in calls if c.startswith("rm")]
 
 
+def test_install_stops_before_it_touches_a_container_when_sysbox_is_held(tmp_path):
+    apt_mark = _bin_dir(tmp_path, with_jq=False) / "apt-mark"
+    apt_mark.write_text('#!/bin/bash\n[ "$1" = showhold ] && printf "nvidia-driver-580\\nsysbox-ce\\n"\n')
+    apt_mark.chmod(0o755)
+    proc = run_script(tmp_path, env={"STUB_SYSBOX_VERSION": "0.6.6", "STUB_RUNNING": "filler_abc"})
+    assert proc.returncode == 1
+    assert "sudo apt-mark unhold sysbox-ce" in proc.stdout + proc.stderr
+    assert not [c for c in _docker_calls(tmp_path) if c.startswith("stop")]
+
+
+def test_install_goes_on_when_the_package_lists_cannot_all_be_read(tmp_path):
+    stubs = _bin_dir(tmp_path, with_jq=False)
+    (stubs / "mktemp").symlink_to(shutil.which("mktemp"))
+    apt_get = stubs / "apt-get"
+    apt_get.write_text('#!/bin/bash\n[ "$1" = update ] || exit 0\necho "E: The repository does not have a Release file."\nexit 100\n')
+    apt_get.chmod(0o755)
+    proc = run_script(
+        tmp_path,
+        env={"STUB_SYSBOX_VERSION": "0.6.6", "APT_ROOT": str(tmp_path / "root")},
+        files={"etc/apt/sources.list.d/nvidia.list": "deb https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /\n"},
+    )
+    assert "Went on with the package lists apt could read." in proc.stdout, proc.stdout + proc.stderr
+    assert "Downloading sysbox" in proc.stdout
+
+
 def test_install_keeps_a_held_toolkit_and_goes_on(tmp_path):
     # the docs tell providers to `apt-mark hold` nvidia-*; apt then refuses to upgrade the toolkit
     stubs = _bin_dir(tmp_path, with_jq=False)
@@ -1084,7 +1110,7 @@ def test_seed_leaves_daemon_json_alone_without_containers(tmp_path):
     assert not (tmp_path / "root/etc/docker/daemon.json").exists()
 
 
-# (local for `ip route get`, partly local, bip and pool the setup writes)
+# (a local network, one partly local, bip and pool the setup writes)
 @pytest.mark.parametrize(
     ("local", "part", "bip", "pool"),
     [
@@ -1123,14 +1149,36 @@ def test_seed_chooses_only_the_missing_subnet_outside_the_owner_ranges(tmp_path,
     assert json.loads(_daemon_json(tmp_path)) == {**owner, **added}
 
 
-def test_seed_stops_when_no_subnet_is_free(tmp_path):
+@pytest.mark.parametrize(
+    "default",
+    [
+        "default proto static \\\tnexthop via 192.0.2.1 dev eth0 weight 1 \\\tnexthop via 192.0.3.1 dev eth1 weight 1",
+        "default dev eth0 scope link",
+        "default via 192.0.2.1 dev eth0\ndefault via 192.0.3.1 dev eth1 table 100",
+        "default via 192.0.2.1 dev eth0\n0.0.0.0/1 via 192.0.3.1 dev tun0\n128.0.0.0/1 via 192.0.3.1 dev tun0",
+    ],
+    ids=["two_gateways", "no_gateway", "policy_table", "vpn_halves"],
+)
+def test_seed_takes_the_sysbox_subnets_whatever_the_default_route_looks_like(tmp_path, default):
+    env = {"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_DEFAULT_ROUTE": default}
+    result = run_check(tmp_path, SEED, env=env, with_jq=True)
+    assert result.rc == 0, result.output
+    config = json.loads(_daemon_json(tmp_path))
+    assert (config["bip"], config["default-address-pools"]) == ("192.0.2.1/24", [{"base": "198.51.100.0/24", "size": 24}])
+
+
+@pytest.mark.parametrize(
+    ("env", "reason"),
+    [({"STUB_IP_LOCAL": r"[0-9]"}, "172.31.0.0/16 dev br0 proto kernel scope link"), ({"STUB_IP_FAILS": "1"}, "routes not read")],
+)
+def test_seed_stops_when_no_subnet_is_free(tmp_path, env, reason):
     result = run_check(
         tmp_path,
         SEED,
-        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": r"[0-9]"},
+        env={"STUB_ALL_CONTAINERS": "aaa old_one", **env},
         files={"etc/docker/daemon.json": "{}"},
         with_jq=True,
     )
     assert result.rc == 1
-    assert "No free subnet for Docker" in result.output
+    assert f"No free subnet for Docker ({reason})" in result.output
     assert _daemon_json(tmp_path) == "{}"

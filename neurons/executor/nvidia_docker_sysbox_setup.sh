@@ -149,7 +149,8 @@ apt_install() {
     # script after "Installing packages" with nothing on screen (DAH-2768)
     local log
     log=$(mktemp)
-    if ! apt-get "$@" > "$log" 2>&1; then
+    # waits for an unattended-upgrades that holds dpkg; LC_ALL: the reason below is read from English output
+    if ! LC_ALL=C apt-get "$@" -o DPkg::Lock::Timeout=300 > "$log" 2>&1; then
         fail "apt-get $* failed:"
         # one line for the outcome file: the first error and the line above it (a .deb's own script says why there),
         # else the last line; without the login a private mirror's address can hold
@@ -1391,6 +1392,14 @@ daemon_feature_off() {
     fi
 }
 
+routes_over() {
+    # the routes of any table that cover $1 or a part of it, without default ones and a full-tunnel VPN's two halves
+    local routes
+    routes=$(ip -o -4 route show table all match "$1" && ip -o -4 route show table all root "$1") \
+        || { echo "routes not read"; return; }
+    grep -Ev '^([a-z]+ )?default |^(0|128)\.0\.0\.0/1 ' <<< "$routes" || true
+}
+
 # The sysbox .deb's config script exits 1 when dockerd runs, daemon.json lacks bip / default-address-pools
 # (matched line by line, so the file must be indented) and any container exists, before its postinst runs.
 # Write them first, so the provider's containers stay (Docker is restarted in step 5): the .deb's own subnets
@@ -1398,12 +1407,10 @@ daemon_feature_off() {
 # 172.18, 172.19, 172.20 … in turn, so a few compose projects are enough to take the .deb's.
 free_docker_subnet() {
     # $1, or the same address in the highest free 172.x /16. $2: CIDRs whose /16 is taken, one per line
-    local gw subnet
-    gw=$(ip route | awk '/default/ {print $3; exit}')
+    local subnet
     for subnet in "$1" $(seq -f "172.%g.${1#*.*.}" 31 -1 16); do
         ! grep -q "^${subnet%.*.*}\." <<< "$2" || continue
-        # the first address can leave by the default route while part of the /16 is local (AWS: 172.31.16.0/20)
-        if ip route get "${subnet%/*}" | grep -q "via $gw" && [ -z "$(ip route show root "${subnet%.*.*}.0.0/16")" ]; then
+        if [ -z "$(routes_over "${subnet%.*.*}.0.0/16")" ]; then
             echo "$subnet"
             return 0
         fi
@@ -1422,7 +1429,7 @@ seed_sysbox_network_config() {
     pool=$(jq -r '."default-address-pools"[]?.base' "$file")
     if { [ -z "$bip" ] && ! bip=$(free_docker_subnet "$1" "${pool:-$2}"); } ||
        { [ -z "$pool" ] && ! pool=$(free_docker_subnet "$2" "$bip"); }; then
-        fail "No free subnet for Docker: set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
+        fail "No free subnet for Docker ($(routes_over 172.31.0.0/16 | head -1)): set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
         return 1
     fi
     jq --indent 4 --arg bip "${bip:-}" --arg pool "${pool:-}" 'if (.bip // "") == "" then .bip = $bip else . end
@@ -2458,6 +2465,11 @@ fi
 
 SKIP_INSTALL=false
 [ "$SYSBOX_UP_TO_DATE" = true ] && SKIP_INSTALL=true && warn "Sysbox installed but not working. Reconfiguring..."
+# before anything is stopped: apt refuses to replace a held package, and the hold is the provider's to lift
+if [ "$SKIP_INSTALL" = false ] && apt-mark showhold 2>/dev/null | grep -x sysbox-ce >/dev/null; then
+    fail "sysbox-ce is on hold in apt. Run 'sudo apt-mark unhold sysbox-ce', then run this again. Nothing was changed."
+    exit 1
+fi
 
 # ── 3. Check running containers ─────────────────────────
 
@@ -2586,7 +2598,8 @@ ok "Docker is clear for sysbox installation."
 step 3 7 "Installing packages"
 
 ensure_nvidia_container_toolkit_repo || exit 1
-apt_install update -qq || exit 1
+# a broken repository of the provider's own, or another apt that reads the lists now, does not stop the install below
+apt_install update -qq || { LAST_FAIL=""; warn "Went on with the package lists apt could read."; }
 # fuse3 before the .deb: its postinst starts sysbox-fs, which needs fusermount3 (see check_fuse3)
 if ! apt_install install -y -qq nvidia-container-toolkit jq fuse3; then
     # the docs tell providers to hold nvidia-*, and apt refuses to upgrade a held package
