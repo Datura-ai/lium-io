@@ -241,6 +241,7 @@ class _FakeProbeProcess:
 def _make_dind_ssh(
     *,
     sysbox: bool = True,
+    runtimes_null: bool = False,
     dind_start_exit: int = 0,
     dind_start_hangs: bool = False,
     ready_exit: int = 0,
@@ -285,7 +286,7 @@ def _make_dind_ssh(
             if sysbox:
                 runtimes += ',"sysbox-runc":{"path":"/usr/bin/sysbox-runc"}'
             runtimes += "}"
-            return _ssh_result(stdout=runtimes)
+            return _ssh_result(stdout="null\n" if runtimes_null else runtimes)
         if "run -d --runtime=sysbox-runc" in cmd:
             if dind_start_hangs:
                 raise asyncio.TimeoutError()
@@ -488,6 +489,24 @@ async def test_A12_sysbox_unavailable_aborts_before_build(svc, monkeypatch):
     # Never started a DinD container, never built (no runc fallback).
     assert not any("run -d --runtime=sysbox-runc" in c for c in ssh_client.calls)
     assert not any("docker build" in c for c in esl.seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dind_start_exit, expected_step", [(0, None), (125, "build_dind_start")])
+async def test_a_null_runtime_list_leaves_the_answer_to_the_dind_start(svc, monkeypatch, dind_start_exit, expected_step):
+    """`docker info` answers null when Docker fails to collect its own info; that says nothing about sysbox."""
+    ssh_client = _make_dind_ssh(runtimes_null=True, dind_start_exit=dind_start_exit)
+    monkeypatch.setattr(svc, "execute_and_stream_logs", _make_esl())
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    ok, step, _tail = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+    assert (ok, step) == (expected_step is None, expected_step)
+    # still sysbox only, no runc fallback
+    starts = [c for c in ssh_client.calls if "docker run -d" in c]
+    assert starts and all("--runtime=sysbox-runc" in c for c in starts)
 
 
 @pytest.mark.asyncio

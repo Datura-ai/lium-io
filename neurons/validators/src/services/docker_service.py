@@ -12482,7 +12482,10 @@ class DockerService:
                 check=False,
                 timeout=setup_timeout_s,
             )
-            if info.exit_status != 0 or "sysbox-runc" not in (info.stdout or ""):
+            runtimes = (info.stdout or "").strip()
+            # "null" is Docker failing to collect its own info, not a missing runtime: the DinD start below
+            # names --runtime=sysbox-runc, so Docker still refuses it where sysbox is really absent.
+            if info.exit_status != 0 or (runtimes != "null" and "sysbox-runc" not in runtimes):
                 await self.stream_log(
                     "sysbox-runc runtime unavailable on executor", "error", log_tag
                 )
@@ -12490,7 +12493,7 @@ class DockerService:
                     _m(
                         "Custom build aborted: sysbox-runc unavailable",
                         extra=get_extra_info(
-                            {**default_extra, "runtimes": (info.stdout or "").strip()}
+                            {**default_extra, "runtimes": runtimes}
                         ),
                     )
                 )
