@@ -2384,6 +2384,53 @@ async def test_an_edits_rules_read_leaves_the_connection_it_borrowed_open_unless
 
 
 @pytest.mark.asyncio
+async def test_the_pods_guard_runs_on_the_connection_a_retried_rules_read_opened(monkeypatch):
+    # an edit whose first read stalled: the retry's dial is the last one the host takes, its uploaded key goes next
+    from services import docker_service
+
+    events, dialled, open_now = [], [], []
+
+    @contextlib.asynccontextmanager
+    async def dial(**options):
+        if len(dialled) == 2:
+            raise PermissionError("the uploaded key is gone")
+        assert not open_now  # the aborted one is closed first: the host's limit counts both
+        async with _reads(events, True if dialled else "stalled")() as ssh:
+            closed = []
+            ssh.abort, ssh.is_closed = lambda: closed.append(True), lambda: bool(closed)
+            dialled.append(ssh)
+            open_now.append(ssh)
+            try:
+                yield ssh
+            finally:
+                open_now.remove(ssh)
+
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, True))
+    monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+    own = docker_service._CreateOwnSsh(dial)
+
+    async def read():
+        await docker_service.require_rental_egress_rules(
+            own, SimpleNamespace(), None, "miner-hk", edit=True, lent=True
+        )
+
+    with pytest.raises(docker_service.RentalEgressGuardRefused):
+        await asyncio.wait_for(read(), 5)
+    await asyncio.wait_for(read(), 5)
+    for _ in range(2):  # the guard, then its release
+        async with own() as guard_ssh:
+            assert guard_ssh is dialled[1] and open_now == [guard_ssh]
+
+    guard_ssh.abort()
+    with pytest.raises(PermissionError):  # a dial that is refused is its user's error
+        async with own():
+            pass
+    await own.aclose()
+    assert not open_now
+
+
+@pytest.mark.asyncio
 async def test_on_a_one_session_host_every_read_on_the_shared_connection_is_answered(monkeypatch, caplog):
     # sshd (MaxSessions 1) refuses a session opened before its loop has freed the last one; a request it answers
     # comes after that free

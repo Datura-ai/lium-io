@@ -4783,11 +4783,16 @@ class _CreateOwnSsh:
     create connects and lent to one user at a time (MaxSessions=1). The executor removes the validator's uploaded key
     EXECUTOR_UPLOADED_KEY_TTL_S (900 s) after its upload, and an open connection outlives that while a new dial does
     not: a create whose image step ran 17 min was refused its pod bridge's guard (8 Dec, 5e0e8399). Only when the
-    connection is gone (a user aborted it after a stall, or it never opened) does a user dial its own."""
+    connection is gone (a user aborted it after a stall, or it never opened) does its next user dial again, and that
+    one is kept for the users after it: by then the key may be gone."""
 
     def __init__(self, dial: Callable[..., Any]):
         self._dial = dial
         self._lock = asyncio.Lock()
+        self._open()
+
+    def _open(self) -> None:
+        self._error: Exception | None = None
         self._ready: asyncio.Future = asyncio.get_running_loop().create_future()
         self._holder = asyncio.create_task(self._hold())
 
@@ -4799,7 +4804,8 @@ class _CreateOwnSsh:
             ) as ssh:
                 self._ready.set_result(ssh)
                 await asyncio.Event().wait()  # until the create ends
-        except Exception as exc:  # noqa: BLE001 - its users dial their own, and that dial's error is theirs
+        except Exception as exc:  # noqa: BLE001 - its next user dials again, and that dial's error is theirs
+            self._error = exc
             logger.warning(_m("Create's own SSH connection not opened", extra={"error": repr(exc)[:300]}))
         finally:
             if not self._ready.done():
@@ -4818,11 +4824,14 @@ class _CreateOwnSsh:
     async def __call__(self):
         async with self._lock:
             ssh = await asyncio.shield(self._ready)
-            if ssh is not None and not ssh.is_closed():
-                yield ssh
-                return
-        async with self._dial() as own_ssh:
-            yield own_ssh
+            if ssh is None or ssh.is_closed():
+                self._holder.cancel()
+                await asyncio.gather(self._holder, return_exceptions=True)
+                self._open()
+                ssh = await asyncio.shield(self._ready)
+                if ssh is None:
+                    raise self._error
+            yield ssh
 
 
 async def _run_on_own_ssh_connection(
