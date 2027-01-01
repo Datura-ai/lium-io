@@ -739,9 +739,10 @@ class MinerLogLine(BaseModel):
             result,
             reason=ZeroIncentiveReason.RENTED_SYSBOX_NOT_CONFIRMED,
             message=(
-                "Rented node: Sysbox could not be confirmed on this check, so the rented GPUs earn "
-                "no incentive this cycle. Make sure the sysbox runtime is installed and running on "
-                "this executor."
+                "Rented node: our Sysbox test did not pass, so the rented GPUs earn no incentive this cycle. Run "
+                "`nvidia-smi` on the host: if it says \"Driver/library version mismatch\", the NVIDIA driver was "
+                "updated without a reboot; reboot once the rental has ended. Otherwise make sure that Sysbox is "
+                "installed and running."
             ),
             extra_fields={
                 "sysbox_runtime": result.sysbox_runtime,
