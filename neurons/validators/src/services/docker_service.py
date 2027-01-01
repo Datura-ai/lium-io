@@ -2362,6 +2362,7 @@ _PARK_KILL_SETTLE_SECONDS = 2
 _PARK_KILL_WAIT_SECONDS = 30
 # each SSH command of the edit swap (stop -t 10 included); exit 124 when the host ends it
 _PARK_COMMAND_TIMEOUT_SECONDS = 60
+_GPU_START_TEST_TIMEOUT_SECONDS = 30
 _EDIT_PARKED_RECORD_TIMEOUT_SECONDS = 2
 # the undo's bring-up (start, gocryptfs remount, sshd bootstrap) is several SDK and SSH steps, not one command
 _RESTORE_BRING_UP_TIMEOUT_SECONDS = 300
@@ -2737,9 +2738,28 @@ class _EditSwap:
         # connector pod was replaced): the host ends each command (exit 124), the validator bounds the rest
         return await _run_with_host_timeout(self.ssh_client, command, timeout or _PARK_COMMAND_TIMEOUT_SECONDS)
 
+    async def _refuse_if_host_cannot_start_gpus(self) -> None:
+        """DAH-9311: a host whose NVIDIA driver was updated without a reboot keeps its running containers and starts no
+        new GPU container. Start one from the pod's own image (nothing to pull) while the pod still runs, and refuse
+        only on that one error: any other answer is left to the real create."""
+        tested = await self._run(
+            "image=$(/usr/bin/docker inspect -f '{{if and .State.Running .HostConfig.DeviceRequests}}{{.Image}}{{end}}' "
+            f"{shlex.quote(self.container_name)}) && [ -n \"$image\" ] && "
+            '/usr/bin/docker run --rm --pull never --network none --gpus all --entrypoint true "$image"',
+            timeout=_GPU_START_TEST_TIMEOUT_SECONDS,
+        )
+        error = (tested.stderr or "").strip()
+        if tested.exit_status != 0 and "driver/library version mismatch" in error:
+            raise Exception(
+                "[park_current_container] the server's NVIDIA driver was updated without a reboot, so a stopped pod could "
+                "not start again. The pod was not touched and keeps running. Docker said: nvml error: driver/library "
+                "version mismatch"
+            )
+
     async def park(self) -> str | None:
         """Rename the running container aside and stop it. None when there is nothing to park."""
         try:
+            await self._refuse_if_host_cannot_start_gpus()
             return await self._park()
         except Exception as exc:
             # the validator logs nothing else for a failed park, so the next one is diagnosable from Loki

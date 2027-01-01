@@ -264,7 +264,7 @@ async def test_the_gpus_are_read_from_the_container_the_undo_left_as_the_pod(rec
     done = await recreate(helper)
 
     # the old container may be gone, and the replacement the pod under the same name
-    assert [c.rsplit(" ", 1)[1] for c in done.commands if "DeviceRequests" in c] == [done.pod]
+    assert [c.rsplit(" ", 1)[1] for c in done.commands if "DeviceRequests" in c and "docker run" not in c] == [done.pod]
 
 
 @pytest.mark.parametrize("start_error", [None, RuntimeError("no answer")])
@@ -696,7 +696,7 @@ async def test_a_start_finishes_what_a_cut_off_recreate_left_and_takes_the_lock_
 
 @pytest.mark.asyncio
 async def test_an_edit_finishes_what_a_cut_off_recreate_left_before_it_parks(monkeypatch):
-    finish, listings = AsyncMock(), iter(["unfinished\npod_pod-1 old\n", ""])
+    finish, listings = AsyncMock(), iter(["", "unfinished\npod_pod-1 old\n", ""])  # the GPU start test answers first
     monkeypatch.setattr(docker_service, "finish_layer_swap", finish)
     swap = docker_service._EditSwap(Mock(), "pod_pod-1", {})
     swap._run = AsyncMock(side_effect=lambda command, **_: _ssh_result(stdout=next(listings)))

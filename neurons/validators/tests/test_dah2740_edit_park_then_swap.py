@@ -166,6 +166,14 @@ _POWER_READ = (
 )
 
 
+def _gpu_start_test(name: str) -> str:
+    return (
+        "image=$(/usr/bin/docker inspect -f '{{if and .State.Running .HostConfig.DeviceRequests}}{{.Image}}{{end}}' "
+        f'{name}) && [ -n "$image" ] && '
+        '/usr/bin/docker run --rm --pull never --network none --gpus all --entrypoint true "$image"'
+    )
+
+
 def _docker(commands: list[str], verb: str) -> list[str]:
     return [c for c in commands if f"/usr/bin/docker {verb}" in c]
 
@@ -234,6 +242,8 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         prerun_host_probe_command(
             docker_image=payload.docker_image, image_label=None, with_power=True, miner_hotkey=payload.miner_hotkey
         ),
+        # DAH-9311: a GPU container must still start on the host before the running one is stopped
+        _gpu_start_test(name),
         # it first says whether a kept-layer recreate of the pod was cut off (DAH-8672): none here
         f"{journal_check_command(payload.pod_id)}; "
         f'/usr/bin/docker ps -a --no-trunc --format "{{{{.Names}}}} {{{{.ID}}}}" --filter name=^{name}$ --filter name=^{name}{EDIT_PARKED_SUFFIX}$ '
@@ -274,6 +284,44 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         DockerService._build_inspector_collector_command(_executor_info(payload), "start"),
         f"/usr/bin/docker rm -fv id-{name}",
     ]
+
+
+@pytest.mark.parametrize(
+    ("stderr", "refused"),
+    [
+        ("nvidia-container-cli: initialization error: nvml error: driver/library version mismatch: unknown", True),
+        ('exec: "true": executable file not found in $PATH', False),
+        ("", False),  # the host's time limit ended the test
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_host_that_cannot_start_a_gpu_container_keeps_the_running_pod(svc, monkeypatch, stderr, refused):
+    """DAH-9311: a driver updated without a reboot stops every new GPU container, so the running one is not stopped."""
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    answer = ssh.run.side_effect
+
+    def _host(cmd, *args, **kwargs):
+        result = answer(cmd, *args, **kwargs)
+        return _ssh_result(exit_status=125, stderr=stderr) if cmd == _gpu_start_test(_pod_name(payload)) else result
+
+    ssh.run.side_effect = _host
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert _gpu_start_test(_pod_name(payload)) in ssh.commands
+    if not refused:
+        assert isinstance(result, ContainerCreated)
+        return
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "park_current_container"
+    # the backend names the host's fault by these words (GPU_RUNTIME_NVML_MISMATCH)
+    assert "nvml error: driver/library version mismatch" in result.detail
+    assert "keeps running" in result.detail
+    assert not [c for verb in ("rename", "stop", "kill", "rm") for c in _docker(ssh.commands, verb)]
+    svc.clean_existing_containers.assert_not_awaited()
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
 
 
 @pytest.mark.asyncio
