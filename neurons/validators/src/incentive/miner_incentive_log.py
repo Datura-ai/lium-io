@@ -740,9 +740,12 @@ class MinerLogLine(BaseModel):
             reason=ZeroIncentiveReason.RENTED_SYSBOX_NOT_CONFIRMED,
             message=(
                 "Rented node: our Sysbox test did not pass, so the rented GPUs earn no incentive this cycle. Run "
-                "`nvidia-smi` on the host: if it says \"Driver/library version mismatch\", the NVIDIA driver was "
-                "updated without a reboot; reboot once the rental has ended. Otherwise make sure that Sysbox is "
-                "installed and running."
+                "`nvidia-smi` on the host. \"Driver/library version mismatch\" means the NVIDIA driver was updated "
+                "without a reboot. To fix that mismatch, click Pause New Rentals and wait until every rental on the "
+                "node has ended. Backups can continue for hours. Wait until `sudo docker ps -q --filter "
+                "name=lium-storage-` succeeds and prints nothing. Only then reboot the host and run `docker compose "
+                "up -d` in the executor directory. If you paused rentals for this fix, click Resume New Rentals once "
+                "the node is ready. If `nvidia-smi` shows no mismatch, check that Sysbox is installed and running."
             ),
             extra_fields={
                 "sysbox_runtime": result.sysbox_runtime,
