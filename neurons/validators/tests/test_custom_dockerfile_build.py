@@ -510,6 +510,29 @@ async def test_the_build_container_never_asks_for_more_cpus_than_the_pod_has(svc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("machine, image", [("x86_64", "daturaai/dind:0.0.3"), ("aarch64", "daturaai/dind:0.0.4")])
+async def test_every_build_container_uses_the_image_for_the_host_cpu(svc, monkeypatch, machine, image):
+    """daturaai/dind:0.0.3 has no arm64 build, so on an ARM host every custom-Dockerfile rent failed at
+    build_dind_start. The host's shell picks the image, as it does for the DinD probe (DAH-5863)."""
+    ssh_client = _make_dind_ssh()
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+    # the build container and both firewall helpers
+    runs = [c for c in [*ssh_client.calls, *esl.seen] if "/usr/bin/docker run " in c]
+    assert len(runs) == 3
+    stubs = f'uname() {{ echo {machine}; }}; timeout() {{ shift 3; for a; do echo "<$a>"; done; }}; '
+    for command in runs:
+        done = subprocess.run(["sh", "-c", stubs + command], capture_output=True, text=True, timeout=20)
+        assert f"<{image}>" in done.stdout.splitlines()
+
+
+@pytest.mark.asyncio
 async def test_A6_build_timeout_carries_the_step_that_was_running(svc, monkeypatch):
     """A timed-out build ships no tail itself; the renter still gets the last lines from the build
     log in the DinD container, then the timeout line."""
@@ -601,7 +624,6 @@ async def test_A27b_the_teardown_freezes_the_build_container_before_its_egress_r
     await svc._teardown_dind_build(
         ssh_client=ssh_client,
         dind_name="dind_x",
-        dind_image="img",
         dind_ip="172.20.0.2",
         cidrs=["10.0.0.0/8"],
         default_extra={},
@@ -640,7 +662,7 @@ async def test_A27c_a_build_container_the_pause_did_not_freeze_is_killed_before_
     and exits 0 only once the DinD is confirmed paused, stopped or gone (DAH-5666)."""
     ssh_client = _make_dind_ssh()
     await svc._teardown_dind_build(
-        ssh_client=ssh_client, dind_name="dind_x", dind_image="img", dind_ip=None, cidrs=[], default_extra={}
+        ssh_client=ssh_client, dind_name="dind_x", dind_ip=None, cidrs=[], default_extra={}
     )
     cmd = next(c for c in ssh_client.calls if c.startswith("/usr/bin/docker pause dind_x "))
     log = tmp_path / "log"
@@ -677,7 +699,6 @@ async def test_A27d_the_rules_stay_while_the_build_container_is_not_confirmed_st
     confirmed = await svc._teardown_dind_build(
         ssh_client=ssh_client,
         dind_name="dind_x",
-        dind_image="img",
         dind_ip="172.20.0.2",
         cidrs=["10.0.0.0/8"],
         default_extra={},
