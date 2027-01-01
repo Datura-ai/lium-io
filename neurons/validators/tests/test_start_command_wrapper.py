@@ -215,11 +215,13 @@ def test_term_after_the_command_ended_exits_promptly(tmp_path):
 
 
 def test_a_restart_clears_the_previous_exit_code(tmp_path):
-    code_file = tmp_path / "code"
+    code_file, ready = tmp_path / "code", tmp_path / "ready"
     code_file.write_text("1\n")
-    _, proc = _wrapper(tmp_path, "sleep", "30")
+    # a TERM while the shell still starts the command is lost, so the stop waits until the command runs
+    _, proc = _wrapper(tmp_path, "sh", "-c", f"touch {ready}; exec sleep 30")
     try:
-        assert _wait_for(lambda: not code_file.exists())
+        assert _wait_for(ready.exists)
+        assert not code_file.exists()
     finally:
         _docker_stop(proc)
         proc.wait(timeout=5)
