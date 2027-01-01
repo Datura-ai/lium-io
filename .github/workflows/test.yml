@@ -133,7 +133,7 @@ jobs:
           SQLALCHEMY_DATABASE_URI: sqlite:///test.db
           ASYNC_SQLALCHEMY_DATABASE_URI: sqlite+aiosqlite:///test.db
           TDX_VERIFIER_URL: http://localhost:8000/verify
-        run: pdm run pytest tests/ -v --tb=short --strict-markers -n 2 --dist loadfile --ignore=tests/test_loopback_plugin_setup.py --ignore=tests/test_sshd_bootstrap_script.py
+        run: pdm run pytest tests/ -v --tb=short --strict-markers -n 4 --dist loadfile --ignore=tests/test_loopback_plugin_setup.py --ignore=tests/test_sshd_bootstrap_script.py
 
       - name: Run timing-sensitive tests (serial)
         env:
