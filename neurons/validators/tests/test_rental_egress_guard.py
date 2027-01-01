@@ -2364,6 +2364,26 @@ async def test_the_create_reads_every_rental_bridge_back_on_one_ssh_connection(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "ended"), [(True, False), ("stalled", True)])
+async def test_an_edits_rules_read_leaves_the_connection_it_borrowed_open_unless_the_read_stalled(
+    monkeypatch, answer, ended
+):
+    from services import docker_service
+
+    events = []
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, True))
+    monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+    read = docker_service.require_rental_egress_rules(
+        _reads(events, answer), SimpleNamespace(), None, "miner-hk", edit=True, lent=True
+    )
+    with pytest.raises(docker_service.RentalEgressGuardRefused) if ended else contextlib.nullcontext():
+        await asyncio.wait_for(read, 5)
+
+    assert (("aborted", True) in events) == ended
+
+
+@pytest.mark.asyncio
 async def test_on_a_one_session_host_every_read_on_the_shared_connection_is_answered(monkeypatch, caplog):
     # sshd (MaxSessions 1) refuses a session opened before its loop has freed the last one; a request it answers
     # comes after that free

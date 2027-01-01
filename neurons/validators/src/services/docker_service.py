@@ -3899,6 +3899,7 @@ async def require_rental_egress_rules(
     miner_hotkey: str,
     *,
     edit: bool = False,
+    lent: bool = False,
 ) -> Callable[[], Awaitable[bool]] | None:
     """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
     writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
@@ -3909,7 +3910,7 @@ async def require_rental_egress_rules(
     again, so an unread host refuses before the running pod is touched. The pod's own bridge is made and guarded right before its start
     (``_guard_pod_network_before_start``), which binds the container to it by ID. Returns the executor's own apply when
     it writes the rules, for that pre-start guard to call then read back; None for an older executor, whose rules the
-    guard writes."""
+    guard writes. ``lent``: ``connect_ssh`` lends a connection others use next, so only a read that failed ends it."""
     client = ExecutorApiClient(
         keypair,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
@@ -3942,8 +3943,11 @@ async def require_rental_egress_rules(
                 if executor_apply is None:  # an older executor: the validator writes them here, before anything changes
                     applied = (await apply_rules(run))[1] is None
                 found, error = await verify_rules(run)
-            finally:
-                own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
+            except BaseException:
+                own_ssh.abort()
+                raise
+            if not lent:
+                own_ssh.abort()  # nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         if not applied or edit:  # unread, not a confirmed miss: the guard's refusal, which holds the node
             raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
@@ -13970,14 +13974,18 @@ class DockerService:
                     connections.callback(digest_lookup.cancel)
                 # DAH-6855: on a connection of its own, so it runs beside the SSH connect and the host reads; its answer
                 # is judged at the rental_egress step, before any container, volume or image on the node is touched.
-                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked
+                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked. By
+                # then it has its pod guard's connection open and borrows it: some hosts take four from one address
                 check_rental_egress = partial(
                     require_rental_egress_rules,
-                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                    (lambda: connect_own_ssh())
+                    if local_volume
+                    else partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
                     executor_info,
                     keypair,
                     payload.miner_hotkey,
                     edit=bool(local_volume),
+                    lent=bool(local_volume),
                 )
                 early_egress_check: asyncio.Task[Callable[[], Awaitable[bool]] | None] | None = None
                 if not local_volume:
@@ -14029,9 +14037,8 @@ class DockerService:
                 if payload.keep_container_layer:
                     if not local_volume:
                         raise LayerNotKept("no_volume", retry=False)
-                    layer_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
-                    connections.push_async_callback(layer_ssh.aclose)
-                    swap_class = partial(_KeepLayerSwap, connect=layer_ssh, pod_id=payload.pod_id)
+                    # the undo takes the start lock only after the layer session closed: both use one connection in turn
+                    swap_class = partial(_KeepLayerSwap, connect=start_lock_ssh, pod_id=payload.pod_id)
                 # DAH-2740: undoes a failed edit while this SSH session is still open
                 edit_swap = await connections.enter_async_context(
                     swap_class(
