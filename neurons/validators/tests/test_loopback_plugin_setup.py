@@ -959,6 +959,7 @@ def test_setup_cut_short_while_reading_the_plugins_saved_config_names_that_read(
             time.sleep(0.01)
 
     # Act: the setup now waits in the read, with the writer held open and nothing written
+    time.sleep(0.2)  # the pipe opens just before the read starts; a SIGTERM in between is seen only after the read
     try:
         process.send_signal(signal.SIGTERM)
         _, stderr = process.communicate(timeout=20)
