@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -813,7 +814,9 @@ def test_the_reload_script_says_reloaded_only_when_the_signal_reached_our_sshd_o
 ):
     proc = subprocess.Popen(["sleep", "30"])
     try:
-        exe = os.readlink(f"/proc/{proc.pid}/exe")
+        exe = os.path.realpath(shutil.which("sleep"))
+        while os.readlink(f"/proc/{proc.pid}/exe") != exe:  # Popen can return before the child is `sleep`
+            time.sleep(0.001)
         res = _run_reload(
             tmp_path,
             pid=None if "missing pid" in case or case == "listener down" else proc.pid,
