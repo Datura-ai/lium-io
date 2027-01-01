@@ -80,6 +80,9 @@ DEFAULT_JOB_PAUSE_ASKED_AT_MOST_ONCE_PER_SECONDS = 24 * 60 * 60
 # The all-cards proof gave a verdict on these cards since this boot.
 ALLCARDS_JUDGED_KEY = "allcards_judged:{miner_hotkey}:{executor_uuid}:{cards_and_boot}"
 ALLCARDS_JUDGED_VALID_SECONDS = 24 * 60 * 60
+# The SM count each card of a node gave in its last run pinned to it, and the metrics of the node's last full matmul.
+CARD_SM_COUNTS_KEY = "card_sm_counts:{miner_hotkey}:{executor_uuid}"
+CARD_SM_COUNTS_VALID_SECONDS = 30 * 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,7 @@ class CapabilityCheck:
     ) -> CheckResult:
         """A node held by a filler is judged by a small matmul sample beside it, not the full check."""
         what_filler: dict = {"filler_container": filler_container}
+        gpu_metrics = None
         cycle = _filler_cycle_index(ctx)
         # a node with no verdict yet is sampled now, not at its turn up to a day later
         unjudged = not seen and settings.FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES > 0
@@ -125,6 +129,8 @@ class CapabilityCheck:
             )
             what_filler["matmul_sample"] = sample
             card = sample.get("card_index", 0)
+            if "sm_count" in sample:
+                gpu_metrics = await node_gpu_metrics(ctx, specs, None, {card: sample["sm_count"]})
             if _filler_sample_failed_card(sample):
                 # stored like a mismatch: the node fails every cycle until a run on this card passes
                 mismatches = await judge_gpu_model(ctx, [work_proof_failed(specs, card)], {card})
@@ -163,7 +169,8 @@ class CapabilityCheck:
             check_id=self.check_id,
             what=what_filler,
         )
-        return CheckResult(passed=True, event=event)
+        updates = {"state": replace(ctx.state, gpu_metrics=gpu_metrics)} if gpu_metrics is not None else {}
+        return CheckResult(passed=True, event=event, updates=updates)
 
     async def _lium_workload_result(
         self, ctx: Context, probe: dict, stopped: tuple[str, ...] = ()
@@ -296,6 +303,7 @@ class CapabilityCheck:
         # a node of several cards is measured only by the proof of them all
         all_cards_proven = allcards is None or allcards.outcome == ALLCARDS_PASSED
         card_metrics = getattr(result, "card_metrics", None)
+        card_sm_counts = sm_counts(card_metrics)
         card_refused = getattr(getattr(result, "all_cards", None), "card_refused", False)
         if allcards is not None and allcards.outcome != ALLCARDS_DEFERRED:
             await _redis_set(ctx, _allcards_judged_key(ctx), ALLCARDS_JUDGED_VALID_SECONDS)
@@ -364,8 +372,11 @@ class CapabilityCheck:
             # in the published specs. Only on success and only when present (fail-safe:
             # None leaves state untouched and no gpu_metrics key is ever published).
             state_changes: dict = {}
+            gpu_metrics = None
             if result.metrics is not None:
-                state_changes["gpu_metrics"] = result.metrics
+                gpu_metrics = await node_gpu_metrics(ctx, specs, result.metrics, card_sm_counts)
+            if gpu_metrics is not None:
+                state_changes["gpu_metrics"] = gpu_metrics
             if allcards is not None and not allcards.listed:
                 state_changes["allcards_not_proven"] = True
             updates: dict = {"state": replace(ctx.state, **state_changes)} if state_changes else {}
@@ -374,7 +385,7 @@ class CapabilityCheck:
                 event=event,
                 updates=updates,
                 measurement=(
-                    CapabilityMeasurement(result.metrics) if all_cards_proven and not ctx.config.first_pass else None
+                    CapabilityMeasurement(gpu_metrics) if all_cards_proven and not ctx.config.first_pass else None
                 ),
             )
 
@@ -635,6 +646,41 @@ async def _redis_set(ctx: Context, template: str, ttl_seconds: int, *, value: st
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(_m("All-cards state write failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+def sm_counts(card_metrics: dict[int, dict] | None) -> dict[int, int]:
+    return {card: int(card_metrics[card]["sm_count"]) for card in judged_cards(None, card_metrics)}
+
+
+async def node_gpu_metrics(
+    ctx: Context, specs: dict, metrics: dict | None, card_sm_counts: dict[int, int]
+) -> dict | None:
+    """The metrics to publish for the node: those of its last full matmul (`metrics`, or the stored ones when this cycle
+    ran none), with the lowest SM count of its cards. Cards of one name can differ, the full matmul reads one of them, and
+    the runs pinned to a card (`card_sm_counts`) are rare, so each card's last count is kept. None publishes nothing, and
+    the backend keeps what it has: a failed read must not raise the count."""
+    uuids = [card.get("uuid") for card in (specs.get("gpu") or {}).get("details") or []]
+    if len(uuids) < 2:
+        return metrics
+    try:
+        raw = await ctx.services.redis.get(_allcards_key(ctx, CARD_SM_COUNTS_KEY))
+        stored = json.loads(raw) if raw else {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(_m("Card SM counts read failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return None
+    counts = {uuid: count for uuid, count in stored.get("counts", {}).items() if uuid in uuids}
+    counts.update({uuids[card]: count for card, count in card_sm_counts.items() if card < len(uuids)})
+    if metrics is None and stored.get("uuids") == uuids:
+        metrics = stored.get("metrics")
+    await _redis_set(
+        ctx,
+        CARD_SM_COUNTS_KEY,
+        CARD_SM_COUNTS_VALID_SECONDS,
+        value=json.dumps({"uuids": uuids, "counts": counts, "metrics": metrics}),
+    )
+    if metrics is None or not counts:
+        return metrics
+    return {**metrics, "sm_count": min([*sm_counts({0: metrics}).values(), *counts.values()])}
 
 
 async def unanswered_cards_on_lium_workload(
@@ -930,6 +976,7 @@ async def _card_matmul_sample(
                 mismatch = gpu_model_mismatch(specs, result.metrics, card_index)
                 found = [mismatch] if mismatch else []
                 sample["gpu_model_mismatch"] = mismatch.as_dict() if mismatch else None
+                sample["sm_count"] = int(result.metrics["sm_count"])
             elif unmeasured_cards(specs, None, {card_index: result.metrics}):
                 sample["no_numbers"] = True
         else:
