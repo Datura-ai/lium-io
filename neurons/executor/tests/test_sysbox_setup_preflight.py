@@ -1215,3 +1215,17 @@ def test_seed_stops_when_no_subnet_is_free(tmp_path, env, reason):
     assert result.rc == 1
     assert f"No free subnet for Docker ({reason})" in result.output
     assert _daemon_json(tmp_path) == "{}"
+
+
+def test_seed_names_a_blocking_route_when_the_highest_subnet_is_reserved(tmp_path):
+    owner = '{"default-address-pools": [{"base": "172.31.0.0/16", "size": 24}]}'
+    result = run_check(
+        tmp_path,
+        SEED,
+        env={"STUB_ALL_CONTAINERS": "aaa old_one", "STUB_IP_LOCAL": r"192\.0|172\.(1[6-9]|2[0-9]|30)\."},
+        files={"etc/docker/daemon.json": owner},
+        with_jq=True,
+    )
+    assert result.rc == 1
+    assert "No free subnet for Docker (172.30.0.0/16 dev br0 proto kernel scope link)" in result.output
+    assert _daemon_json(tmp_path) == owner

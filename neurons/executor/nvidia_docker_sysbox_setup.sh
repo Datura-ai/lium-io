@@ -1434,7 +1434,7 @@ seed_sysbox_network_config() {
     pool=$(jq -r '."default-address-pools"[]?.base' "$file")
     if { [ -z "$bip" ] && ! bip=$(free_docker_subnet "$1" "${pool:-$2}"); } ||
        { [ -z "$pool" ] && ! pool=$(free_docker_subnet "$2" "$bip"); }; then
-        fail "No free subnet for Docker ($(routes_over 172.31.0.0/16 | head -1)): set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
+        fail "No free subnet for Docker ($(for n in {31..16}; do grep -q "^172\.$n\." <<< "$bip"$'\n'"$pool" || routes_over "172.$n.0.0/16"; done | head -1)): set \"bip\" and \"default-address-pools\" in /etc/docker/daemon.json yourself, then re-run."
         return 1
     fi
     jq --indent 4 --arg bip "${bip:-}" --arg pool "${pool:-}" 'if (.bip // "") == "" then .bip = $bip else . end
