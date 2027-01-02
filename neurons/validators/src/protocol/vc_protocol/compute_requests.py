@@ -316,7 +316,12 @@ class RentedExecutorsResponse(BaseModel):
     ) -> bool:
         if miner_hotkey in self.banned_hotkeys:
             return True
-        if executor_uuid and _executor_key(executor_uuid) in {_executor_key(i) for i in self.banned_executor_ids}:
+        # a listed node's ban applies under the miner it is listed under
+        node = _executor_key(executor_uuid) if executor_uuid else None
+        if (
+            node in {_executor_key(i) for i in self.banned_executor_ids}
+            and self.executor_owner_hotkeys.get(node, miner_hotkey) == miner_hotkey
+        ):
             return True
         if miner_coldkey and miner_coldkey in self.banned_coldkeys:
             return True

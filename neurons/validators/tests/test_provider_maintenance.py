@@ -5,6 +5,7 @@ kept; a rented node is judged after its pod states are read and a downed pod is 
 """
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from helpers import build_context_config, build_services, build_state
@@ -16,6 +17,7 @@ from neurons.validators.src.services.task.checks.rented_machine import TenantEnf
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages
 from neurons.validators.src.services.task.pipeline import ParallelStage
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
+from neurons.validators.src.services.task.result_handler import ResultHandler
 from test_rented_machine_check import (
     DummyBackendClient,
     DummyScoreCalculator,
@@ -107,6 +109,26 @@ async def test_a_rented_node_passes_on_to_tenant_enforcement(context_factory):
     assert result.passed is True
 
 
+@pytest.mark.parametrize("owner, in_window", [(None, True), ("miner-hotkey", True), ("other-hotkey", False)])
+@pytest.mark.asyncio
+async def test_the_result_carries_the_window_the_check_read(context_factory, owner, in_window):
+    ctx = _ctx(context_factory, START)
+    ctx.state.rented_data.executor_owner_hotkeys = {EXECUTOR: owner} if owner else {}
+
+    check = await ProviderMaintenanceCheck().run(ctx)
+    result = await ResultHandler(redis_service=None, dry_run=True).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey=ctx.miner_hotkey, job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info={},
+        log_text="x",
+        success=check.passed,
+    )
+
+    assert check.passed is not in_window
+    assert result.is_in_maintenance is in_window
+
+
 @pytest.mark.parametrize("fast_path", [False, True])
 def test_the_idle_check_runs_before_every_probe(fast_path):
     names: list[str] = []
@@ -175,3 +197,53 @@ async def test_after_the_window_a_downed_pod_is_pod_not_running_again(context_fa
 
     assert result.event.reason_code == TenantEnforcementMessages.POD_NOT_RUNNING.reason
     assert result.updates["clear_verified_job_info"] is True
+
+
+OTHER_NODE = "executor-456"
+
+
+@pytest.mark.parametrize(
+    "listed, owners, holders, in_window",
+    [
+        (EXECUTOR, {}, None, True),  # no owner sent: as before
+        (EXECUTOR, {EXECUTOR: "miner-hotkey"}, None, True),
+        (EXECUTOR, {EXECUTOR: "other-hotkey"}, None, False),
+        # the cards are anchored to another node of this miner
+        (OTHER_NODE, {OTHER_NODE: "miner-hotkey"}, [f"miner-hotkey:{OTHER_NODE}"] * 2, True),
+        (OTHER_NODE, {}, [f"miner-hotkey:{OTHER_NODE}"] * 2, True),
+        # one card moved over, a free card, another miner's anchor, a record without a hotkey, no read this cycle
+        (OTHER_NODE, {}, [f"miner-hotkey:{OTHER_NODE}", f"miner-hotkey:{EXECUTOR}"], False),
+        (OTHER_NODE, {}, [f"miner-hotkey:{OTHER_NODE}", None], False),
+        (OTHER_NODE, {}, [f"other-hotkey:{OTHER_NODE}"] * 2, False),
+        (OTHER_NODE, {}, [OTHER_NODE] * 2, False),
+        (OTHER_NODE, {}, [None, None], False),
+        (OTHER_NODE, {}, None, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_window_is_read_for_this_miners_node(context_factory, listed, owners, holders, in_window):
+    rented_data = RentedExecutorsResponse(
+        executors={},
+        maintenance_executor_ids=[listed],
+        maintenance_windows_by_executor={listed: WINDOW},
+        executor_owner_hotkeys=owners,
+    )
+    ctx = context_factory(
+        state=build_state(rented_data=rented_data),
+        config=build_context_config(job_batch_id=_batch(START)),
+        miner_hotkey="miner-hotkey",
+    ).model_copy(
+        update={"gpu_anchor_holders_seen": holders and {f"gpu-{i}": holder for i, holder in enumerate(holders)}}
+    )
+
+    result = await ProviderMaintenanceCheck().run(ctx)
+
+    assert result.passed is not in_window
+    assert OTHER_NODE not in str(result.event.what_we_saw)
+
+
+@pytest.mark.parametrize("fast_path", [False, True])
+def test_the_idle_check_runs_after_the_cards_are_read(fast_path):
+    names = [type(chk).__name__ for chk in PipelineFactory.build_checks(fast_path=fast_path)]
+
+    assert names.index("GpuAttestationIdentityCheck") < names.index("ProviderMaintenanceCheck")

@@ -217,12 +217,7 @@ class MinerResults:
             # Read the incentive-layer gates off rented_data exactly as ResultHandler does, rather
             # than hardcoding them: forcing score=1.0 buys a place in the mining pool, it does not
             # exempt the node from spot-tier or Discord exclusions.
-            pay_flags = rental_pay_flags(rented_data, executor_uuid)
-            is_in_maintenance = executor_uuid in (rented_data.maintenance_executor_ids or [])
-            discord_connected_ids = rented_data.provider_discord_connected_executor_ids
-            provider_discord_connected = (
-                True if discord_connected_ids is None else executor_uuid in discord_connected_ids
-            )
+            pay_flags = rental_pay_flags(rented_data, executor_uuid, payload.miner_hotkey)
 
             log_text = _m(
                 MANUAL_RENTAL_FORCED_PASS_EVENT,
@@ -255,8 +250,8 @@ class MinerResults:
                     is_spot=pay_flags["is_spot"],
                     is_on_spot_pay_list=pay_flags["is_on_spot_pay_list"],
                     is_flex=pay_flags["is_flex"],
-                    provider_discord_connected=provider_discord_connected,
-                    is_in_maintenance=is_in_maintenance,
+                    provider_discord_connected=pay_flags["provider_discord_connected"],
+                    is_in_maintenance=pay_flags["is_in_maintenance"],
                 )
             )
 
