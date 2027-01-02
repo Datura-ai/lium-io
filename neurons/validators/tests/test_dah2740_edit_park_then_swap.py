@@ -295,6 +295,7 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         ("failed to initialize NVML: Driver/library version mismatch", True),
         ('exec: "true": executable file not found in $PATH', False),
         ("", False),  # the host's time limit ended the test
+        (None, False),  # the connection never answered
     ],
 )
 @pytest.mark.asyncio
@@ -309,6 +310,8 @@ async def test_a_host_that_cannot_start_a_gpu_container_keeps_the_running_pod(sv
 
     def _host(cmd, *args, **kwargs):
         result = answer(cmd, *args, **kwargs)
+        if cmd == start_test and stderr is None:
+            raise TimeoutError
         return _ssh_result(exit_status=125, stderr=stderr) if cmd == start_test else result
 
     ssh.run.side_effect = _host

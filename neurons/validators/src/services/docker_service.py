@@ -2757,16 +2757,19 @@ class _EditSwap:
         """Start a container with the GPUs of the one to be parked while that still runs, and refuse only on
         HostCannotStartGpus' error: any other answer is left to the real create. The image is the executor's, which its
         runner keeps on the node under this tag; one left behind by a slow Docker goes with the other checks (CHECK_NAME)."""
-        tested = await self._unless_deleted(
-            self._run(
-                "gpus=$(/usr/bin/docker inspect -f '{{if .State.Running}}{{range .HostConfig.DeviceRequests}}"
-                "{{if .DeviceIDs}}\"device={{join .DeviceIDs \",\"}}\"{{else}}all{{end}}{{end}}{{end}}' "
-                f"{shlex.quote(container_id)}) && [ -n \"$gpus\" ] && "
-                "/usr/bin/docker run -d --rm --name lium_gpu_start_test_$$_$(date +%s%N) --pull never --network none "
-                '--gpus "$gpus" --entrypoint true daturaai/compute-subnet-executor:latest',
-                timeout=_GPU_START_TEST_TIMEOUT_SECONDS,
+        try:
+            tested = await self._unless_deleted(
+                self._run(
+                    "gpus=$(/usr/bin/docker inspect -f '{{if .State.Running}}{{range .HostConfig.DeviceRequests}}"
+                    "{{if .DeviceIDs}}\"device={{join .DeviceIDs \",\"}}\"{{else}}all{{end}}{{end}}{{end}}' "
+                    f"{shlex.quote(container_id)}) && [ -n \"$gpus\" ] && "
+                    "/usr/bin/docker run -d --rm --name lium_gpu_start_test_$$_$(date +%s%N) --pull never --network none "
+                    '--gpus "$gpus" --entrypoint true daturaai/compute-subnet-executor:latest',
+                    timeout=_GPU_START_TEST_TIMEOUT_SECONDS,
+                )
             )
-        )
+        except TimeoutError:
+            return  # no answer at all, not even the host's own time limit: as above, the real create decides
         # the docker CLI and the NVIDIA hook write it with different capitals
         if tested.exit_status != 0 and "driver/library version mismatch" in (tested.stderr or "").lower():
             raise HostCannotStartGpus()
