@@ -86,9 +86,15 @@ class LayerSession:
     def __init__(self, connect: Callable[[], Any], pod_id: str):
         self._connect, self._pod_id = connect, pod_id
         self._process: asyncssh.SSHClientProcess | None = None
+        self._left: asyncio.Future | None = None  # done once the last helper has left its channel
         self._stack = AsyncExitStack()
         # a step whose caller gave up still ends first: the helper answers in order
         self._turn = asyncio.Lock()
+
+    @property
+    def still_open(self) -> bool:
+        """The last closed helper is still on its channel, now and not when `close` stopped waiting."""
+        return self._left is not None and not self._left.done()
 
     async def open(self) -> str | None:
         """Start the helper; its first step finishes what an earlier recreate left (see ``finish_layer_swap``)."""
@@ -117,14 +123,14 @@ class LayerSession:
                 raise LayerNotKept("connection_lost", type(exc).__name__) from exc
             return await self._read()
 
-    async def close(self) -> None:
+    async def close(self, wait: float = 10) -> None:
         """The helper ends once its step under way has, and the lock with it."""
         process, self._process = self._process, None
         with suppress(asyncssh.Error, OSError):
             if process is not None:
+                self._left = asyncio.gather(process.wait_closed(), return_exceptions=True)
                 process.stdin.write_eof()
-                async with asyncio.timeout(10):
-                    await process.wait_closed()
+                await asyncio.wait({self._left}, timeout=wait)
         if process is not None:
             process.close()
         with suppress(Exception):
