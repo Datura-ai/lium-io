@@ -2606,6 +2606,21 @@ class EncryptedVolumeNotRemountable(Exception):
         super().__init__(f"[park_current_container] {self.renter_sentence}")
 
 
+class HostCannotStartGpus(Exception):
+    """DAH-9311: the host's NVIDIA driver was updated without a reboot of the host: running containers work on, no GPU
+    container starts. ``renter_sentence`` is the wire `msg`; the text after it is what the backend classifies."""
+
+    renter_sentence = (
+        "The NVIDIA driver of this pod's server was updated without a restart of the server, so a stopped pod could not "
+        "start again. The edit or reboot was refused and your running pod was left untouched"
+    )
+
+    def __init__(self):
+        super().__init__(
+            f"[park_current_container] {self.renter_sentence}: nvml error: driver/library version mismatch"
+        )
+
+
 def _encrypted_volume_files_check(container: str) -> str:
     """Prints `plain` for a pod without an encrypted volume, else `missing:` followed by the files a remount needs that
     are gone from the running pod's ciphertext dir (none: nothing after the colon). Read from the host through the
@@ -2739,22 +2754,17 @@ class _EditSwap:
         return await _run_with_host_timeout(self.ssh_client, command, timeout or _PARK_COMMAND_TIMEOUT_SECONDS)
 
     async def _refuse_if_host_cannot_start_gpus(self) -> None:
-        """DAH-9311: a host whose NVIDIA driver was updated without a reboot keeps its running containers and starts no
-        new GPU container. Start one from the pod's own image (nothing to pull) while the pod still runs, and refuse
-        only on that one error: any other answer is left to the real create."""
+        """Start a GPU container from the pod's own image (nothing to pull) while the pod still runs, and refuse only on
+        HostCannotStartGpus' error: any other answer is left to the real create."""
         tested = await self._run(
             "image=$(/usr/bin/docker inspect -f '{{if and .State.Running .HostConfig.DeviceRequests}}{{.Image}}{{end}}' "
             f"{shlex.quote(self.container_name)}) && [ -n \"$image\" ] && "
             '/usr/bin/docker run --rm --pull never --network none --gpus all --entrypoint true "$image"',
             timeout=_GPU_START_TEST_TIMEOUT_SECONDS,
         )
-        error = (tested.stderr or "").strip()
-        if tested.exit_status != 0 and "driver/library version mismatch" in error:
-            raise Exception(
-                "[park_current_container] the server's NVIDIA driver was updated without a reboot, so a stopped pod could "
-                "not start again. The pod was not touched and keeps running. Docker said: nvml error: driver/library "
-                "version mismatch"
-            )
+        # the docker CLI and the NVIDIA hook write it with different capitals
+        if tested.exit_status != 0 and "driver/library version mismatch" in (tested.stderr or "").lower():
+            raise HostCannotStartGpus()
 
     async def park(self) -> str | None:
         """Rename the running container aside and stop it. None when there is nothing to park."""
@@ -16340,6 +16350,7 @@ class DockerService:
                             ContainerKilledDuringBootstrap,
                             DockerLoginFailed,
                             EncryptedVolumeNotRemountable,
+                            HostCannotStartGpus,
                             ImageFlattenRefused,
                             RequestedCapabilityUnavailable,
                         ),

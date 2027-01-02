@@ -290,6 +290,7 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     ("stderr", "refused"),
     [
         ("nvidia-container-cli: initialization error: nvml error: driver/library version mismatch: unknown", True),
+        ("failed to initialize NVML: Driver/library version mismatch", True),
         ('exec: "true": executable file not found in $PATH', False),
         ("", False),  # the host's time limit ended the test
     ],
@@ -297,6 +298,8 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_host_that_cannot_start_a_gpu_container_keeps_the_running_pod(svc, monkeypatch, stderr, refused):
     """DAH-9311: a driver updated without a reboot stops every new GPU container, so the running one is not stopped."""
+    from services.docker_service import HostCannotStartGpus
+
     payload = _edit_payload()
     ssh = _ssh_recording()
     answer = ssh.run.side_effect
@@ -318,7 +321,7 @@ async def test_a_host_that_cannot_start_a_gpu_container_keeps_the_running_pod(sv
     assert result.failure_step == "park_current_container"
     # the backend names the host's fault by these words (GPU_RUNTIME_NVML_MISMATCH)
     assert "nvml error: driver/library version mismatch" in result.detail
-    assert "keeps running" in result.detail
+    assert result.msg == HostCannotStartGpus.renter_sentence
     assert not [c for verb in ("rename", "stop", "kill", "rm") for c in _docker(ssh.commands, verb)]
     svc.clean_existing_containers.assert_not_awaited()
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
