@@ -605,8 +605,8 @@ async def test_an_undo_whose_bridge_reservation_and_release_stall_is_its_guards_
     own_sessions: list = []
 
     @contextlib.asynccontextmanager
-    async def own_ssh(*args):
-        own_sessions.append(Mock())
+    async def own_ssh(*args, **kwargs):
+        own_sessions.append(Mock(is_closed=lambda: False))
         yield own_sessions[-1]
 
     monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
@@ -646,7 +646,7 @@ async def test_an_undo_whose_bridge_reservation_and_release_stall_is_its_guards_
     client.start.assert_not_awaited()
     # the reservation only, on the guard's own connection, aborted when the guard gave up: never released
     assert stalled_on == own_sessions[:1]
-    own_sessions[0].abort.assert_called_once()
+    assert own_sessions[0].abort.call_count == 2  # the guard's deadline, then the end of the edit
 
 
 @pytest.mark.real_egress_guard
@@ -672,8 +672,8 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
     )
 
     @contextlib.asynccontextmanager
-    async def own_ssh(*args):
-        yield Mock()
+    async def own_ssh(*args, **kwargs):
+        yield Mock(is_closed=lambda: False)
 
     monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
     released: list = []
