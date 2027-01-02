@@ -205,6 +205,43 @@ detect_shell() {
     fi
 }
 
+# The ports, in hex, on which the process of this /proc directory listens; fails if its open files cannot be read
+listening_ports() {
+    sockets=$(ls -l "$1/fd" 2>/dev/null) || true  # a file closed while ls reads fails it too, the rest is still good
+    case "$sockets" in *" -> "*) ;; *) return 1 ;; esac
+    cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | while read -r _ address _ state _ _ _ _ _ inode _; do
+        [ "$state" = 0A ] || continue
+        case "$sockets" in *"socket:[$inode]"*) echo "${address##*:}" ;; esac
+    done
+}
+
+# A rebooted pod keeps its files, so the executor may already have started the old token's Jupyter on this port; the new
+# one would then move to the next port, where the pod's link does not lead
+stop_previous_jupyter() {
+    hex_port=$(printf '%04X' "$JUPYTER_PORT")
+    for signal in TERM TERM TERM TERM TERM KILL; do
+        pids=$(for cmdline in $(grep -ls '/opt/jupyter-env/bin/[j]upyter' /proc/[0-9]*/cmdline); do
+            # the program Python runs, not a renter's process that only names this path
+            tr '\0' '\n' < "$cmdline" | sed -n 2p | grep -qxE '/opt/jupyter-env/bin/jupyter(-lab)?' || continue
+            ports=$(listening_ports "${cmdline%/cmdline}") || {
+                # another user's open files: only if that user listens on the port, then the --port check below decides
+                uid=$(sed -n 's/^Uid:[^0-9]*[0-9]*[^0-9]*\([0-9]*\).*/\1/p' "${cmdline%/cmdline}/status") || continue
+                grep -qE ":$hex_port +[0-9A-F]+:0000 +0A +[^ ]+ +[^ ]+ +[^ ]+ +$uid " /proc/net/tcp /proc/net/tcp6 || continue
+            }
+            if [ -n "$ports" ]; then
+                echo "$ports" | grep -qx "$hex_port" || continue
+            else
+                # still starting, or its files are unreadable: it takes the port it was given
+                tr '\0' '\n' < "$cmdline" | grep -qxF -e "--port=$JUPYTER_PORT" || continue
+            fi
+            echo "$cmdline"
+        done 2>/dev/null | cut -d/ -f3) || true
+        [ -n "$pids" ] || return 0
+        kill -s "$signal" $pids 2>/dev/null || true
+        sleep 1
+    done
+}
+
 # Start jupyter lab
 start_jupyter() {
     echo "Starting Jupyter Lab on port $JUPYTER_PORT..."
@@ -239,6 +276,8 @@ nohup /opt/jupyter-env/bin/jupyter lab \\
     > /jupyter.log 2>&1 &
 EOF
     )
+    # after the write: a restart by the executor from here on already uses the new token
+    stop_previous_jupyter
     sh "$JUPYTER_RESTART_SCRIPT"
     
     # Wait a moment for Jupyter to start
