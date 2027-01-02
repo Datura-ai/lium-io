@@ -424,6 +424,7 @@ class VolumeMount:
     source: str
     target: str
     read_only: bool = False
+    expected_driver: str | None = None
 
 
 @dataclass(slots=True)
@@ -1552,6 +1553,17 @@ class RentalDockerSdkClient:
         # Started by ID, never a same-name successor (a restored container that took the name since the create); a
         # failure carries the ID (created_container_id), so its cleanup removes this container, never the successor.
         try:
+            for volume in spec.volumes:
+                if volume.expected_driver is None:
+                    continue
+                info = self._api_client.inspect_container(container_id) if container_id else {}
+                if not any(
+                    mount.get("Type") == "volume" and mount.get("Destination") == volume.target
+                    and mount.get("Name") == volume.source
+                    and _with_default_tag(mount.get("Driver") or "") == _with_default_tag(volume.expected_driver)
+                    for mount in info.get("Mounts") or ()
+                ):
+                    raise RentalDockerOperationError("Docker did not attach the requested Volume")
             if spec.before_start is not None:
                 spec.before_start(
                     [
@@ -2409,6 +2421,7 @@ def _build_rental_ssh_http_adapter_class(
             channel.settimeout(self.timeout)
             # paramiko waits for the exec's acknowledgement with no deadline; closing the channel ends the wait
             deadline = threading.Timer(_DOCKER_SSH_REOPEN_TIMEOUT_SECONDS, channel.close)
+            deadline.daemon = True
             deadline.start()
             try:
                 channel.exec_command("docker system dial-stdio")

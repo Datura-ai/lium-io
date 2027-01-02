@@ -334,16 +334,8 @@ EXECUTOR_LOCK_BLOCKING_TIMEOUT = 10  # Time to wait for lock acquisition (second
 # a pod's start/remount and its pending stop's retry (pod_start_stop_lock): renewed while held, so only a dead
 # holder's lock lapses, this long after it died
 POD_START_STOP_LOCK_TTL = 30
-# DAH-3436 (review): the per-executor CREATE lock. `create_container` sweeps every `pod_*` container it
-# is not told about, so two creates on one node must not overlap: a renter's create holds this lock from
-# before its call until create_container returns (executor_create_exclusion); the rental probe takes it
-# without waiting, skips the node when it is held, and holds it for at most its idleness re-read budget
-# plus its create deadline (rental_probe.py: 30 s + _CREATE_DEADLINE_SECONDS 300 s). The TTL outlasts
-# that whole hold, so the lock cannot lapse while the probe's create is still to sweep, and a renter's
-# create waits as long: the wait ends when the probe's create returns, in practice tens of seconds, and
-# at the deadline on a host where the renter's own create would hang the same way. Distinct from
-# `lock:executor:` (port allocation), which create_container takes itself and would deadlock on if it
-# shared the key.
+# DAH-3436: the create lock outlasts the rental probe's idleness check and create (30 s + 300 s).
+# Separate from the port allocation lock that create_container takes itself.
 EXECUTOR_CREATE_LOCK_TIMEOUT = 360  # TTL (seconds)
 EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT = 360  # a renter's create waits at most this long
 
@@ -378,6 +370,51 @@ def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
     # names the create EXECUTION holding the lock: a late release by an earlier create of the same pod whose lock
     # lapsed must not free a retry's lock, and a restarted connector releases exactly its cut-off creates' locks
     return f"create:{pod_id}:{create_id}" if create_id else f"create:{pod_id}"
+
+
+# A filler must finish before removal, and S3 starts can reconfigure a shared driver: such a start runs alone.
+_EXCLUSIVE_LOCK_TOKEN_PREFIX = "exclusive-"
+
+# The lock's value names every renter start running on the node, each with its own end ("<start>@<unix ms>"): it is free
+# once the last of them ended, and a start whose process died lapses on time, however many start after it.
+_JOIN_CREATE_LOCK = """
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local lapses = now + redis.call('PTTL', KEYS[1])
+local starts = {}
+for start, ends in string.gmatch(redis.call('GET', KEYS[1]) or '', '([^%s@]+)@?(%d*)') do
+  ends = math.min(tonumber(ends) or lapses, lapses)
+  if ends > now then
+    if ARGV[4] == '1' or string.sub(start, 1, 7) ~= 'create:' or string.sub(start .. ':', 1, #ARGV[2]) == ARGV[2] then
+      return 0
+    end
+    starts[#starts + 1] = string.format('%s@%.0f', start, ends)
+  end
+end
+starts[#starts + 1] = string.format('%s@%.0f', ARGV[1], now + ARGV[3] * 1000)
+redis.call('SET', KEYS[1], table.concat(starts, ' '), 'EX', ARGV[3])
+return 1
+"""
+_LEAVE_CREATE_LOCK = """
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local lapses = now + redis.call('PTTL', KEYS[1])
+local left, last, held = {}, 0, false
+for entry in string.gmatch(redis.call('GET', KEYS[1]) or '', '%S+') do
+  local start, ends = string.match(entry, '^([^@]+)@?(%d*)$')
+  if start == ARGV[1] then
+    held = true
+  else
+    left[#left + 1] = entry
+    last = math.max(last, math.min(tonumber(ends) or lapses, lapses))
+  end
+end
+if not held then return 0 end
+if last <= now then return redis.call('DEL', KEYS[1]) end
+redis.call('SET', KEYS[1], table.concat(left, ' '), 'PX', string.format('%.0f', last - now))
+return 1
+"""
+
 
 # DAH-2475: connection-pool resilience. The client used to be built with no options at all, which
 # meant an UNBOUNDED pool and no retries: a wave of concurrent container creates each grabbed a fresh
@@ -831,21 +868,19 @@ class RedisService:
         )
 
     @asynccontextmanager
-    async def executor_create_exclusion(self, executor_id: str, pod_id: str):
-        """Hold the per-executor create lock around a renter's create_container (DAH-3436, review).
-
-        The lock keeps the rental probe off a node whose rent is being created (the probe's sweep would
-        remove the renter's `pod_*` container) and makes a renter's create wait while the probe's create
-        is on the host, at most EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT (a second renter create on the same
-        executor waits behind the first the same way). A lock that cannot be taken (Redis unreachable, or
-        still held at the deadline) is logged and the create goes ahead: the validator's own housekeeping
-        never refuses a renter. Yields whether the lock is held. A release after the TTL passed
-        (LockNotOwnedError) is expected for a slow create and ignored.
-        """
-        lock = self.executor_create_lock(executor_id)
+    async def executor_create_exclusion(self, executor_id: str, pod_id: str, *, exclusive: bool = False):
+        """Ordinary renter starts of different pods share the lock; an exclusive start and the probe get it after all of them.
+        On Redis failure or at the deadline the create proceeds without the lock as before."""
+        key = _executor_create_lock_key(executor_id)
+        token = _renter_create_lock_token(pod_id, renter_create_id.get())
+        if exclusive:
+            token = _EXCLUSIVE_LOCK_TOKEN_PREFIX + token
+        join = (key, token, f"create:{pod_id}:", EXECUTOR_CREATE_LOCK_TIMEOUT, int(exclusive))
         held = False
         try:
-            held = bool(await lock.acquire(token=_renter_create_lock_token(pod_id, renter_create_id.get())))
+            deadline = time.monotonic() + EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT
+            while not (held := bool(await self.redis.eval(_JOIN_CREATE_LOCK, 1, *join))) and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
             if not held:
                 logger.warning(
                     _m(f"Create lock for executor {executor_id} still held at the deadline; creating without it")
@@ -862,7 +897,7 @@ class RedisService:
         finally:
             if held:
                 try:
-                    await lock.release()
+                    await self.redis.eval(_LEAVE_CREATE_LOCK, 1, key, token)
                 except Exception as e:
                     logger.debug(
                         _m(
@@ -931,17 +966,10 @@ class RedisService:
         pod first. A lock with another token (the rental probe's, another pod's create, or another create of this pod)
         is left alone.
         """
-        key = _executor_create_lock_key(executor_id)
+        token = _renter_create_lock_token(pod_id, create_id)
         try:
-            async with self.redis.pipeline(transaction=True) as pipe:
-                await pipe.watch(key)
-                if await pipe.get(key) != _renter_create_lock_token(pod_id, create_id).encode():
-                    return
-                pipe.multi()
-                pipe.delete(key)
-                await pipe.execute()
-        except redis.exceptions.WatchError:
-            pass  # released or taken by someone else meanwhile: no longer the cut-off create's
+            for own in (token, _EXCLUSIVE_LOCK_TOKEN_PREFIX + token):
+                await self.redis.eval(_LEAVE_CREATE_LOCK, 1, _executor_create_lock_key(executor_id), own)
         except Exception as e:
             # the lock lapses at its TTL as before; the re-send only waits longer
             logger.warning(_m("Could not release a cut-off create's lock", extra={"pod_id": pod_id, "error": str(e)}))
@@ -1132,7 +1160,7 @@ class RedisService:
         return {int(port) for port in await self.redis.smembers(f"{PROBE_HELD_PORTS_PREFIX}:{executor_id}")}
 
     async def record_pending_pod_ports(
-        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = ""
+        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = "", *, renew: bool = False
     ) -> None:
         """A pod was just given these external ports; the backend's rental list may not show them yet.
         Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's.
@@ -1141,7 +1169,7 @@ class RedisService:
             return
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         expires_at = time.time() + ttl_seconds
-        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
+        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports}, xx=renew)
         await self.redis.expire(key, ttl_seconds)
 
     async def pending_pod_ports(self, executor_id: str) -> set[int]:

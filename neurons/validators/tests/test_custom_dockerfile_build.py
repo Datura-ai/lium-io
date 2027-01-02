@@ -944,6 +944,31 @@ async def _build(svc, monkeypatch, esl):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", ["docker build", "docker save"])
+async def test_a_silent_build_or_export_keeps_its_timeout_when_the_channel_does_not_close(svc, monkeypatch, stall_at):
+    monkeypatch.setattr("services.docker_service._STREAM_CHANNEL_CLOSE_TIMEOUT_SECONDS", 0.01)
+    process = Mock(
+        stdout=asyncio.StreamReader(),
+        stderr=asyncio.StreamReader(),
+        wait_closed=AsyncMock(side_effect=asyncio.Event().wait),
+    )
+    stream = svc.execute_and_stream_logs
+
+    async def _esl(**kwargs):
+        if stall_at not in kwargs["command"]:
+            return True, ""
+        kwargs["ssh_client"] = Mock(create_process=AsyncMock(return_value=process))
+        kwargs["timeout"] = 0.01
+        return await stream(**kwargs)
+
+    ok, step, _ = await _build(svc, monkeypatch, _esl)
+
+    assert (ok, step) == (False, "build_timeout")
+    process.close.assert_called_once()
+    process.wait_closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "phase, step", [("egress", "build_egress_setup"), ("build", "docker_build"), ("export", "build_export")]
 )

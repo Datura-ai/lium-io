@@ -226,6 +226,24 @@ async def test_a_create_fails_at_once_on_a_non_public_miner_address_but_retries_
 
 
 @pytest.mark.asyncio
+async def test_a_retry_contacts_the_miner_on_its_own_turn(mocker, container_service):
+    payload = _make_create_payload(str(uuid4()))
+    _wire_common_mocks(mocker, container_service, payload.executor_id)
+    create = mocker.patch("services.container_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+    pod = (payload.pod_id, container_service_module.executor_key(payload))
+    creates = container_service_module.inflight_creates
+    async with creates.pod_create_locks.setdefault(pod, asyncio.Lock()):
+        retry = asyncio.create_task(container_service.handle_container(payload))
+        await asyncio.sleep(0)
+        assert creates.is_running(*pod)
+        container_service.ssh_service.generate_ssh_key.assert_not_called()
+
+    await asyncio.wait_for(retry, 5)
+    container_service.ssh_service.generate_ssh_key.assert_called_once()
+    create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_create_waits_out_a_miner_that_refuses_connections_while_it_restarts(mocker, container_service):
     # a miner redeploy refuses connections for about a minute; a create used to fail on the first refusal
     executor_id = str(uuid4())

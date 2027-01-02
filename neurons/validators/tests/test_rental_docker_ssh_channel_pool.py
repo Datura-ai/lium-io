@@ -22,6 +22,7 @@ import pytest
 from services.rental_docker_sdk import (
     _DOCKER_SDK_SSH_ADAPTER_LOCK,
     RentalDockerSdkClientFactory,
+    RentalDockerTransportDropped,
     _create_docker_api_client_with_rental_ssh_adapter,
 )
 
@@ -303,6 +304,27 @@ def test_client_build_connects_and_reads_the_daemon_version_outside_the_adapter_
     assert host.adapter_lock_held_at_connect == [False]
     assert host.adapter_lock_held_at_open == [False]
     assert host.open_session_timeouts == [15]
+    api.close()
+
+
+def test_an_unanswered_exec_closes_the_docker_channel(monkeypatch, tmp_path, host):
+    closed = threading.Event()
+
+    def close(channel):
+        _close_at_once(channel)
+        closed.set()
+
+    def unanswered(channel, command):
+        assert closed.wait(timeout=2)
+        raise paramiko.SSHException("Channel closed.")
+
+    monkeypatch.setattr(_FakeChannel, "close", close)
+    monkeypatch.setattr(_FakeChannel, "exec_command", unanswered)
+    monkeypatch.setattr("services.rental_docker_sdk._DOCKER_SSH_REOPEN_TIMEOUT_SECONDS", 0.01)
+    api = _rental_api_client(monkeypatch, tmp_path, host)
+    with pytest.raises(RentalDockerTransportDropped, match="did not start the Docker API command"):
+        api.inspect_container("pod-1")
+    assert host.channels[0].closed
     api.close()
 
 

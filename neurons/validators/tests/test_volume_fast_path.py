@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import asyncssh
 import pytest
 from core.config import settings
-from payload_models.payloads import ContainerCreateRequest
+from payload_models.payloads import ContainerCreateRequest, WorkloadKind
 from services import docker_service as docker_service_module
 from services import loopback_plugin_setup as loopback_plugin_setup_module
 from services.image_flatten import FLATTEN_LOCK_PATH, FlattenLockTimedOut, FlattenMeasureFailed, flatten_wait_command
@@ -690,9 +690,181 @@ async def test_create_container_probes_once_and_passes_it_on(svc, monkeypatch):
     await _run_create_container(svc, _create_payload())
 
     svc.probe_volume_host.assert_awaited_once()
-    assert svc.probe_volume_host.await_args.kwargs["with_df"] is True
+    assert svc.probe_volume_host.await_args.kwargs["with_df"] is False  # a split pod is sized after the flatten wait
     assert svc.resolve_volume_sizing.await_args.kwargs["host_probe"] is probe
     assert svc.create_local_volume.await_args.kwargs["host_probe"] is probe
+
+
+@pytest.mark.asyncio
+async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(svc, monkeypatch):
+    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
+    first = _create_payload()
+    sibling = first.model_copy(update={"pod_id": "0b7a1b5e-6f0e-4b43-9d1c-0f6f3f1f9a11"})
+    creating, created = asyncio.Event(), asyncio.Event()
+
+    async def create_volume(*, local_volume, **_):
+        if local_volume == f"volume_{first.pod_id}":
+            creating.set()
+            await created.wait()
+
+    svc.create_local_volume.side_effect = create_volume
+    # the first pod may hold its turn through an image copy, longer than the node lock's budget
+    monkeypatch.setattr(docker_service_module, "EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT", 0.1)
+    first_create = asyncio.create_task(_run_create_container(svc, first))
+    await asyncio.wait_for(creating.wait(), 10)
+    sibling_create = asyncio.create_task(_run_create_container(svc, sibling))
+    await asyncio.sleep(0.5)
+    # Reclaim can clamp the order before resolve_volume_sizing sees it.
+    assert svc.reclaim_dphn_cache_for_rental.await_count == 1
+    assert svc.resolve_volume_sizing.await_count == 1
+
+    created.set()
+    await asyncio.wait_for(asyncio.gather(first_create, sibling_create), 10)
+    assert svc.reclaim_dphn_cache_for_rental.await_count == 2
+    assert svc.resolve_volume_sizing.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workload_kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
+async def test_a_queued_start_renews_its_ports_until_docker_binds_them(svc, monkeypatch, workload_kind):
+    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    monkeypatch.delattr(svc, "generate_portMappings")
+    svc.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    svc.redis_service.pending_pod_port_claims = AsyncMock(return_value=[])
+    payload = _create_payload()
+    payload.workload_kind = workload_kind
+    renewed = asyncio.Event()
+    svc.redis_service.record_pending_pod_ports = AsyncMock(side_effect=lambda *a, **kw: kw["renew"] and renewed.set())
+    monkeypatch.setattr(docker_service_module, "POD_PORTS_PENDING_TTL_SECONDS", 0.03)
+    lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    )
+    async with lock:
+        create = asyncio.create_task(_run_create_container(svc, payload))
+        await asyncio.wait_for(renewed.wait(), 5)
+        claim, renewal = svc.redis_service.record_pending_pod_ports.await_args_list[:2]
+        assert claim.args == renewal.args == (payload.executor_id, [20001], 0.03)
+        assert claim.kwargs["pod_id"] == payload.pod_id
+        assert claim.kwargs["renew"] is False
+        assert renewal.kwargs == {**claim.kwargs, "renew": True}
+        svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+    assert type(await asyncio.wait_for(create, 5)).__name__ == "ContainerCreated"
+    svc.redis_service.record_pending_pod_ports.reset_mock()
+    await asyncio.sleep(0.03)
+    svc.redis_service.record_pending_pod_ports.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_disk_read_during_cache_reclaim_releases_the_sizing_lock(svc, monkeypatch):
+    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    payload = _create_payload()
+    lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    )
+
+    async def docker_info(ssh_client):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(docker_service_module, "CACHE_RECLAIM_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(svc, "_find_cache_volumes_to_sweep", AsyncMock(return_value=["dphn_cache_weights"]))
+    monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(side_effect=docker_info))
+    result = await asyncio.wait_for(_run_create_container(svc, payload), 5)
+
+    svc.get_docker_root_dir.assert_awaited_once()
+    assert result.failure_step == "volume_sizing"
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stall_at, step, overrides",
+    [
+        ("info", None, {}),  # failed probe and disk measure, but the driver is already enabled
+        ("info", None, dict(disk_share=None)),  # legacy sizing skips the disk measure
+        ("volume ls", "volume_sizing", {}),
+        ("volume inspect", "volume_sizing", {}),
+        ("image inspect", "encrypted_volume_image_inspect", dict(is_sysbox=True, enable_volume_encryption=True)),
+        # the full-node flatten budget read, still reported under the step before it
+        ("image inspect", "volume_host_probe", dict(is_sysbox=True, disk_share=1.0)),
+    ],
+)
+async def test_a_stalled_docker_read_releases_the_sizing_lock(svc, monkeypatch, stall_at, step, overrides):
+    ssh_client = _deploy_ssh_client()
+    _patch_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.delattr(svc, "resolve_volume_sizing")
+    monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=_disabled_plugin_probe()))
+    monkeypatch.setattr(docker_service_module, "wait_for_node_flatten", AsyncMock(return_value=90 * _SIZING_GB))
+    monkeypatch.setattr(docker_service_module, "VOLUME_SIZING_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(svc, "probe_prerun_host", AsyncMock(return_value=None))
+    payload = _create_payload().model_copy(update=overrides)
+    lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    )
+    run = ssh_client.run
+    stalled = AsyncMock(side_effect=_hang)
+    if stall_at == "info":
+        svc.probe_volume_host.return_value = None
+        docker_service_module.wait_for_node_flatten.side_effect = FlattenMeasureFailed("measure failed")
+        monkeypatch.delattr(svc, "create_local_volume")
+        svc.rental_docker_client_factory.client.create_volume = AsyncMock()
+        monkeypatch.setattr(docker_service_module, "_VOLUME_HOST_PROBE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(docker_service_module, "_HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS", 0)
+
+    async def read(command, *args, **kwargs):
+        if command.startswith(f"/usr/bin/docker {stall_at} ") or (stall_at == "info" and "DOCKERROOT=" in command):
+            assert lock.locked()
+            return await stalled(command)
+        if "docker plugin inspect" in command:
+            return Mock(stdout="true\n")
+        if command.startswith("/usr/bin/docker volume ls "):
+            return Mock(exit_status=0, stdout="volume_sibling vloopback:latest\n")
+        return await run(command, *args, **kwargs)
+
+    ssh_client.run = read
+    result = await asyncio.wait_for(_run_create_container(svc, payload), 5)
+
+    stalled.assert_awaited_once()
+    if step is None:
+        assert type(result).__name__ == "ContainerCreated"
+        assert svc.rental_docker_client_factory.client.create_volume.await_args.kwargs["driver"] == "vloopback:v3"
+    else:
+        assert result.failure_step == step
+        svc.create_local_volume.assert_not_awaited()
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_sizing_wait_expiry_during_a_siblings_cache_reclaim_is_not_a_host_failure(svc, monkeypatch):
+    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
+    first = _create_payload()
+    queued = _create_payload().model_copy(update={"executor_id": first.executor_id})
+    reclaiming, reclaimed = asyncio.Event(), asyncio.Event()
+
+    async def reclaim(**_):
+        reclaiming.set()
+        await reclaimed.wait()
+        return True
+
+    monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", reclaim)
+    holder = asyncio.create_task(_run_create_container(svc, first))
+    try:
+        await asyncio.wait_for(reclaiming.wait(), 10)
+        # An earlier image copy used up the extra wait. The reclaim can still succeed.
+        monkeypatch.setattr(docker_service_module, "FLATTEN_WAIT_TIMEOUT_SECONDS", 0)
+        monkeypatch.setattr(docker_service_module, "EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT", 0.01)
+        result = await asyncio.wait_for(_run_create_container(svc, queued), 10)
+        assert result.failure_step == "volume_sizing_wait"
+        svc.resolve_volume_sizing.assert_not_awaited()
+        svc.redis_service.set.assert_not_awaited()
+    finally:
+        reclaimed.set()
+        created = await asyncio.wait_for(holder, 10)
+    assert type(created).__name__ == "ContainerCreated"
 
 
 @pytest.mark.asyncio

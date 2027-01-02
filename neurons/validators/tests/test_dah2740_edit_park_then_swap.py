@@ -405,6 +405,90 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sysbox, step", [
+    (False, "container_cleanup"), (False, "encrypted_volume_check"), (True, "encrypted_volume_image_inspect")
+])
+async def test_a_stalled_volume_read_leaves_the_edit_free_to_restore_the_pod(svc, monkeypatch, sysbox, step):
+    payload = _edit_payload(is_sysbox=sysbox, enable_volume_encryption=True)
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "probe_prerun_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(docker_service, "VOLUME_SIZING_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service, "CACHE_RECLAIM_TIMEOUT_SECONDS", 0.05)
+    if step != "container_cleanup":
+        monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
+
+    read = Mock(side_effect=lambda *a, **kw: asyncio.Event().wait())
+
+    def own_ssh(*args, **kwargs):
+        return contextlib.nullcontext(Mock(is_closed=lambda: False, run=read))
+
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
+    result = await asyncio.wait_for(_run(svc, payload), 5)
+
+    read.assert_called_once()
+    assert result.failure_step == step
+    assert f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}" in ssh.commands
+    assert svc._bring_up_existing_container.await_args.kwargs["ssh_client"] is ssh
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sysbox, step, command", [
+    (False, "encrypted_volume_check", "/v/gocryptfs.conf"),
+    (True, "encrypted_volume_image_inspect", docker_service._ENCRYPTED_VOLUME_IMAGE_LABEL),
+])
+@pytest.mark.parametrize("stalls", [False, True])
+async def test_a_host_that_takes_four_connections_keeps_the_two_an_undo_needs(svc, monkeypatch, sysbox, step, command, stalls):
+    payload = _edit_payload(is_sysbox=sysbox, enable_volume_encryption=True)
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "probe_prerun_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
+    monkeypatch.setattr(docker_service, "VOLUME_SIZING_TIMEOUT_SECONDS", 0.05 if stalls else 5)
+    answer, reads = ssh.run.side_effect, []
+
+    async def run(cmd, *args, **kwargs):
+        if command in cmd:
+            reads.append(cmd)
+            if stalls:
+                await asyncio.Event().wait()
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = run
+    dials, opened = [], []
+
+    @contextlib.asynccontextmanager
+    async def own_ssh(*args, **kwargs):
+        # beside the create's session and Docker's; the first two are slow, so one dialled too early takes their place
+        dials.append(len(dials))
+        if (mine := dials[-1]) < 2:
+            await asyncio.sleep(0.02)
+        if len(opened) == 2:  # also later: the uploaded key may be gone by then
+            raise ConnectionRefusedError("a fifth connection")
+        opened.append((mine, Mock(is_closed=lambda: False)))
+        yield opened[-1][1]
+
+    async def bring_up(**kwargs):
+        assert kwargs["ssh_client"] is ssh
+        async with kwargs["connect_own_ssh"]() as guard, kwargs["start_lock_ssh"]() as lock:
+            assert [(0, guard), (1, lock)] == opened
+            assert not guard.abort.called and not lock.abort.called
+
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock(side_effect=bring_up))
+    result = await asyncio.wait_for(_run(svc, payload), 10)
+
+    assert len(reads) == 1 and [mine for mine, _ in opened] == [0, 1]
+    if stalls:
+        assert result.failure_step == step
+        svc._bring_up_existing_container.assert_awaited_once()
+        assert f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}" in ssh.commands
+    else:
+        assert getattr(result, "failure_step", None) != step
+
+
+@pytest.mark.asyncio
 async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
     # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
     # has no replacement id, and must not remove that container by the pod's name
@@ -597,8 +681,8 @@ async def test_an_undo_whose_bridge_reservation_and_release_stall_is_its_guards_
     assert result.error_code == getattr(FailedContainerErrorCodes, code)
     client.start.assert_not_awaited()
     # the reservation only, on the guard's own connection, aborted when the guard gave up: never released
-    assert stalled_on == own_sessions[:1]
-    assert own_sessions[0].abort.call_count == 2  # the guard's deadline, then the end of the edit
+    assert len(stalled_on) == 1 and stalled_on[0] in own_sessions
+    assert stalled_on[0].abort.call_count == 2  # the guard's deadline, then the end of the edit
 
 
 @pytest.mark.real_egress_guard
@@ -740,7 +824,7 @@ async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_
     # under the pod's host start lock, a GB10's GPU page pool emptied before the start
     assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id), docker_service.EMPTY_GPU_PAGE_POOL]
     assert True not in dials  # nothing authenticated after the purge
-    assert len(dials) == 2  # the guard's connection and the start lock's, both at the edit's start
+    assert len(dials) == 3  # the guard, the start lock and cache reclaim
     assert all(p.close.called for p in holders if p.stdout.readline.await_count)  # the lock went with its hold
 
 

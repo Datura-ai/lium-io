@@ -5892,6 +5892,7 @@ async def test_clean_stale_vloopback_volumes_skips_mounted_and_backend_known(
                     "volume_orphan vloopback:latest\n"
                     "volume_mounted vloopback\n"
                     "volume_backend_known vloopback:latest\n"
+                    "volume_starting vloopback:latest\n"
                     "hc_probe vloopback:latest\n"
                     "custom_loopback vloopback:latest\n"
                     "volume_local local\n"
@@ -5907,6 +5908,7 @@ async def test_clean_stale_vloopback_volumes_skips_mounted_and_backend_known(
         ssh_client=ssh_client,
         default_extra={},
         skip_volume_names={"volume_backend_known"},
+        other_pods_starting=lambda: {"starting"},
     )
 
     # Assert
@@ -5915,6 +5917,7 @@ async def test_clean_stale_vloopback_volumes_skips_mounted_and_backend_known(
     assert "volume_orphan" in volume_command
     assert "volume_mounted" not in volume_command
     assert "volume_backend_known" not in volume_command
+    assert "volume_starting" not in volume_command
     assert "hc_probe" not in volume_command
     assert "custom_loopback" not in volume_command
     assert "volume_local" not in volume_command
@@ -9765,6 +9768,37 @@ async def test_create_container_bootstrap_restore_order_follows_the_volume_kind(
         assert order == ["restore", "docker_run", "keys"]
         assert kwargs["encrypted"] is False
         assert "container_name" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_create_container_restores_the_backup_after_the_volumes_are_ready(docker_service, monkeypatch):
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    payload = _create_payload(str(uuid4()), encrypted=False)
+    payload.external_volume_info = payload.bootstrap_restore.backup_volume_info
+    lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    )
+    order = []
+
+    async def _s3_setup(**kwargs):
+        order.append(("s3_volume", lock.locked()))
+        return True, ""
+
+    async def _restore(**kwargs):
+        order.append(("restore", lock.locked()))
+
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", _s3_setup)
+    monkeypatch.setattr(docker_service, "_run_bootstrap_restore", _restore)
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
+    assert order == [("s3_volume", True), ("restore", False)]
 
 
 @pytest.mark.asyncio
@@ -15079,14 +15113,20 @@ async def test_custom_build_reserves_the_copy_without_reporting_a_shared_image_s
     assert facts.layers is None and facts.size_bytes is None
 
 
-def test_others_running_counts_only_the_other_customer_creates_on_the_executor():
+def test_others_running_counts_only_the_other_pods_customer_creates_on_the_executor():
     registry = docker_service_module._CustomerCreateRegistry()
-    own, other = (Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL) for _ in range(2))
+    own, retry, other = (
+        Mock(miner_hotkey="hk", executor_id="ex", pod_id=pod_id, workload_kind=WorkloadKind.CUSTOMER_RENTAL)
+        for pod_id in ("pod-1", "pod-1", "pod-2")
+    )
     with registry.track(own):
+        with registry.track(retry):  # queued behind `own`
+            assert not registry.others_running(own)
+            with registry.track(other):
+                assert registry.others_running(own)
         assert not registry.others_running(own)
-        with registry.track(other):
-            assert registry.others_running(own)
-        assert not registry.others_running(own)
+        assert registry.is_running("hk", "ex")
+    assert not registry.is_running("hk", "ex")
 
 
 def test_flatten_keeps_free_a_full_nodes_layer_and_sparse_volume_and_a_split_pods_layer():
