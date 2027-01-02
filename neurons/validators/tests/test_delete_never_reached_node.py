@@ -53,3 +53,29 @@ async def test_a_failed_attestation_before_the_connect_answers_executor_unreacha
     result = await _delete(docker_service, _delete_payload())
 
     assert result.error_code == FailedContainerErrorCodes.ExecutorUnreachable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_error", "reported"),
+    [
+        ("cannot stop container: pod_x: tried to kill container, but did not receive an exit event", True),
+        ("Timeout opening channel.", False),
+    ],
+)
+async def test_a_link_dropped_after_dockerd_refused_the_stop_still_reports_the_refusal(
+    docker_service, monkeypatch, stop_error, reported
+):
+    _wire_delete(docker_service, monkeypatch, _host_answers())
+    # the SDK stop runs when the first wipe did not
+    monkeypatch.setattr(docker_service, "_wipe_volume", AsyncMock(return_value=False))
+    client = docker_service.rental_docker_client_factory.client
+    monkeypatch.setattr(client, "stop", AsyncMock(side_effect=Exception(f"Docker SDK stop failed: {stop_error}")))
+    dropped = Exception("Docker SDK remove container failed: Timeout opening channel.")
+    monkeypatch.setattr(client, "remove_container", AsyncMock(side_effect=dropped))
+
+    result = await _delete(docker_service, _delete_payload())
+
+    assert result.error_code == FailedContainerErrorCodes.UnknownError
+    refusal = f"Docker SDK stop failed: {stop_error}; then: " if reported else ""
+    assert result.msg == f"Unknown Error delete_container: {refusal}{dropped}"

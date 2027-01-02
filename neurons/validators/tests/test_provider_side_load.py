@@ -494,7 +494,7 @@ async def test_an_unreadable_second_look_withholds_nothing(context_factory):
 
 
 async def _seen_with_processes(context_factory, processes: str) -> dict[str, object]:
-    rows = [("c1", "pod_renter", 158.0), ("f00df00df00d", "sn13", 400.0)]
+    rows = [("c1", "pod_renter", 158.0), ("f00df00df00d", "sn13", 400.0), ("b1", "lium-dind-build-pod-1", 0.0)]
     ctx = context_factory(
         state=_rented_state(CPU_ONLY_SPECS),
         runner=confirming_runner(11.0, 32, rows, dockerd_cores=0.5, processes=processes),
@@ -527,8 +527,30 @@ async def test_the_verdict_names_the_providers_processes(context_factory):
 
 
 @pytest.mark.asyncio
+async def test_what_a_renter_runs_in_docker_inside_the_pod_is_not_the_providers_load(context_factory):
+    # docker stats saw 1.58 cores of the pod, its processes hold 6; the same for a custom image build that holds 1;
+    # a foreign container gets no such excuse
+    total = provider_side_load_module._ALL_PROCESSES
+    seen = await _seen_with_processes(
+        context_factory,
+        f"\n@@@\n6.00|c1|{total}\n6.00|c1|python\n1.00|b1|{total}\n1.00|b1|gcc\n"
+        f"4.50|f00df00df00d|{total}\n4.50|f00df00df00d|miner\n",
+    )
+
+    assert seen["lium_container_cores"] == 7.0
+    assert seen["provider_cpu_cores"] == 3.5  # 11 host - 0.5 dockerd - 6 the pod - 1 the build
+    assert [process["name"] for process in seen["top_provider_processes"]] == ["miner"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "processes", ["", "\n@@@\n", "\n@@@\nawk: error\nnan||x\ninf||x\n1e999||x\n-1||x\n2.0\n|||\n"]
+    "processes",
+    [
+        "",
+        "\n@@@\n",
+        "\n@@@\nawk: error\nnan||x\ninf||x\n1e999||x\n-1||x\n2.0\n|||\n",
+        *(f"\n@@@\n{cores}|c1|{provider_side_load_module._ALL_PROCESSES}\n" for cores in ("x", "nan", "inf", "-1")),
+    ],
 )
 async def test_an_unreadable_process_section_leaves_the_verdict_alone(context_factory, processes):
     seen = await _seen_with_processes(context_factory, processes)
@@ -538,16 +560,32 @@ async def test_an_unreadable_process_section_leaves_the_verdict_alone(context_fa
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
-def test_the_second_look_command_runs_in_a_plain_shell():
-    result = subprocess.run(
-        ["sh", "-c", provider_side_load_module.CPU_RESAMPLE_COMMAND],
-        capture_output=True, text=True, timeout=60,
-    )
+def test_the_second_look_command_runs_in_a_plain_shell(tmp_path):
+    # two busy processes, one of them named like the docker daemon, which _HOST_SAMPLE counts already
+    (tmp_path / "dockerd").symlink_to("/bin/sh")
+    busy = [subprocess.Popen([shell, "-c", "while :; do :; done"]) for shell in ("/bin/sh", tmp_path / "dockerd")]
+    try:
+        result = subprocess.run(
+            # `docker stats` takes about two seconds on a node and none on a machine without docker
+            ["sh", "-c", provider_side_load_module.CPU_RESAMPLE_COMMAND.replace("timeout 30", "sleep 1; timeout 30")],
+            capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        for process in busy:
+            process.kill()
+            process.wait()
 
     before, _, after, processes = result.stdout.split("@@@", 3)
     assert "awk" not in result.stderr
     assert len(before.split()) == len(after.split()) == 4
     assert all(line.count("|") >= 2 for line in processes.strip().splitlines())
+    rows = [line.split("|", 2) for line in processes.strip().splitlines()]
+    [(daemon_cores, own)] = [(float(cores), id_) for cores, id_, name in rows if name == "dockerd" and float(cores) > 0.2]
+    of_own = {name: float(cores) for cores, id_, name in rows if id_ == own}
+    total = of_own.pop(provider_side_load_module._ALL_PROCESSES)
+    del of_own["dockerd"]
+    # the sum holds the other processes; what the node did not send by name is far below a busy core
+    assert sum(of_own.values()) - 0.1 < total < sum(of_own.values()) + daemon_cores / 2
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")

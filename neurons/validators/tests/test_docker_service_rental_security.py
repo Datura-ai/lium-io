@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 from ssh_channel_double import create_process_answering_through
 from uuid import uuid4
 
+import asyncssh
 import pytest
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -39,6 +40,7 @@ from services.docker_service import (
 )
 from services.rental_docker_sdk import (
     ContainerExecResult,
+    ContainerImage,
     ContainerStateSnapshot,
     RentalDockerOperationError,
     RentalDockerTransportError,
@@ -100,6 +102,9 @@ class RecordingSSHClient:
         # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
         pass
 
+    def is_closed(self):
+        return False
+
 
 class RecordingRentalDockerClient:
     def __init__(self):
@@ -125,6 +130,9 @@ class RecordingRentalDockerClient:
     async def image_exists(self, *, image: str) -> bool:
         self.inspected_images.append(image)
         return image in self.existing_images
+
+    async def image_runs_shell(self, *, image: str, runtime: str | None = None) -> bool:
+        return True
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         if self.inspect_error is not None:
@@ -208,8 +216,8 @@ class RecordingRentalDockerClient:
     ) -> str | None:
         return None
 
-    async def container_image_id(self, *, container: str) -> str:
-        return "sha256:pod-image"
+    async def container_image(self, *, container: str) -> ContainerImage:
+        return ContainerImage(image_id="sha256:pod-image", image_name="daturaai/pytorch:latest")
 
     async def remove_image_if_untagged(self, *, image_id: str) -> bool:
         self.removed_untagged_images.append(image_id)
@@ -597,6 +605,14 @@ async def test_the_connectors_answer_is_enough_when_the_nodes_docker_gets_none(d
 
     assert len(docker_client.run_specs) == 1
     assert lookup.await_args.args[2] == ((login, login) if login else None)
+
+
+@pytest.mark.parametrize(
+    ("reason", "blames_the_node"), [("open failed", False), ("SSH connection closed", True)], ids=["refused", "lost"]
+)
+def test_an_ssh_session_refused_at_the_volume_step_is_not_the_nodes_fault(reason, blames_the_node):
+    error = asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, reason)
+    assert is_host_fault_create_failure("volume_creation", error) is blames_the_node
 
 
 @pytest.mark.asyncio

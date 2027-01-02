@@ -1,10 +1,10 @@
-"""G33: challenge seeds, matrix dimensions and obfuscation names come from the OS random source, not the clock or
+"""G33: challenge seeds, matrix dimensions come from the OS random source, not the clock or
 the Mersenne Twister whose state a node can recover from the seeds it is sent."""
 
 import random
 import secrets
 
-from services import file_encrypt_service, matrix_validation_service as mvs
+from services import matrix_validation_service as mvs
 from services.matrix_validation_service import VerifierParams
 
 
@@ -33,4 +33,3 @@ def test_matmul_seed_and_dimensions_stay_in_range():
 
 def test_generators_are_the_os_source():
     assert isinstance(mvs._rng, secrets.SystemRandom)
-    assert isinstance(file_encrypt_service._rng, secrets.SystemRandom)

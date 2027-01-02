@@ -148,6 +148,14 @@ def verifyx_stale_runs_key(miner_hotkey: str, executor_uuid: str) -> str:
     return f"{VERIFYX_STALE_RUNS_PREFIX}:{miner_hotkey}:{executor_uuid}"
 
 
+# DAH-8833: this validator left a deleted pod's pull running on the node. Its 15 minutes and the next check's wait fit in.
+KEPT_PULL_TTL_SECONDS = 20 * 60
+
+
+def kept_pull_key(miner_hotkey: str, executor_uuid: str) -> str:
+    return f"kept_pull:{miner_hotkey}:{executor_uuid}"
+
+
 def sshd_bootstrap_failed_key(miner_hotkey: str, executor_uuid: str) -> str:
     # the UUID is the miner's word: keyed with the hotkey, a node copying it cannot set or clear the owner's stamp
     return f"{SSHD_BOOTSTRAP_FAILED_PREFIX}:{miner_hotkey}:{executor_uuid}"
@@ -304,6 +312,10 @@ EXPRESS_LANE_VALIDATED_SET = "express_lane_validated_executors"
 EXPRESS_LANE_RECHECK_REQUESTS_SET = "express_lane:recheck_requests"
 # shortcut: one TTL for the whole set, refreshed per request; per-id expiry if requests pile up.
 EXPRESS_LANE_RECHECK_REQUESTS_TTL_SECONDS = 30 * 60
+# executor id -> its provider said in the portal that the GPUs now missing were taken out (gpu_fingerprint.cards_taken_out).
+# Outlives the two cycles the change takes: the reset for the new count, then the new anchor. Deleted once cards are back.
+GPUS_TAKEN_OUT_PREFIX = "gpu_set:taken_out"
+GPUS_TAKEN_OUT_TTL_SECONDS = 6 * 3600
 # DAH-6137: a node a check asked to recheck itself, so it asks once per window.
 EXPRESS_LANE_RECHECK_ONCE_PREFIX = "express_lane:recheck_once"
 # executor id -> how many times it was requested; a run ends only the request it started from (review 4510532999)

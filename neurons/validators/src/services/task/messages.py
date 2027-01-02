@@ -109,64 +109,7 @@ class StartGpuMonitorMessages:
     )
 
 
-class UploadFilesMessages:
-    CONFIG_MISSING = MessageTemplate(
-        event="Upload configuration missing",
-        reason="UPLOAD_CONFIG_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing upload metadata in context",
-    )
-    UPLOAD_OK = MessageTemplate(
-        event="Validation files uploaded",
-        reason="UPLOAD_OK",
-        severity="info",
-        category="prep",
-        impact="Proceed to validation",
-    )
-    UPLOAD_SKIPPED = MessageTemplate(
-        event="Validation files not uploaded",
-        reason="UPLOAD_SKIPPED",
-        severity="info",
-        category="prep",
-        impact="Proceed to validation",
-    )
-    UPLOAD_FAILED = MessageTemplate(
-        event="Failed to upload validation files",
-        reason="UPLOAD_FAILED",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Check network connectivity, disk space on executor, and SSH permissions",
-    )
-
-
 class MachineSpecMessages:
-    REMOTE_DIR_MISSING = MessageTemplate(
-        event="Remote directory not set",
-        reason="MISSING_REMOTE_DIR",
-        severity="error",
-        category="prep",
-        impact="Cannot locate scrape script",
-        remediation="Internal error - UploadFilesCheck must run before MachineSpecScrapeCheck",
-    )
-    CONFIG_MISSING = MessageTemplate(
-        event="Machine scrape configuration missing",
-        reason="SCRAPE_CONFIG_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing scrape configuration in context",
-    )
-    DECRYPT_MISSING = MessageTemplate(
-        event="SSH service unavailable",
-        reason="SCRAPE_DECRYPT_MISSING",
-        severity="error",
-        category="prep",
-        impact="Validation halted",
-        remediation="Validator bug: missing SSH service in context",
-    )
     # What a validator before the split reported for every scrape failure below. Kept because the
     # backend still reads it from those validators.
     SCRAPE_FAILED = MessageTemplate(
@@ -816,7 +759,8 @@ class SpecChangeMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Keep GPU configuration stable between checks.",
+        remediation="Keep GPU configuration stable between checks. If you added GPUs or took some out, wait: the node is "
+        "verified with them in its next checks.",
     )
     SPEC_MODEL_CHANGED = MessageTemplate(
         event="Other GPUs of another model",
@@ -848,8 +792,11 @@ class GpuFingerprintMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Ensure every GPU of the node stays attached and visible. A node that comes back with the same "
-        "number of GPUs, all of them other cards, is verified again on its own.",
+        remediation="Put in as many cards of the same model as before and make sure every GPU is visible. You can "
+        "replace any or all of them: the node is verified again automatically and keeps its ID. When no rental is "
+        "open, the same applies if you kept all the original GPUs and added more of the same model. If you "
+        "replace GPUs and change the count at the same time, wait until no rental is open on the node, then remove "
+        "it and add it again.",
     )
     # The scrape lists a strict subset of the anchored set. Transient by definition: the node
     # scores again on the first cycle that shows the full set.
@@ -1516,6 +1463,35 @@ class HostIpForwardMessages:
     )
 
 
+class SystemDiskMessages:
+    FAILED = MessageTemplate(
+        event="The host's system disk failed",
+        reason="SYSTEM_DISK_FAILED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; score 0, node inactive, no new rentals (a running pod is kept)",
+        remediation=(
+            "Reading the host's own files gave an I/O error, or the kernel turned the system disk read-only. A reboot "
+            "does not repair it. Check `dmesg` for the disk and replace it. The node comes back by itself once this "
+            "check passes."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host system disk not read this cycle",
+        reason="SYSTEM_DISK_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the disk",
+    )
+    OK = MessageTemplate(
+        event="Host system disk answers",
+        reason="SYSTEM_DISK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",
@@ -1929,6 +1905,13 @@ class TenantEnforcementMessages:
         category="runtime",
         impact="Proceed",
     )
+    MISSING_GPU_LINKS_CHECKED = MessageTemplate(
+        event="Containers refused for a missing GPU link started",
+        reason="MISSING_GPU_LINKS_CHECKED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
     NOT_RENTED = MessageTemplate(
         event="Executor not rented",
         reason="EXECUTOR_NOT_RENTED",
@@ -2020,13 +2003,13 @@ class TenantEnforcementMessages:
         category="policy",
         impact="Proceed",
     )
-    # the run gives no verdict and its kept result is dropped: the cycle saw the rental state change
+    # the run gives no verdict of its own: the idle pass of the cycle before stands in, else the run is withheld
     RENTED_SINCE_CYCLE_START = MessageTemplate(
         event="Executor rented since the cycle started",
         reason="RENTED_SINCE_CYCLE_START",
         severity="info",
         category="policy",
-        impact="Validation halted — no verdict this cycle",
+        impact="Validation halted — the last idle result stands, or no verdict this cycle",
     )
 
 
@@ -2332,9 +2315,9 @@ class RegistryPullMessages:
         impact="Score set to 0",
         remediation=REGISTRY_PULL_REMEDIATION,
     )
-    # one failed pull: a finding only once the next pull fails too
+    # a failed pull: a finding only once a later pull confirms it
     REGISTRY_PULL_FAILED_ONCE = MessageTemplate(
-        event="Public registry image pull failed once; the next pull decides",
+        event="Public registry image pull failed once; not confirmed yet",
         reason="REGISTRY_PULL_FAILED_ONCE",
         severity="info",
         category="runtime",
@@ -2418,7 +2401,7 @@ class ContainerDownloadSpeedMessages:
         impact="Score set to 0",
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
-    # the same finding when a failing reading in the streak was not on the rentals network: logged, score unchanged
+    # a failing reading not taken on the rentals network: logged, score unchanged
     SLOW_OBSERVED = MessageTemplate(
         event="Downloads from inside a container on this node are too slow (not enforced)",
         reason="CONTAINER_DOWNLOAD_SLOW_OBSERVED",
@@ -2428,7 +2411,7 @@ class ContainerDownloadSpeedMessages:
         remediation=CONTAINER_DOWNLOAD_SLOW_REMEDIATION,
     )
     SLOW_ONCE = MessageTemplate(
-        event="A container download was slow once; the next reading decides",
+        event="A container download was slow once; not confirmed yet",
         reason="CONTAINER_DOWNLOAD_SLOW_ONCE",
         severity="info",
         category="runtime",
@@ -2564,6 +2547,25 @@ class ContainerOutboundMessages:
     SKIPPED = MessageTemplate(
         event="Container outbound internet check skipped",
         reason="CONTAINER_OUTBOUND_SKIPPED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    # the stored readings could not be read: no hold is known, so the run keeps the backend's stored one
+    STATE_UNREAD = MessageTemplate(
+        event="Container outbound internet check skipped: its stored readings could not be read",
+        reason="CONTAINER_OUTBOUND_STATE_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
+class GpuProofMessages:
+    # log only; the figures are the GPU_PROOF_SHADOW log line
+    LOGGED = MessageTemplate(
+        event="GPU work proof logged (not enforced)",
+        reason="GPU_PROOF_LOGGED",
         severity="info",
         category="runtime",
         impact="Proceed",
@@ -3311,6 +3313,7 @@ class RentalVerificationMessages:
         ),
         remediation=(
             "Do not stop or remove Lium default-job (filler_*) containers. "
+            "After a stop, leave the machine on: the node comes back by itself, usually within an hour. "
             "Incentive resumes once a default job runs undisturbed. "
             "Contact Lium support if this container was not stopped by you."
         ),
@@ -3841,8 +3844,8 @@ class RentedPodResourcesMessages:
         impact="Score set to 0",
         remediation=(
             "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
-            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
-            "Set memory.swap.max back to 0 and remove whatever raised it."
+            "pod's cgroup and all its parents is above 0 or max, so it was raised after create. On a rental made with "
+            "runc before 1.6 a `systemctl daemon-reload` does this. Set memory.swap.max back to 0."
         ),
     )
     SWAP_ALLOWED_RECORDED = MessageTemplate(
@@ -3868,8 +3871,8 @@ class RentedPodResourcesMessages:
         category="policy",
         impact="Score set to 0",
         remediation=(
-            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host's RAM "
-            "less the rented pods' memory limits (see host_ram, in kB), so a renter cannot get the memory it "
+            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host may use "
+            "(outside_pods_kb above allowed_kb in host_ram), so a renter cannot get the memory it "
             "rented. Stop them or move them off this machine."
         ),
     )
@@ -4243,7 +4246,8 @@ NO_TASK_TIME_REASONS = (
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create
-# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it
+# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it,
+# but for an idle pass before a create stop (DAH-7343, executor_rollout.kept_result_stands_in)
 RENTED_AFTER_START_REASONS = (
     RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason,
     TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,

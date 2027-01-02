@@ -14,6 +14,7 @@ thresholds, per-card reasons or all-cards retry.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from dataclasses import replace
@@ -40,6 +41,7 @@ from services.matrix_validation_service import (
     MatmulChallenge,
     ValidationResult,
 )
+from services.redis_service import kept_pull_key
 from services.verifyx_validation_service import VerifyXChallenge, VerifyXResponse
 
 from core.config import settings
@@ -51,6 +53,7 @@ from ..pipeline import CheckResult, Context
 from .capability import _allcards_skip_reason, allcards_enforced, get_filler_only_container
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .task_time import log_allcards_task_time, task_seconds_left
+from .verifyx import _first_pass_challenge_config, full_speedtest_config
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +62,8 @@ LIUMD_VERIFY_OUTCOME_EVENT = "[liumd_verify] outcome"
 # Below these, the step is not started: shadow skips it, enforce fails closed.
 _MIN_MATMUL_SECONDS = 60
 _MIN_VERIFYX_SECONDS = 150
+# runs in a row that may end in the SSH fallback because a deleted pod's pull had not ended
+_MAX_PULL_FALLBACKS = 2
 
 
 class _NothingToSend(Exception):
@@ -410,10 +415,24 @@ class LiumdVerifyCheck:
         matmul: MatmulStep | None,
         verifyx: VerifyXStep | None,
     ) -> "LiumdAnswer | CheckResult":
+        redis = ctx.services.redis
+        fallbacks_key = f"liumd_pull_fallbacks:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         try:
-            return await self._call(ctx, budget, matmul, verifyx)
+            answer = await self._call(ctx, budget, matmul, verifyx)
         except _NothingToSend as exc:
+            # liumd never ran: the SSH checks take their turn. Only a VerifyX run waits for a pull.
+            if (
+                exc.reason == "pull_not_ended"
+                and verifyx is not None
+                and await redis.get(kept_pull_key(ctx.miner_hotkey, ctx.executor.uuid))
+                and await redis.incr(fallbacks_key, ex=7 * 24 * 3600) <= _MAX_PULL_FALLBACKS
+            ):
+                return self._fallback(ctx, "call", exc.reason, exc.detail)
             return self._miss(ctx, exc.reason, exc.detail)
+        if verifyx is not None:
+            with contextlib.suppress(Exception):  # the answer counts, whatever Redis does
+                await redis.delete(fallbacks_key)
+        return answer
 
     async def _call(
         self,
@@ -721,17 +740,13 @@ class LiumdVerifyCheck:
         return judged
 
     def _prepare_verifyx(self, ctx: Context, specs: dict) -> tuple[VerifyXStep, VerifyXChallenge]:
-        overrides = (
-            {
-                "memory_max_test_gb": settings.FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB,
-                "storage_throughput_test_gb": settings.FIRST_PASS_VERIFYX_STORAGE_TEST_GB,
-            }
-            if ctx.config.first_pass
-            else None
-        )
+        overrides = {
+            **(_first_pass_challenge_config() if ctx.config.first_pass else {}),
+            **full_speedtest_config(ctx),
+        }
         try:
             challenge = ctx.services.verifyx.prepare_verifyx_challenge(
-                specs, ctx.default_extra, overrides
+                specs, ctx.default_extra, overrides or None
             )
         except Exception as exc:
             raise _NothingToSend("prepare_failed", f"{type(exc).__name__}: {exc}") from exc

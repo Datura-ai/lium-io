@@ -307,7 +307,7 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+            _payload(), RentedExecutorsResponse(executors={}), {}
         )
 
     assert order[0] == "report:5Miner:exec-a,exec-b"
@@ -329,7 +329,7 @@ async def test_the_deadline_of_the_wait_reaches_the_task(monkeypatch, job_timeou
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}, job_timeout=job_timeout
+            _payload(), RentedExecutorsResponse(executors={}), {}, job_timeout=job_timeout
         )
 
     [deadline] = service.deadlines
@@ -354,7 +354,7 @@ async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_hol
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         wave_job = asyncio.create_task(
-            service.request_job_to_miner(_payload(), MagicMock(), RentedExecutorsResponse(executors={}), {})
+            service.request_job_to_miner(_payload(), RentedExecutorsResponse(executors={}), {})
         )
         while len(order) < 3:
             await asyncio.sleep(0)
@@ -383,7 +383,7 @@ async def test_an_express_lane_run_reports_its_one_executor(monkeypatch):
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}, executor_id="exec-b"
+            _payload(), RentedExecutorsResponse(executors={}), {}, executor_id="exec-b"
         )
 
     assert order == ["report:5Miner:exec-b", "create_task:exec-b"]
@@ -415,7 +415,7 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
         return (
             True,
             [SimpleNamespace(event="ok", model_dump=lambda: {})],
-            SimpleNamespace(success=True),
+            SimpleNamespace(success=True, ssh_reopens=[]),
         )
 
     factory = SimpleNamespace(
@@ -464,7 +464,6 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
             keypair=SimpleNamespace(ss58_address="5Val"),
             private_key="enc",
             public_key="pub",
-            encrypted_files=MagicMock(),
             rented_data=MagicMock(),
             default_docker_image_digests={},
         )
@@ -506,7 +505,7 @@ async def test_the_validators_key_is_removed_only_after_the_passed_probe_teardow
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+            _payload(), RentedExecutorsResponse(executors={}), {}
         )
 
     assert order[-2:] == ["teardown", "remove_key"]

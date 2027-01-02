@@ -38,6 +38,12 @@ concurrency:
   group: tests-${{ github.event.pull_request.number || github.sha }}${{ github.event_name == 'pull_request_review' && (github.event.review.state != 'approved' || !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.review.author_association)) && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}
 
+# A stalled `git fetch` in actions/checkout has no limit of its own: one took 8 minutes and used up the job's time. Under
+# 1,000 bytes a second for 30 seconds git gives up, and checkout tries again (three attempts).
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 30
+
 jobs:
   route:
     # a comment, request-changes or outside review starts a run too; it skips every job (no minutes).
@@ -127,7 +133,7 @@ jobs:
           SQLALCHEMY_DATABASE_URI: sqlite:///test.db
           ASYNC_SQLALCHEMY_DATABASE_URI: sqlite+aiosqlite:///test.db
           TDX_VERIFIER_URL: http://localhost:8000/verify
-        run: pdm run pytest tests/ -v --tb=short --strict-markers -n 2 --dist loadfile --ignore=tests/test_loopback_plugin_setup.py --ignore=tests/test_sshd_bootstrap_script.py
+        run: pdm run pytest tests/ -v --tb=short --strict-markers -n 4 --dist loadfile --ignore=tests/test_loopback_plugin_setup.py --ignore=tests/test_sshd_bootstrap_script.py --ignore=tests/test_validator_chain_reads_off_loop.py
 
       - name: Run timing-sensitive tests (serial)
         env:
@@ -136,7 +142,7 @@ jobs:
           SQLALCHEMY_DATABASE_URI: sqlite:///test.db
           ASYNC_SQLALCHEMY_DATABASE_URI: sqlite+aiosqlite:///test.db
           TDX_VERIFIER_URL: http://localhost:8000/verify
-        run: pdm run pytest tests/test_loopback_plugin_setup.py tests/test_sshd_bootstrap_script.py -v --tb=short --strict-markers
+        run: pdm run pytest tests/test_loopback_plugin_setup.py tests/test_sshd_bootstrap_script.py tests/test_validator_chain_reads_off_loop.py -v --tb=short --strict-markers
 
   executor:
     name: Executor Tests

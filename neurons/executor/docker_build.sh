@@ -151,12 +151,14 @@ if [[ -n "${PLATFORMS:-}" ]]; then
     --provenance=false \
     --build-context datura=../../datura \
     --build-context liumd="${SCRIPT_DIR}/liumd" \
+    --build-context validator_assets="${SCRIPT_DIR}/../validators/src/services/assets" \
     --output "type=oci,dest=${OCI_ARCHIVE:-/tmp/executor.oci.tar}" \
     "${SCRIPT_DIR}"
 else
   docker build \
     --build-context datura=../../datura \
     --build-context liumd="${SCRIPT_DIR}/liumd" \
+    --build-context validator_assets="${SCRIPT_DIR}/../validators/src/services/assets" \
     --tag "${IMAGE_NAME}" \
     "${SCRIPT_DIR}"
 fi

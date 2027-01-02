@@ -23,6 +23,7 @@ from ..check_schedule import CheckSchedule, Measurement
 from ..invalidation import CAPABILITY_RULE
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
+from .gpu_fingerprint import split_uuids
 from .gpu_model_truth import (
     FULL_CHECK_FAILED,
     NOT_MEASURED,
@@ -71,6 +72,14 @@ ALLCARDS_PASS_VALID_SECONDS = 24 * 60 * 60
 # The job cycle of this node's last deferral: the cycle right after it is its one retry, and a deferral there fails it.
 # A deferral in any later cycle is a new first one (the retry already happened, or a rental took that cycle).
 ALLCARDS_DEFERRED_KEY = "allcards_deferred:{miner_hotkey}:{executor_uuid}"
+
+# DAH-9162: on these nodes Default Job is paused once a day, so the all-cards proof runs on idle cards.
+DEFAULT_JOB_PAUSE_CANARY_PERCENT = 10
+DEFAULT_JOB_PAUSE_ASKED_KEY = "default_job_pause_asked:{miner_hotkey}:{executor_uuid}"
+DEFAULT_JOB_PAUSE_ASKED_AT_MOST_ONCE_PER_SECONDS = 24 * 60 * 60
+# The all-cards proof gave a verdict on these cards since this boot.
+ALLCARDS_JUDGED_KEY = "allcards_judged:{miner_hotkey}:{executor_uuid}:{cards_and_boot}"
+ALLCARDS_JUDGED_VALID_SECONDS = 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -241,6 +250,8 @@ class CapabilityCheck:
         if filler_container:
             filler_check = await self._filler_full_check_result(ctx, specs, filler_container)
             if filler_check.result is not None:
+                if filler_check.result.passed:
+                    await _ask_to_pause_default_job_for_all_cards_proof(ctx)
                 return filler_check.result
             stop = filler_check.stop
 
@@ -284,9 +295,22 @@ class CapabilityCheck:
         allcards = await judge_all_cards(ctx, specs, result, allcards_skip, removed_fillers=stop.fillers)
         # a node of several cards is measured only by the proof of them all
         all_cards_proven = allcards is None or allcards.outcome == ALLCARDS_PASSED
+        card_metrics = getattr(result, "card_metrics", None)
+        card_refused = getattr(getattr(result, "all_cards", None), "card_refused", False)
+        if allcards is not None and allcards.outcome != ALLCARDS_DEFERRED:
+            await _redis_set(ctx, _allcards_judged_key(ctx), ALLCARDS_JUDGED_VALID_SECONDS)
         if allcards is not None and not allcards_enforced():
             # shadow: the verdict is logged, never acted on
-            logger.info(_m("All-cards verdict (shadow)", extra=get_extra_info({**ctx.default_extra, **allcards.as_dict()})))
+            verdict_log = allcards.as_dict()
+            if await _all_cards_run_follows_a_default_job_pause(ctx):
+                # the run we emptied the cards for: what it says about each card is logged too, and only logged
+                verdict_log["after_default_job_pause"] = True
+                verdict_log["card_refused"] = card_refused
+                verdict_log["gpu_model_mismatches"] = [
+                    mismatch.as_dict() for mismatch in gpu_model_mismatches(specs, None, card_metrics)
+                ]
+                card_metrics, card_refused = None, False
+            logger.info(_m("All-cards verdict (shadow)", extra=get_extra_info({**ctx.default_extra, **verdict_log})))
             allcards = None
 
         # Shadow line: the speed this run measured next to the reported model. Log only.
@@ -294,7 +318,6 @@ class CapabilityCheck:
 
         if result and result.success:
             # DAH-6241: a correct answer from a card that is not the reported model earns nothing
-            card_metrics = getattr(result, "card_metrics", None)
             measured_cards = judged_cards(result.metrics, card_metrics)
             # not measured fails on card 0 of the full matmul only (prod-measured); other cards are logged
             no_numbers = sorted(unmeasured_cards(specs, result.metrics, card_metrics) - measured_cards - {0})
@@ -323,7 +346,7 @@ class CapabilityCheck:
             if not allcards_skip:
                 # only a run that included the all-cards proof completes the owed full check
                 await _set_full_check_pending(ctx, False)
-            if getattr(getattr(result, "all_cards", None), "card_refused", False):
+            if card_refused:
                 # unenforced, the all-cards run does not fail the node; the probe that relists it checks each card
                 await revoke_rental_probe_pass_for_card_refusal(ctx, "a claimed card could not run the all-cards work-proof")
             what: dict = {"metrics": result.metrics, "transport": transport, **logged}
@@ -519,6 +542,61 @@ async def record_all_cards_pass(ctx: Context) -> None:
         await ctx.services.redis.delete(_allcards_key(ctx, ALLCARDS_DEFERRED_KEY))
     except Exception as exc:  # noqa: BLE001 — the next deferral then fails a node that has passed: fail closed
         logger.warning(_m("All-cards deferral clear failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+def _is_default_job_pause_canary(ctx: Context) -> bool:
+    return _filler_sample_offset(ctx) % 100 < DEFAULT_JOB_PAUSE_CANARY_PERCENT
+
+
+async def _ask_to_pause_default_job_for_all_cards_proof(ctx: Context) -> None:
+    # a canary node of several cards that only Lium's Default Job holds, with no all-cards verdict today
+    if settings.DRY_RUN or allcards_enforced() or not _lium_owns_the_filler(ctx):
+        return
+    gpu_count = (ctx.state.specs.get("gpu") or {}).get("count") or 0
+    if gpu_count <= 1 or not _is_default_job_pause_canary(ctx) or await has_standing_failure(ctx):
+        return
+    if await _full_check_due_card(ctx) is not None:
+        return  # the next pass stops the filler itself and judges that card
+    if await _redis_flag(ctx, _allcards_judged_key(ctx), default=True):
+        return
+    try:
+        first_ask_today = await ctx.services.redis.set(
+            _allcards_key(ctx, DEFAULT_JOB_PAUSE_ASKED_KEY),
+            str(int(time.time())),
+            ex=DEFAULT_JOB_PAUSE_ASKED_AT_MOST_ONCE_PER_SECONDS,
+            nx=True,
+        )
+    except Exception as exc:
+        logger.warning(_m("Default Job pause mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return
+    if not first_ask_today:
+        return
+    answer = await ctx.services.backend.pause_default_job(
+        miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid
+    )
+    paused = answer.paused if answer is not None else None
+    logger.info(_m("Default Job pause asked", extra=get_extra_info({**ctx.default_extra, "paused": paused})))
+
+
+async def _all_cards_run_follows_a_default_job_pause(ctx: Context) -> bool:
+    # a canary asked within the last two cycles; Default Job is back on the node after that
+    if not _is_default_job_pause_canary(ctx):
+        return False
+    try:
+        asked_at = await ctx.services.redis.get(_allcards_key(ctx, DEFAULT_JOB_PAUSE_ASKED_KEY))
+        return asked_at is not None and time.time() - int(asked_at) <= _cycle_seconds() * 2
+    except Exception as exc:  # unknown: treat the run as one that follows a pause
+        logger.warning(_m("Default Job pause read failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return True
+
+
+def _allcards_judged_key(ctx: Context) -> str:
+    cards_and_boot = [*split_uuids(ctx.state.gpu_uuids or ""), str(ctx.state.specs.get("boot_id"))]
+    return ALLCARDS_JUDGED_KEY.format(
+        miner_hotkey=ctx.miner_hotkey,
+        executor_uuid=ctx.executor.uuid,
+        cards_and_boot=zlib.crc32(",".join(cards_and_boot).encode()),
+    )
 
 
 def _allcards_key(ctx: Context, template: str) -> str:

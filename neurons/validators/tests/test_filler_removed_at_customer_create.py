@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shlex
+import subprocess
 from unittest.mock import AsyncMock, Mock
 
 import asyncssh
@@ -514,6 +516,26 @@ async def test_a_filler_rm_with_its_volume_keeps_the_customer_bound(
         await asyncio.wait_for(removal, timeout=0.5)
 
 
+def test_the_stacks_of_a_dead_process_come_from_its_other_threads(tmp_path):
+    for thread, stack in {
+        "42": "",  # the main thread, a zombie
+        "43": "[<0>] futex_wait\n[<0>] do_exit\n",
+        "44": "[<0>] uvm_va_space_destroy\n[<0>] do_exit\n",
+        "45": "[<0>] uvm_va_space_destroy\n[<0>] do_exit\n",
+    }.items():
+        (tmp_path / "42/task" / thread).mkdir(parents=True)
+        (tmp_path / "42/task" / thread / "stack").write_text(stack)
+
+    command = "p=42; " + ds_module._COMMON_THREAD_STACKS.replace("/proc", str(tmp_path))
+    lines = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout.splitlines()
+
+    assert lines == [
+        "STACK\t42\t2x [<0>] uvm_va_space_destroy|[<0>] do_exit|",
+        "STACK\t42\t1x [<0>] futex_wait|[<0>] do_exit|",
+    ]
+    assert ds_module._COMMON_THREAD_STACKS in ds_module._kill_and_read_filler_processes_command(["id"])
+
+
 def test_a_process_is_exiting_once_killed_or_a_zombie():
     host_pid_view, processes = ds_module._parse_stuck_filler_processes(
         "HOSTPID\nPROC\tid\t10\tD\t4194564\tuvm_va_space_destroy\nPROC\tid\t11\tZ\t0\t0\n"
@@ -771,8 +793,10 @@ def _create_after_an_exiting_filler(svc, monkeypatch, *, gone_after_relists: int
             read.listed_at_read.append(relists < gone_after_relists)
             if read.fails_with:
                 raise RuntimeError(read.fails_with)
+            if read.fails_while_listed_with and read.listed_at_read[-1]:
+                raise RuntimeError(read.fails_while_listed_with)
 
-    read.fails_with = None
+    read.fails_with = read.fails_while_listed_with = None
     read.side_effect = rental_start_read
     return ssh_client, read
 
@@ -788,7 +812,84 @@ async def test_the_rental_start_power_read_waits_for_a_killed_filler_to_exit(svc
 
 
 @pytest.mark.asyncio
+async def test_the_rental_start_goes_on_once_the_gpus_are_free(svc, monkeypatch):
+    # DAH-9293: the killed Dolphin gave the GPUs back and still frees 1 TB of RAM, so dockerd lists it for a minute more
+    ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=10**6, deadline_s=30)
+    host_run = ssh_client.run.side_effect
+    ssh_client.run.side_effect = lambda cmd, *args, **kwargs: (
+        _listing("GPUS_FREE\n") if "echo GPUS_FREE" in cmd else host_run(cmd, *args, **kwargs)
+    )
+
+    result = await asyncio.wait_for(_run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL)), timeout=20)
+
+    assert isinstance(result, ContainerCreated)
+    assert read.listed_at_read == [True]
+
+
+@pytest.mark.parametrize(
+    ("gpu_memory", "smi_exit", "rm_seconds", "free"),
+    [
+        ("0\n4\n", 0, 30, True),
+        ("0\n4\n", 1, 2, False),
+        ("0\n81000\n", 0, 2, False),  # one GPU still holds memory: wait for the container
+        ("[N/A]\n", 0, 2, False),
+        ("", 0, 2, False),  # nvidia-smi gives no answer
+    ],
+)
+def test_the_wait_ends_at_empty_gpus_or_at_the_removed_container(tmp_path, gpu_memory, smi_exit, rm_seconds, free):
+    (tmp_path / "docker").write_text(
+        f'#!/bin/sh\necho "$1" >> {tmp_path}/calls\n[ "$1" = ps ] && exit 0\nsleep {rm_seconds}\nexit 1\n'
+    )
+    (tmp_path / "nvidia-smi").write_text(f"#!/bin/sh\nprintf '{gpu_memory}'\nexit {smi_exit}\n")
+    for name in ("docker", "nvidia-smi"):
+        (tmp_path / name).chmod(0o755)
+    command = ds_module._remove_and_list_unless_gpus_free_command([_STUCK_ID]).replace("/usr/bin/docker", f"{tmp_path}/docker")
+
+    done = subprocess.run(
+        ["sh", "-c", command], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=15
+    )
+
+    assert done.stdout == ("GPUS_FREE\n" if free else "RM\t1\nPS\t0\n")
+    assert (tmp_path / "calls").read_text() == ("rm\n" if free else "rm\nps\n")  # dockerd gave up on the one rm
+
+
+@pytest.mark.asyncio
+async def test_a_power_read_blocked_by_an_exiting_filler_is_read_again_once_it_is_gone(svc, monkeypatch):
+    # the filler outlives the kill's own deadline, the first read hangs on it, and it exits soon after
+    ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=3, deadline_s=0)
+    read.fails_while_listed_with = "GPU power state could not be read to record the rental start: TimeoutError"
+
+    result = await _run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL))
+
+    assert isinstance(result, ContainerCreated)
+    assert read.listed_at_read == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_extra_filler_wait_ends_the_create_without_a_second_power_read(svc, monkeypatch):
+    # the delete stops waiting after 30 s; a read after that would replace the next rental's recorded start
+    ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=3, deadline_s=0)
+    read.fails_while_listed_with = "GPU power state could not be read to record the rental start: TimeoutError"
+    payload = _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL)
+    host_run = ssh_client.run.side_effect
+
+    def run(cmd, *args, **kwargs):
+        if "printf 'RM" in cmd and _STUCK_ID in cmd:  # the extra wait's first listing
+            ds_module.inflight_creates.cancel(payload.pod_id, ds_module.executor_key(payload))
+        return host_run(cmd, *args, **kwargs)
+
+    ssh_client.run.side_effect = run
+    with ds_module.inflight_creates.track(payload.pod_id, ds_module.executor_key(payload)):
+        result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "cancelled_by_delete"
+    assert read.listed_at_read == [True]
+
+
+@pytest.mark.asyncio
 async def test_a_filler_that_outlives_the_deadline_fails_the_power_read_as_before(svc, monkeypatch):
+    monkeypatch.setattr(ds_module, "_POWER_READ_FILLER_WAIT_SECONDS", 0.05)
     ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=10**6, deadline_s=0.05)
     reason = "GPU power state could not be read to record the rental start: TimeoutError TimeoutError()"
     read.fails_with = reason
@@ -805,24 +906,28 @@ async def test_a_filler_that_outlives_the_deadline_fails_the_power_read_as_befor
 
 @pytest.mark.asyncio
 async def test_a_failed_rm_logs_dockerds_reason_before_retrying(
-    docker_service, retry_ssh_mock, caplog
+    docker_service, retry_ssh_mock, caplog, monkeypatch
 ):
     """9 and 12 Nov: a create cut by a validator rollout left a container whose `docker rm -fv`
     exited 1 and whose retry ran past the cleanup bound; nothing logged why dockerd refused."""
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
     refusal = "Error response from daemon: removal of container pod_target is in progress"
+    target = f"pod_target {_STUCK_ID}"
+    still_listed = _removal(target, rm_exit=1, stderr=refusal)
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(
         side_effect=[
-            _listing("pod_target\n"),
-            _removal("pod_target", rm_exit=1, stderr=refusal),
-            _listing(""),
+            _listing(f"{target}\n"),
+            *([still_listed] * 6),
+            _removal(f"pod_target {_CUSTOMER_CONTAINER_ID}", rm_exit=1),
         ]
     )
 
     with caplog.at_level(logging.INFO):
-        await _clean_for_customer(docker_service, ssh_client)
+        await asyncio.wait_for(_clean_for_customer(docker_service, ssh_client), timeout=2)
 
-    assert retry_ssh_mock.await_count >= 1
+    assert _commands(ssh_client)[2:] == [_remove_and_list_containers_command([_STUCK_ID], [])] * 6
+    assert "volume_target" in retry_ssh_mock.await_args.args[1]
     [retrying] = [
         r for r in caplog.records if "retrying those" in str(getattr(r.msg, "message", r.msg))
     ]

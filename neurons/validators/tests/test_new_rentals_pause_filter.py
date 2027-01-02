@@ -305,7 +305,6 @@ async def test_rest_request_job_validates_paused_unrented_executors(monkeypatch)
 
     result = await service._request_job_to_miner(
         _payload(),
-        MagicMock(),
         rented_data,
         {},
     )
@@ -338,7 +337,7 @@ async def test_each_check_gets_the_time_the_miner_answered_with_the_address_it_c
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet(keypair))
     asked_at = datetime.now(UTC)
 
-    result = await service._request_job_to_miner(_payload(), MagicMock(), _rented_data(paused_ids=[]), {})
+    result = await service._request_job_to_miner(_payload(), _rented_data(paused_ids=[]), {})
 
     assert len(result["results"]) == 1
     [(check_started_at, started)] = task_started

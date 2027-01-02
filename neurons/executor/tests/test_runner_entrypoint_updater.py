@@ -36,12 +36,15 @@ DOCKER_STUB = textwrap.dedent(
         *com.docker.compose.project\\"}}\\ "$OWN_ID") echo "${STUB_PROJECT-executor}" ;;
         "ps --all --filter label=com.docker.compose.project="*) echo "${STUB_UPDATERS-wt1 executor-watchtower-1}" ;;
         "inspect --format {{.Config.Image}} "*) echo "$STUB_UPDATER_IMAGE" ;;
+        "inspect --format {{.Image}} $OWN_ID") echo sha256:runnerimage ;;
         "inspect --format {{.State.Running}} "*) echo "${STUB_RUNNING-true}" ;;
         "inspect --format {{.Name}} wt1") echo "/executor-watchtower-1" ;;
         "inspect --format {{range .Config.Env}}{{println .}}{{end}} wt1") printf '%s' "${STUB_UPDATER_ENV-}" ;;
         "inspect --format {{range "*" wt1") printf '%s\\n' com.docker.compose.config-hash=abc \\
             com.docker.compose.oneoff=False com.docker.compose.project=executor \\
             com.docker.compose.service=watchtower org.opencontainers.image.title=watchtower ;;
+        "image ls --filter dangling=true "*) printf '%s\\n' "<none> sha256:a" "daturaai/lium-watchtower sha256:b" "python sha256:c" "daturaai/pytorch sha256:d" ;;
+        "image rm sha256:b") exit 1 ;;
         "pull "*) exit "${STUB_PULL_EXIT:-0}" ;;
         "image inspect --format {{.Os}}/{{.Architecture}} "*) echo "${STUB_IMAGE_PLATFORM-linux/amd64}" ;;
         "version --format {{.Server.Os}}/{{.Server.Arch}}") echo "linux/amd64" ;;
@@ -51,14 +54,16 @@ DOCKER_STUB = textwrap.dedent(
     """
 )
 
+# the log-follow loop never ends; a `sleep` that fails ends the script after one round
+SLEEP_STUB = "#!/bin/sh\nexit 7\n"
+
 
 def run(tmp_path, script, **env):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(DOCKER_STUB)
     (bin_dir / "docker").chmod(0o755)
-    # the log-follow loop never ends; a `sleep` that fails ends the script after one round
-    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 7\n")
+    (bin_dir / "sleep").write_text(SLEEP_STUB)
     (bin_dir / "sleep").chmod(0o755)
     for tool in ("sh", "tail", "timeout", "sed", "head", "tr"):
         os.symlink(shutil.which(tool), bin_dir / tool)
@@ -298,3 +303,23 @@ def test_an_updater_image_for_another_platform_is_not_installed(tmp_path, script
     assert any(c.startswith("pull ") for c in calls)
     assert not any(c.startswith(("rename ", "stop ", "run --detach ")) for c in calls)
     assert "not built for this host's platform" in result.stdout
+
+
+@pytest.mark.parametrize("staging, tagged", [("", True), ("1", False)])
+def test_the_host_keeps_the_running_release_as_latest(tmp_path, staging, tagged):
+    # `docker compose up -d` starts the host's `latest`; the updater pulls by digest and never moves that tag
+    _, calls = run(tmp_path, EXECUTOR, STUB_UPDATER_IMAGE="daturaai/lium-watchtower:1.2.6", UPDATER_STAGING=staging)
+
+    tag = "tag sha256:runnerimage daturaai/compute-subnet-executor-runner:latest"
+    assert (tag in calls) is tagged
+    if tagged:
+        assert calls.index("compose up --pull always --detach --wait --force-recreate") < calls.index(tag)
+
+
+def test_an_image_rented_by_digest_stays_on_the_host(tmp_path):
+    # DAH-8833: it has no tag, so `docker image prune` took it at every runner start and the next pod downloaded it again
+    _, calls = run(tmp_path, EXECUTOR, STUB_UPDATER_IMAGE="daturaai/lium-watchtower:1.2.6")
+
+    assert [c for c in calls if c.startswith("image rm ")] == ["image rm sha256:a", "image rm sha256:b"]
+    assert not [c for c in calls if "prune" in c]
+    assert "compose logs -f" in calls  # an image Docker refuses to remove does not end the runner

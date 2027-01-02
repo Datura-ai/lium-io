@@ -1,7 +1,7 @@
 """GpuFingerprintCheck: the anchored GPU UUID set of a listed node (DAH-3457).
 
-A full set of other cards (same count) is re-anchored and passes; a set that lost or gained cards
-resets verification (GPU_MISSING when only anchored cards are missing). Nothing breaks the
+A full set of other cards (same count) is re-anchored and passes, and so are cards added beside every anchored one
+while no pod runs; any other change resets verification (GPU_MISSING when only anchored cards are missing). Nothing breaks the
 anchor for good.
 """
 
@@ -35,6 +35,8 @@ def _live_rental() -> RentedExecutorsResponse:
 
 
 def _ctx(context_factory, *, prev_uuids: str, current_uuids: str, anchor_broken: bool = False, rented=None):
+    from tests.test_rented_gpu_drop_check import _attest_ssh
+
     verified = {"uuids": prev_uuids} if prev_uuids else {}
     if anchor_broken:
         verified["anchor_broken"] = True
@@ -43,6 +45,7 @@ def _ctx(context_factory, *, prev_uuids: str, current_uuids: str, anchor_broken:
         config=build_context_config(),
         state=build_state(gpu_uuids=current_uuids, rented_data=rented),
         verified=verified,
+        ssh=_attest_ssh([{"uuid": u, "cert_rc": 3} for u in current_uuids.split(",") if u]),
     )
 
 
@@ -60,16 +63,17 @@ async def _run(context_factory, **kwargs):
         ("gpu-002,gpu-001", "gpu-001,gpu-002", True, Msg.UUID_OK.reason, False),  # sorted comparison
         ("gpu-001,gpu-002", "gpu-001,gpu-003", True, Msg.UUID_OK.reason, False),  # same count: re-anchored, no move
         ("gpu-001,gpu-002", "gpu-003,gpu-004", True, Msg.UUID_OK.reason, False),  # whole set other cards
-        ("gpu-001", "gpu-001,gpu-002", False, Msg.UUID_CHANGED.reason, True),  # a card added
+        ("gpu-001", "gpu-001,gpu-002", True, Msg.UUID_OK.reason, False),  # a card added, no rental: re-anchored
+        ("gpu-001,gpu-002", "gpu-001,gpu-003,gpu-004", False, Msg.UUID_CHANGED.reason, True),  # more cards, one gone
         ("gpu-001,gpu-002", "gpu-003", False, Msg.UUID_CHANGED.reason, True),  # fewer cards, one foreign
     ],
 )
 @pytest.mark.asyncio
-async def test_a_full_set_change_passes_and_a_count_change_fails(
+async def test_a_full_set_change_or_added_cards_pass_and_any_other_change_fails(
     prev_uuids, current_uuids, expected_pass, expected_reason, expect_clear, context_factory
 ):
-    """Regression: a full set of other cards fails or is held instead of re-verifying, a set that lost or gained cards
-    passes, or a first verification (no anchor yet) fails."""
+    """Regression: a full set of other cards or added cards fail or are held instead of re-verifying, a set that
+    lost cards passes, or a first verification (no anchor yet) fails."""
     result = await _run(context_factory, prev_uuids=prev_uuids, current_uuids=current_uuids)
 
     assert result.passed is expected_pass
@@ -111,7 +115,7 @@ async def test_only_missing_cards_are_gpu_missing_and_an_old_broken_mark_is_igno
     "kwargs",
     [
         {"prev_uuids": "gpu-001,gpu-002", "current_uuids": "gpu-001"},
-        {"prev_uuids": "gpu-001", "current_uuids": "gpu-001,gpu-002"},
+        {"prev_uuids": "gpu-001,gpu-002", "current_uuids": "gpu-001,gpu-003,gpu-004"},
     ],
 )
 @pytest.mark.asyncio
@@ -127,6 +131,20 @@ async def test_a_changed_set_under_a_live_rental_fails_without_stopping_the_rent
     assert "gpu_fingerprint_passed" not in idle.updates
     assert (rented.passed, rented.fatal) == (False, False)
     assert rented.updates == {**idle.updates, "gpu_fingerprint_passed": False}
+    # a rented node cannot be deleted, but its cards can be put back at once (GPU_MISSING asks for no removal)
+    if rented.event.reason_code == Msg.UUID_CHANGED.reason:
+        assert rented.event.remediation.startswith("Put in as many cards of the same model as before")
+        assert "wait until no rental is open on the node, then remove it" in rented.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_cards_added_under_a_live_rental_are_not_re_anchored(context_factory):
+    result = await _run(
+        context_factory, prev_uuids="gpu-001", current_uuids="gpu-001,gpu-002", rented=_live_rental()
+    )
+    assert (result.passed, result.fatal) == (False, False)
+    assert result.event.reason_code == Msg.UUID_CHANGED.reason
+    assert "gpu_reanchor" not in result.updates
 
 
 class _RentedHalt:
@@ -203,13 +221,14 @@ ADDED = "GPU-7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b"
 SECOND = "GPU-8f9a0b1c-2d3e-4f4a-8b5c-6d7e8f9a0b1c"
 
 
-async def _partial_swap(context_factory, added, redis=None, enforce=False, prev=f"{KEPT},{GONE}", current=None):
+async def _partial_swap(
+    context_factory, added, redis=None, enforce=False, prev=f"{KEPT},{GONE}", current=None, is_rented=True
+):
     # by default one anchored card kept, one gone, and one more card than anchored: not a full set change
     current = current or f"{KEPT},{added},{SECOND}"
-    from tests.test_rented_gpu_drop_check import _attest_ssh
-
-    ctx = _ctx(context_factory, prev_uuids=prev, current_uuids=current, rented=_live_rental())
-    ctx = ctx.model_copy(update={"ssh": _attest_ssh([{"uuid": u, "cert_rc": 3} for u in current.split(",")])})
+    ctx = _ctx(
+        context_factory, prev_uuids=prev, current_uuids=current, rented=_live_rental() if is_rented else None
+    )
     if redis is not None:
         ctx = ctx.model_copy(update={"services": build_services(redis=redis)})
     with patch("neurons.validators.src.services.task.checks.gpu_attestation_identity.settings") as s:
@@ -272,15 +291,16 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
 @pytest.mark.parametrize("also_added", [None, SECOND], ids=["only-the-held-card", "and-a-card-not-held"])
+@pytest.mark.parametrize("is_rented", [False, True], ids=["idle", "rented"])
 async def test_an_added_card_another_nodes_anchor_holds_fails_the_node_in_every_mode(
-    context_factory, enforce, also_added
+    context_factory, enforce, also_added, is_rented
 ):
     from tests.helpers import FakeRedis
 
     redis = FakeRedis()
     await _hold(redis, "miner-hotkey:executor-999", ADDED)
     current = ",".join([KEPT, GONE, ADDED, *([also_added] if also_added else [])])
-    result = await _partial_swap(context_factory, ADDED, redis, enforce, current=current)
+    result = await _partial_swap(context_factory, ADDED, redis, enforce, current=current, is_rented=is_rented)
     seen = result.event.what_we_saw
     # never named to the backend and never anchored, in any mode
     assert ADDED not in seen["current"] and not result.updates.get("gpu_reanchor")

@@ -8,12 +8,14 @@ from unittest.mock import MagicMock
 import pytest
 import services.task.checks.liumd_verify as liumd
 from core.config import settings
+from datura.requests.validator_requests import VerifyXStep
 from services.executor_api_client import LiumdAnswer, LiumdUnavailable, StepEvidence
 from services.liumd_exec_client import LiumdRefusal
 from services.matrix_validation_service import AllCardsPlan, _not_probed
+from services.redis_service import kept_pull_key
 from services.task.checks.liumd_verify import LiumdVerifyCheck
 
-from tests.helpers import build_context_config, build_services, build_state, make_context
+from tests.helpers import FakeRedis, build_context_config, build_services, build_state, make_context
 
 SPECS = {"gpu": {"count": 1, "details": [{"uuid": "GPU-1", "name": "H100", "capacity": 81559}]}}
 CHAIN_OK = {"version": "lium-chain/1"}
@@ -138,6 +140,44 @@ async def test_enforce_fails_closed_on_a_refusal(monkeypatch):
     result = await check.run(ctx)
 
     assert result.passed is False
+
+
+async def _verifyx_runs(monkeypatch, outcomes, *, left_a_pull: bool) -> list[str]:
+    """The reason code of each enforced VerifyX run on one node; an outcome is an answer or None, a pull not ended."""
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_VERIFYX", "enforce")
+    step = VerifyXStep(seed=1, cipher_text="c")
+    monkeypatch.setattr(LiumdVerifyCheck, "_prepare_verifyx", lambda *_: (step, object()))
+    monkeypatch.setattr(LiumdVerifyCheck, "_consume_verifyx", lambda *_: object())
+    ctx = _context(redis=FakeRedis())
+    if left_a_pull:
+        await ctx.services.redis.set(kept_pull_key(ctx.miner_hotkey, ctx.executor.uuid), "1")
+    codes = []
+    for answered in outcomes:
+        run = (lambda _, intent: _ready(_answer(intent, {}))) if answered else _pull_not_ended
+        result = await LiumdVerifyCheck(lambda *_, run=run: SimpleNamespace(run=run), mode="enforce").run(ctx)
+        codes.append(result.event.reason_code)
+        assert result.passed is (codes[-1] != "LOCAL_VERIFY_FAILED")
+    return codes
+
+
+async def _pull_not_ended(*_):
+    raise LiumdUnavailable("pull_not_ended", "")
+
+
+@pytest.mark.asyncio
+async def test_enforce_leaves_a_run_that_measured_nothing_to_the_ssh_checks(monkeypatch):
+    """DAH-8833: a deleted pod's pull outlasted the wait before the run, which is not the node's fault."""
+    codes = await _verifyx_runs(monkeypatch, [None, True, None, None], left_a_pull=True)
+
+    assert codes == ["LOCAL_VERIFY_FALLBACK", "LOCAL_VERIFY_OK", "LOCAL_VERIFY_FALLBACK", "LOCAL_VERIFY_FALLBACK"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("left_a_pull", "fallbacks"), [(True, 2), (False, 0)])
+async def test_enforce_limits_the_runs_that_measured_nothing(monkeypatch, left_a_pull, fallbacks):
+    codes = await _verifyx_runs(monkeypatch, [None] * 5, left_a_pull=left_a_pull)
+
+    assert codes == ["LOCAL_VERIFY_FALLBACK"] * fallbacks + ["LOCAL_VERIFY_FAILED"] * (5 - fallbacks)
 
 
 @pytest.mark.asyncio

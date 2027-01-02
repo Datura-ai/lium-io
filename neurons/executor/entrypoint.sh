@@ -194,12 +194,37 @@ if [ -n "$current_image" ] && docker tag "$current_image" daturaai/compute-subne
     done
 fi
 
-# Clean docker images
-docker image prune -f
+# The updater pulls the runner by digest, so the host's `latest` stays the image of the installation day, and the next
+# `docker compose up -d` (a provider's, or the setup script's after a Sysbox upgrade) would start that old release.
+if [ -n "$own" ] && [ -z "${UPDATER_STAGING:-}" ]; then
+    docker tag "$(docker inspect --format '{{.Image}}' "$own" 2>/dev/null)" daturaai/compute-subnet-executor-runner:latest || true
+fi
+
+# Remove our own replaced images and nameless ones. Not `docker image prune`: it also takes an image pulled by digest,
+# which has no tag, and the next pod on this node would download it again. The executor removes unused ones on a low disk.
+docker image ls --filter dangling=true --no-trunc --format '{{.Repository}} {{.ID}}' | while read -r repo image; do
+    case "$repo" in
+        "<none>" | daturaai/compute-subnet-executor* | daturaai/lium-watchtower*) docker image rm "$image" >/dev/null 2>&1 && echo "Removed unused image $repo $image" ;;
+    esac
+done || true
+
+# In the background: with the monitor still running, this does not end when the executor is gone.
+while true
+do
+    docker compose logs -f || true
+    echo 'All containers died'
+    sleep 10
+done &
 
 while true
 do
-    docker compose logs -f
-    echo 'All containers died'
+    # ends when the executor stops or is removed, at once when it is not running
+    docker wait "$(docker compose ps --quiet executor 2>/dev/null)" >/dev/null 2>&1 || true
     sleep 10
+    # `docker compose up --remove-orphans` in the provider's checkout deletes the executor and the monitor: they
+    # share its project but are not in its file. Exit, so the restart policy runs this script again and creates them.
+    if containers=$(docker compose ps --all --quiet executor 2>/dev/null) && [ -z "$containers" ]; then
+        echo "The executor container was removed; starting the stack again."
+        exit 1
+    fi
 done

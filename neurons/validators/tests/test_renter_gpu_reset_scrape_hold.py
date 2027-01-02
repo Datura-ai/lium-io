@@ -21,7 +21,7 @@ from incentive.split_portions import expand_split_portions
 from tests.helpers import scoring_rates
 from services.docker_service import DockerService
 from core.config import settings
-from core.wave_publisher import specs_to_publish
+from core.wave_publisher import WavePublisher, specs_to_publish
 from services.executor_rollout import (
     ExecutorRolloutTracker,
     _idle_passes,
@@ -59,7 +59,6 @@ from services.task.messages import (
     VerifyXMessages,
 )
 from test_rented_host_gpu_fault_reset import (
-    ENCRYPT_KEY,
     EXECUTOR,
     NO_GPU_SPECS,
     POD_ID,
@@ -114,14 +113,12 @@ async def _cycle(context_factory, service, *, specs, pod_gpu_count: int | None =
             container_cleanup=MockContainerCleanup(),
             backend=backend,
         ),
-        config=build_context_config(machine_scrape_filename="scrape.sh", obfuscation_keys={}),
+        config=build_context_config(),
         state=build_state(
-            remote_dir="/remote",
             rented_data=rented_data,
         ),
         runner=_Runner(),
         ssh=DummySSHClient(pod_running=True),
-        encrypt_key=ENCRYPT_KEY,
         verified=await service.get_verified_job_info(RENTAL_OWNER, EXECUTOR),
         collateral_deposited=True,
         is_rental_succeed=True,
@@ -745,22 +742,153 @@ async def test_the_gpu_reset_carry_still_needs_the_node_rented():
     assert [w.result.executor_info.uuid for w in withheld] == ["node-idle"]
 
 
+def _stopped_for_a_renters_create(uuid: str):
+    return _failed(uuid, TenantMsg.RENTED_SINCE_CYCLE_START.reason)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("previous", ["idle", "rented"])
-@pytest.mark.parametrize("rented_at_end", [frozenset({"node-1"}), frozenset()])
-async def test_a_run_stopped_for_a_renters_create_is_withheld_and_spends_the_kept_result(previous, rented_at_end):
-    # review at 588cafb: the create stop goes through rental_state_unchanged as RENTED_SINCE_THE_SNAPSHOT does; the
-    # node's rentals changed during the cycle (or the create failed), so no verdict, and nothing is left to carry later
+async def test_a_run_stopped_for_a_renters_create_on_an_idle_node_keeps_its_idle_pass_once():
+    """DAH-7343: idle in the cycle-start snapshot counts as idle for the cycle. Once: the next stop with no pass
+    between is withheld."""
+    service = _redis_service()
+    await remember_rented_scored_results({"5Miner": [_idle_scored("node-1")]}, service, job_block=PREV_BLOCK)
+    held = _stopped_for_a_renters_create("node-1")
+    job_results = {"5Miner": [held]}
+
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK
+    )
+
+    [carried] = job_results["5Miner"]
+    # scored as the idle pass was: the rental that started mid-cycle adds no rented GPUs to this cycle
+    assert carried.carried_for_renter_gpu_reset is True and carried.is_successful and carried.score == 1.0
+    assert not carried.is_rented and not carried.rented_gpu_count
+    assert carried.job_batch_id == held.job_batch_id
+    assert carried.carried_for_rental_change is True
+    # the backend row is left as it is, as for every carried result
+    assert specs_to_publish(job_results["5Miner"]) == []
+    await remember_rented_scored_results(job_results, service, job_block=JOB_BLOCK)
+    second = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
+    await carry_renter_gpu_reset_results(
+        second, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK + settings.BLOCKS_FOR_JOB
+    )
+    assert second["5Miner"][0].carried_for_renter_gpu_reset is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rented_at_end", [None, {}])
+async def test_a_create_stop_is_withheld_when_the_cycle_end_read_does_not_list_the_rental(rented_at_end):
+    service = _redis_service()
+    await remember_rented_scored_results({"5Miner": [_idle_scored("node-1")]}, service, job_block=PREV_BLOCK)
+    job_results = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
+
+    at_end = None if rented_at_end is None else _listed(**rented_at_end)
+    await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, at_end, job_block=JOB_BLOCK)
+
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("held_driver", "expected_driver"), [("590.1", "590.1"), ("", "580.1")])
+async def test_a_carried_create_stop_takes_the_driver_version_this_run_read(held_driver, expected_driver):
+    service = _redis_service()
+    idle_pass = _idle_scored("node-1")
+    idle_pass.nvidia_driver_version = "580.1"
+    await remember_rented_scored_results({"5Miner": [idle_pass]}, service, job_block=PREV_BLOCK)
+    held = _stopped_for_a_renters_create("node-1")
+    held.nvidia_driver_version = held_driver
+    job_results = {"5Miner": [held]}
+
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK
+    )
+
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is True
+    assert job_results["5Miner"][0].nvidia_driver_version == expected_driver
+
+
+@pytest.mark.asyncio
+async def test_a_carried_no_task_time_run_keeps_the_driver_version_it_was_scored_with():
+    service = _redis_service()
+    idle_pass = _idle_scored("node-1")
+    idle_pass.nvidia_driver_version = "580.1"
+    await remember_rented_scored_results({"5Miner": [idle_pass]}, service, job_block=PREV_BLOCK)
+    held = _no_task_time("node-1")
+    held.nvidia_driver_version = "590.1"
+    job_results = {"5Miner": [held]}
+
+    await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, _listed(), job_block=JOB_BLOCK)
+
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is True
+    assert job_results["5Miner"][0].nvidia_driver_version == "580.1"
+
+
+@pytest.mark.asyncio
+async def test_a_carried_create_stop_publishes_the_pod_states_of_this_run_and_no_spec():
+    service = _redis_service()
+    idle_pass = _idle_scored("node-1")
+    idle_pass.check_started_at = datetime(2026, 12, 1, tzinfo=UTC)
+    await remember_rented_scored_results({"5Miner": [idle_pass]}, service, job_block=PREV_BLOCK)
+    held = _stopped_for_a_renters_create("node-1")
+    held.check_started_at = datetime(2026, 12, 2, tzinfo=UTC)
+    held.pod_states = [
+        PodContainerState(pod_id="pod-gone", container_state=ContainerState.ABSENT, observed_at=datetime.now(UTC))
+    ]
+    job_results = {"5Miner": [held]}
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(), {}, _listed(**{"pod-new": 8}), job_block=JOB_BLOCK
+    )
+    spec_publisher = MagicMock(publish_machine_specs=AsyncMock(), publish_pod_states=AsyncMock())
+
+    await WavePublisher(spec_publisher, {}).publish_cycle_specs(job_results, {"5Miner": "5Cold"})
+
+    spec_publisher.publish_machine_specs.assert_awaited_once_with([], "5Miner", "5Cold")
+    [(published, miner_hotkey)] = [call.args for call in spec_publisher.publish_pod_states.await_args_list]
+    assert miner_hotkey == "5Miner"
+    assert [state.pod_id for state in published.pod_states] == ["pod-gone"]
+    assert published.check_started_at == held.check_started_at
+
+
+@pytest.mark.asyncio
+async def test_a_create_stop_for_the_providers_own_rental_is_withheld():
+    """A provider can start a create on his own node, so his own rental earns no carried idle pass."""
+    service = _redis_service()
+    await remember_rented_scored_results({"5Miner": [_idle_scored("node-1")]}, service, job_block=PREV_BLOCK)
+    job_results = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
+    own_rental_at_end = _listed(**{"pod-new": 8})
+    own_rental_at_end.executors["node-1"].self_rent = True
+
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(), {}, own_rental_at_end, job_block=JOB_BLOCK
+    )
+
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous", "rented_at_start"),
+    [
+        # a rented pass never stands in for a cycle the snapshot has idle
+        ("rented", {}),
+        # a node the snapshot has rented (a second pod on a split node) is not idle for the cycle
+        ("idle", {"pod-old": 2}),
+        ("rented", {"pod-old": 2}),
+    ],
+)
+async def test_a_run_stopped_for_a_renters_create_is_withheld_and_spends_the_kept_result(previous, rented_at_start):
     service = _redis_service()
     kept_result = _idle_scored("node-1") if previous == "idle" else _rented_scored("node-1")
     await remember_rented_scored_results({"5Miner": [kept_result]}, service, job_block=PREV_BLOCK)
-    held = _failed("node-1", TenantMsg.RENTED_SINCE_CYCLE_START.reason)
+    job_results = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
 
-    kept, withheld = await _carry_then_withhold(service, [held], rented_executor_ids=rented_at_end)
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(**rented_at_start), {}, _listed(**rented_at_start, **{"pod-new": 2}), job_block=JOB_BLOCK
+    )
 
-    assert kept == {"5Miner": []}
-    assert [w.result.executor_info.uuid for w in withheld] == ["node-1"]
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is False
     assert ("5Miner", "node-1") not in _idle_passes
+    assert await service.get(last_scored_result_key("5Miner", "node-1")) is None
 
 
 @pytest.mark.asyncio

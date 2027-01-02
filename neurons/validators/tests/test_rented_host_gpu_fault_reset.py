@@ -40,7 +40,6 @@ from helpers import build_context_config, build_services, build_state
 EXECUTOR = "executor-123"
 # build_rented_data's owner of the rental
 RENTAL_OWNER = "miner-hotkey"
-ENCRYPT_KEY = "test-encrypt-key"
 POD_ID = "pod-1"
 # liumd's gpu_scrape_error is repr() of the NVML exception (liumd machine_specs): the class name and the nvml.h return code
 
@@ -114,14 +113,12 @@ async def _cycle(
             container_cleanup=MockContainerCleanup(),
             backend=DummyBackendClient(active=True),
         ),
-        config=build_context_config(machine_scrape_filename="scrape.sh", obfuscation_keys={}),
+        config=build_context_config(),
         state=build_state(
-            remote_dir="/remote",
             rented_data=build_rented_data(EXECUTOR, {"containers": containers, "owner_flag": False}),
         ),
         runner=_Runner(),
         ssh=DummySSHClient(pod_running=True),
-        encrypt_key=ENCRYPT_KEY,
         verified=verified,
         collateral_deposited=True,
         is_rental_succeed=True,

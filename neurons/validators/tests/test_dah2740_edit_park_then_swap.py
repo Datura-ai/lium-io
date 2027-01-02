@@ -38,7 +38,7 @@ from services.docker_service import (
 from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_READ_COMMAND
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
-from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD
+from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD, SERVER_GPU_INFO_CMD
 from services.pod_layer_keep import journal_check_command
 from services.redis_service import GPU_RESET_PENDING_KIND
 from services.rental_docker_sdk import build_gpu_docker_config
@@ -222,8 +222,9 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     stopped_read = ssh.commands.index(STOPPED_UNITS_READ_COMMAND)
     assert ssh.commands.index('/usr/bin/docker volume ls --format "{{.Name}}"') < stopped_read < hung_query
     assert hung_query < len(ssh.commands) - 1 - ssh.commands[::-1].index(_POWER_READ)  # before the last power read
-    hung_check = (HUNG_GPU_QUERY_COMMAND, STOPPED_UNITS_READ_COMMAND)
-    assert [cmd for cmd in ssh.commands if cmd not in hung_check] == [
+    # the NVENC library's read of the server's cards runs beside the last steps
+    unordered = (HUNG_GPU_QUERY_COMMAND, STOPPED_UNITS_READ_COMMAND, SERVER_GPU_INFO_CMD)
+    assert [cmd for cmd in ssh.commands if cmd not in unordered] == [
         # with the host reads, before anything else on the session and before any container starts
         host_memory_guard_script(),
         # the Volume the old container has mounted: this restart names none, so it leaves the node afterwards
@@ -608,8 +609,8 @@ async def test_an_undo_whose_bridge_reservation_and_release_stall_is_its_guards_
     own_sessions: list = []
 
     @contextlib.asynccontextmanager
-    async def own_ssh(*args):
-        own_sessions.append(Mock())
+    async def own_ssh(*args, **kwargs):
+        own_sessions.append(Mock(is_closed=lambda: False))
         yield own_sessions[-1]
 
     monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
@@ -649,7 +650,7 @@ async def test_an_undo_whose_bridge_reservation_and_release_stall_is_its_guards_
     client.start.assert_not_awaited()
     # the reservation only, on the guard's own connection, aborted when the guard gave up: never released
     assert stalled_on == own_sessions[:1]
-    own_sessions[0].abort.assert_called_once()
+    assert own_sessions[0].abort.call_count == 2  # the guard's deadline, then the end of the edit
 
 
 @pytest.mark.real_egress_guard
@@ -675,8 +676,8 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
     )
 
     @contextlib.asynccontextmanager
-    async def own_ssh(*args):
-        yield Mock()
+    async def own_ssh(*args, **kwargs):
+        yield Mock(is_closed=lambda: False)
 
     monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
     released: list = []
@@ -3233,6 +3234,7 @@ async def test_a_remount_within_the_start_second_still_leaves_a_window(svc, tmp_
     docker = tmp_path / "docker"
     docker.write_text(f'#!/bin/sh\necho "cid 0 {time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now))}.010Z"\n')
     docker.chmod(0o755)
+    await asyncio.sleep(0.02)  # past the .010 of the start, also when `now` has just begun
 
     subprocess.run(["sh", "-c", record.replace("/usr/bin/docker", str(docker))], check=True)
 
@@ -3287,12 +3289,18 @@ async def test_a_clean_kept_leftover_slow_to_remove_never_fails_the_edit(svc, mo
 
 
 @pytest.mark.parametrize(
-    ("pid", "path", "out"),
-    [("0", "/root", "unmounted"), ("self", "/proc", "mounted"), ("self", "/no/such/mount", "unmounted"), ("999999999", "/root", None)],
-    ids=["stopped", "mounted", "unmounted", "unreadable"],
+    ("pid", "path", "host_pids", "out"),
+    [
+        ("0", "/root", True, "unmounted"),
+        ("self", "/proc", True, "mounted"),
+        ("self", "/no/such/mount", True, "unmounted"),
+        ("999999999", "/root", True, "unmounted"),
+        ("999999999", "/root", False, None),
+    ],
+    ids=["stopped", "mounted", "unmounted", "process_gone", "unreadable"],
 )
-def test_the_mount_read_runs_in_a_real_shell(pid, path, out):
-    # a stopped container (Pid 0) has no mount; a Pid without a readable mountinfo is unknown
+def test_the_mount_read_runs_in_a_real_shell(pid, path, host_pids, out):
+    # a container without a process has no mount; one whose process this shell cannot see is unknown
     import os
     import subprocess
 
@@ -3309,6 +3317,7 @@ def test_the_mount_read_runs_in_a_real_shell(pid, path, out):
     swap._run = _record
     asyncio.run(swap._plaintext_mounted("pod_x"))
     command = commands[0].replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", f"echo {os.getpid() if pid == 'self' else pid}")
+    command = command.replace("pgrep -x dockerd", str(host_pids).lower())
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
 
     assert (done.stdout.strip() if done.returncode == 0 else None) == out
@@ -3346,7 +3355,7 @@ def test_the_mount_read_finds_the_encrypted_mount_wherever_the_workspace_resolve
     command = (
         commands[0]
         .replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", "echo 4242")
-        .replace("/proc/$p/mountinfo", f"{tmp_path}/proc/$p/mountinfo")
+        .replace("/proc/$p", f"{tmp_path}/proc/$p")
     )
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
 
@@ -3396,6 +3405,127 @@ async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on
     svc.clean_existing_containers.assert_not_awaited()
     assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_rental_egress_read_runs_beside_the_ssh_connect(svc, monkeypatch):
+    # 26 Dec 2026: it waited for the connect and the host reads, about 2 s of every start
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    started = asyncio.Event()
+
+    async def refuses(*args, **kwargs):
+        started.set()
+        raise docker_service._RentalEgressRulesMissing("isolation not in place")
+
+    connect = svc._connect_ssh_and_docker
+
+    async def connects_after_the_read_started(*args, **kwargs):
+        await asyncio.wait_for(started.wait(), 1)
+        return await connect(*args, **kwargs)
+
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", refuses)
+    monkeypatch.setattr(svc, "_connect_ssh_and_docker", connects_after_the_read_started)
+
+    result = await _run(svc, _payload())
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answers, held",
+    [
+        ([docker_service.RentalEgressGuardRefused("rental egress rules not read"), None], False),
+        ([docker_service._RentalEgressRulesMissing("drop-in not loaded"), None], False),
+        ([docker_service._RentalEgressRulesMissing("drop-in not loaded")] * 2, True),
+        ([
+            docker_service._RentalEgressRulesMissing("drop-in not loaded"),
+            docker_service.RentalEgressGuardRefused("rental egress rules not read"),
+        ], True),
+        ([
+            docker_service.RentalEgressGuardRefused("rental egress rules not read"),
+            docker_service._RentalEgressRulesMissing("drop-in not loaded"),
+        ], True),
+    ],
+    ids=["unread-then-clean", "missing-then-clean", "missing-twice", "missing-then-unread", "unread-then-missing"],
+)
+async def test_a_refused_early_egress_check_is_run_once_more_and_only_a_second_miss_holds(
+    svc, monkeypatch, answers, held
+):
+    # the check starts beside the connect and the memory guard: it can ask a dockerd that is only just coming back, or
+    # read docker.service while the guard's set-property has left it to be reloaded
+    from services.task.checks import rental_egress_guard
+
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    check = AsyncMock(side_effect=answers)
+    hold = AsyncMock()
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", check)
+    monkeypatch.setattr(rental_egress_guard, "hold_create_miss", hold)
+
+    result = await _run(svc, _payload())
+
+    assert check.await_count == 2
+    assert check.await_args.kwargs["edit"] == isinstance(answers[0], docker_service._RentalEgressRulesMissing)
+    assert hold.await_count == int(held)
+    assert isinstance(result, FailedContainerRequest) == held
+    if held:
+        assert result.failure_step == "rental_egress"
+
+
+@pytest.mark.asyncio
+async def test_a_create_cut_off_during_the_second_egress_read_still_holds_the_first_miss(svc, monkeypatch):
+    # the rental probe cancels its create at a deadline, which can fall into the retry
+    from services.task.checks import rental_egress_guard
+
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    retrying = asyncio.Event()
+
+    async def misses_then_hangs(*args, **kwargs):
+        if kwargs["edit"]:  # the retry after a confirmed miss
+            retrying.set()
+            await asyncio.Event().wait()
+        raise docker_service._RentalEgressRulesMissing("isolation not in place")
+
+    hold = AsyncMock()
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", misses_then_hangs)
+    monkeypatch.setattr(rental_egress_guard, "hold_create_miss", hold)
+
+    create = asyncio.create_task(_run(svc, _payload()))
+    await asyncio.wait_for(retrying.wait(), 10)
+    create.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await create
+
+    hold.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_reads_the_egress_rules_only_after_the_memory_guard(svc, monkeypatch):
+    # the guard can leave docker.service to be reloaded: a clean read from before it would get the running pod parked
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    order: list[str] = []
+    guard = docker_service.apply_host_memory_guard
+
+    async def guards(*args, **kwargs):
+        order.append("memory guard")
+        return await guard(*args, **kwargs)
+
+    async def misses(*args, **kwargs):
+        order.append("egress read")
+        raise docker_service._RentalEgressRulesMissing("docker.service needs a reload")
+
+    monkeypatch.setattr(docker_service, "apply_host_memory_guard", guards)
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", misses)
+
+    result = await _run(svc, _edit_payload())
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    assert order == ["memory guard", "egress read", "egress read"]
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
 
 
 @pytest.mark.asyncio

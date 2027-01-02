@@ -14,6 +14,8 @@ from services.rental_docker_sdk import RENTAL_NETWORK_NAME
 from core.config import settings
 from core.utils import _m, get_extra_info
 
+from ..check_schedule import node_key
+from ..failure_streak import UPLOAD_HTTP_ERROR_READINGS_HELD
 from ..host_disk import (
     DEVICE_MARKER,
     DISK_PRESSURE_MAX_DEFERRALS,
@@ -34,7 +36,6 @@ from .container_download_speed import (
     FETCH_TIMEOUT_SECONDS,
     LONG_MARK,
     PATH_BEGIN,
-    UPLOAD_HTTP_ERROR_READINGS_HELD,
     ContainerDownloadSpeedCheck,
     _is_slow,
     download_speed_command,
@@ -603,6 +604,11 @@ class RentedThroughputCheck:
             reading["upload_http_errors_in_a_row"] = held
             if held > UPLOAD_HTTP_ERROR_READINGS_HELD:
                 net = reading["network_verdict"] = "pass"
+        if net in ("fail", "pass"):
+            # ends the idle download check's saved pass; off the rentals network the side never reads "fail"
+            ctx.services.node_states.set_rented_network_failed_at(
+                node_key(ctx.miner_hotkey, ctx.executor.uuid), now if net == "fail" else 0.0
+            )
         reading["inconclusive"] = "inconclusive" in (net, disk)
         net_window, disk_window = _slide(state.net_window, net, now), _slide(state.disk_window, disk, now)
         net_failures, disk_failures = _fails(net_window), _fails(disk_window)

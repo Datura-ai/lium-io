@@ -59,6 +59,8 @@ def _create_over_a_host(svc, monkeypatch, container_names, unmounted_vloopback=(
     docker_api.containers.return_value = []
     docker_client = AsyncMock(run_container=RentalDockerSdkClient(docker_api).run_container)
     docker_client.exec_in_container.return_value = ContainerExecResult(exit_status=0)
+    docker_client.image_default_command.return_value = ((), ("sleep", "infinity"))
+    docker_client.image_runs_shell.return_value = True
     docker_client.inspect_container_state.return_value = Mock(running=True, restarting=False, oom_killed=False, status="running")
     svc.rental_docker_client_factory = MagicMock()
     svc.rental_docker_client_factory.connect.return_value.__aenter__.return_value = docker_client

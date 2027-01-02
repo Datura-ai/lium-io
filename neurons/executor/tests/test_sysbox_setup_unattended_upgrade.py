@@ -2,6 +2,8 @@ import os
 import re
 import subprocess
 
+import pytest
+
 SCRIPT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "nvidia_docker_sysbox_setup.sh"))
 
 
@@ -93,6 +95,39 @@ def test_an_unattended_run_leaves_one_bounded_ascii_line_saying_how_it_ended(tmp
     line = outcome.read_text()
     assert re.fullmatch(r"0\.7\.2 \d+ rc=3 step=4 Docker failed  to restartx+", line)
     assert len(line) == 200
+
+
+@pytest.mark.parametrize(
+    ("apt_output", "reason"),
+    [
+        (
+            "Reading package lists...\nE: The repository 'https://me:secret@mirror.example jammy Release' is not signed.\nE: more\n",
+            "apt-get install: E: The repository 'https://mirror.example jammy Release' is not signed. | Reading package lists...",
+        ),
+        (
+            "Setting up sysbox-ce\nDocker has to be restarted first.\n\n"
+            "dpkg: error processing package sysbox-ce (--configure):\nE: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+            "apt-get install: dpkg: error processing package sysbox-ce (--configure): | Docker has to be restarted first.",
+        ),
+        ("E: mirror unavailable\n", "apt-get install: E: mirror unavailable"),
+        ("", "apt-get install -y -qq synthetic-package failed:"),
+        ("Killed\n", "apt-get install -y -qq synthetic-package failed: Killed"),
+    ],
+    ids=["apt_error", "deb_script_error", "first_line_error", "silent", "unprefixed_error"],
+)
+def test_a_failed_apt_run_leaves_its_reason_for_the_outcome_line(tmp_path, apt_output, reason):
+    outcome = tmp_path / "sysbox-upgrade.outcome"
+    script = (
+        f'SYSBOX_SETUP_LIB=1 . "{SCRIPT}"\n'
+        f'UNATTENDED_UPGRADE=true UPGRADE_OUTCOME_FILE="{outcome}" LAST_STEP=3\n'
+        "apt-get() { printf '%s' \"$APT_OUTPUT\"; return 100; }\n"
+        "apt_install install -y -qq synthetic-package || exit 1\n"
+    )
+
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={**os.environ, "APT_OUTPUT": apt_output})
+
+    assert result.returncode == 1, result.stderr
+    assert outcome.read_text().endswith(f" rc=1 step=3 {reason}")
 
 
 def test_a_docker_that_did_not_come_back_gets_its_old_configuration_before_the_executor_starts(tmp_path):

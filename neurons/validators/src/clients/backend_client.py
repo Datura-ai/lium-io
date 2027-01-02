@@ -15,6 +15,7 @@ import bittensor
 from protocol.vc_protocol.compute_requests import (
     DefaultDockerImage,
     DefaultDockerImagesResponse,
+    DefaultJobPauseResponse,
     ExecutorHealthCheckResponse,
     FillerRunActiveResponse,
     NvmlReportAckResponse,
@@ -130,6 +131,9 @@ class BackendClient:
     CONNECTION_RETRY_ATTEMPTS: ClassVar[int] = len(CONNECTION_RETRY_BACKOFF_SECONDS)
     # Drop idle pooled connections well before the server/ingress closes them.
     KEEPALIVE_TIMEOUT_SECONDS: ClassVar[int] = 30
+    # A health check holds its connection for up to 5 minutes: the checks share half of the session's
+    # connections, so a 10 s read never spends its time waiting for a free one.
+    _health_check_slots: ClassVar[asyncio.Semaphore] = asyncio.Semaphore(10)
 
     def __init__(self, base_url: str, keypair: bittensor.Keypair):
         self.base_url = base_url.rstrip("/")
@@ -143,7 +147,7 @@ class BackendClient:
                     cls._session = trusted_session(
                         connector_kwargs=dict(
                             limit=100,
-                            limit_per_host=10,
+                            limit_per_host=20,
                             keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
                         ),
                         timeout=aiohttp.ClientTimeout(total=None),
@@ -407,6 +411,15 @@ class BackendClient:
             timeout=15,
         )
         return response.root if response is not None else None
+
+    async def pause_default_job(self, *, miner_hotkey: str, executor_uuid: str) -> DefaultJobPauseResponse | None:
+        """Ask the backend to stop Lium's Default Job on an idle node for a while; the backend decides."""
+        return await self._signed_request(
+            "POST",
+            f"/internal/executors/{executor_uuid}/default-job/pause?miner_hotkey={miner_hotkey}",
+            DefaultJobPauseResponse,
+            timeout=10,
+        )
 
     async def get_pod_rental_active(self, pod_id: str) -> PodRentalActiveResponse | None:
         """Fetch whether the backend still considers a pod rental active."""
@@ -726,18 +739,16 @@ class BackendClient:
             json_data["upload_nonce"] = upload_nonce
 
         try:
-            # the whole call, retries included: a connection retry must not restart the wait
-            return await asyncio.wait_for(
-                self._signed_request(
+            # the whole call, the wait for a slot and the retries included: a connection retry must not restart the wait
+            async with asyncio.timeout(timeout), self._health_check_slots:
+                return await self._signed_request(
                     "POST",
                     path,
                     ExecutorHealthCheckResponse,
                     json_data=json_data,
-                    # past the wait below, so a timeout is always this wait's own and never read as a failed request
+                    # past the wait above, so a timeout is always this wait's own and never read as a failed request
                     timeout=timeout + 5,
-                ),
-                timeout,
-            )
+                )
         except TimeoutError:
             logger.error(
                 _m("Executor health check timeout", extra=get_extra_info({"path": path, "timeout": timeout}))

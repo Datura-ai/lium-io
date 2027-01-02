@@ -27,8 +27,6 @@ then the code.
   leaves too little for that). An edited or restarted pod keeps its limit, or
   does without the files.
   The code is `DockerService.find_cached_model` and `_disk_limit_beside_cached_model`.
-- The liumd scrape obeys this rule. The older Python scrape (`machine_scrape.py`) is frozen: it
-  reports only the Engy cache as free.
 
 ## 2. When a node gets a cache
 

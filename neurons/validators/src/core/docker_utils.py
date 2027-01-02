@@ -31,8 +31,16 @@ def bound_host_port(text: str) -> int | None:
     return port if 0 < port <= 65535 else None
 
 
-# the host's CPU picks the DinD probe image when the command runs there (DAH-5863)
-_DIND_IMAGE_FOR_HOST_CPU = (
+# DAH-9149: true on the host when $p, the main process Docker names for a container, has exited: it is gone, or every
+# thread of it reads as a zombie. It has no mounts any more, yet Docker can go on calling the container running. A failed
+# read says nothing, and neither does a host whose processes we cannot see.
+MAIN_PROCESS_EXITED = (
+    "pgrep -x dockerd >/dev/null && { [ ! -e /proc/$p ] || { s=$(cat /proc/$p/task/[0-9]*/status) && "
+    "printf '%s\\n' \"$s\" | awk '/^State:/ {n++; if ($2 !~ /^[ZX]$/) live=1} END {exit !n || live}'; }; }"
+)
+
+# the host's CPU picks the DinD image when the command runs there (DAH-5863); shell text, so never quote it
+DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
 )
 
@@ -207,7 +215,7 @@ class DockerCommand:
             f"/usr/bin/docker run -d {runtime} --name {shlex.quote(name)} "
             f"--label {shlex.quote(f'{LIUM_POD_ID_LABEL}={name}')} "
             "--gpus all "
-            f"-p {int(port)}:22 {_DIND_IMAGE_FOR_HOST_CPU} sh -c {shlex.quote(inner)}"
+            f"-p {int(port)}:22 {DIND_IMAGE_FOR_HOST_CPU} sh -c {shlex.quote(inner)}"
         )
 
     @staticmethod

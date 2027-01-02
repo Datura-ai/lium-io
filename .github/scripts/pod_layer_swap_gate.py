@@ -36,13 +36,15 @@ swap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(swap)
 swap.repair_program = REPAIR
 
-IMAGE, FLAT = "gate-image", "gate-flat"
+IMAGE, FLAT, VOLUMES = "gate-image", "gate-flat", "gate-volumes"
 EXECUTOR, OTHER_EXECUTOR = "gate_executor", "gate_other_executor"
 STATE = Path("/root/pod_layer_swap_gate.json")
 BOOT = "/proc/sys/kernel/random/boot_id"
 SIZE_MB = 512
 STEPS = ("prepare", "park", "create", "exchange", "start")
 GPUS = (os.environ.get("GATE_GPUS") or ":").split(":")
+# what the validator asks for a storage-limited Sysbox pod, with Docker's own driver in place of the loopback plugin
+INNER_DOCKER = [{"Type": "volume", "Target": "/var/lib/docker", "VolumeOptions": {"DriverConfig": {"Name": "local"}}}]
 
 DOCKERFILE = """FROM debian:bookworm-slim
 RUN apt-get -qq update && apt-get -qq install -y gocryptfs fuse3 libcap2-bin acl attr >/dev/null
@@ -281,6 +283,32 @@ def case_flattened_image():
     whole_life(Pod(image=FLAT))
 
 
+def case_image_volumes():
+    """An image that declares VOLUME /var/lib/docker, like Docker-in-Docker ones: the renter's Docker data stays through an
+    undo, recreates and a restart, a detached Volume does not come back, and nothing is left once the pod is gone."""
+    sh("docker", "build", "-q", "-t", VOLUMES, "-", input=f"FROM {IMAGE}\nVOLUME /var/lib/docker\n")
+    before = set(docker("volume", "ls", "-q").split())
+    for runtime, mounts in (("sysbox-runc", []), ("sysbox-runc", INNER_DOCKER), ("runc", [])):
+        detached = f"gate_{uuid.uuid4().hex[:8]}"
+        pod = Pod(runtime=runtime, image=VOLUMES, Binds=[f"{detached}:/mnt"], Mounts=mounts).up()
+        [data] = [m["Name"] for m in pod.info()["Mounts"] if m["Destination"] == "/var/lib/docker"]
+        s = pod.session()
+        pod.go(s)
+        pod.undo(s)
+        pod.check()
+        pod.host["Binds"] = []
+        for _ in range(3):  # from the second on the volume is a named mount of the old container
+            pod.recreate()
+            pod.check()
+            assert [(m["Name"], m["Destination"]) for m in pod.info()["Mounts"]] == [(data, "/var/lib/docker")]
+        docker("restart", "-t", "2", pod.name)
+        pod.check()
+        pod.delete()
+        assert set(docker("volume", "ls", "-q").split()) - before == {data, detached}
+        assert data in docker("volume", "ls", "-q", "--filter", "dangling=true").split()  # the node check removes it
+        docker("volume", "rm", data, detached)
+
+
 def case_encrypted_volume():
     """The validator mounts the volume after each start; files the layer holds under the mount path stay hidden there."""
     volume = f"gate_{uuid.uuid4().hex[:8]}"
@@ -327,20 +355,25 @@ def disk_limit(pod):
 
 
 def case_large():
-    """100 GB (allocated, not written) and a million files: the exchange itself takes no longer. Sysbox changes the owner
-    of every file at a stop, which can outlast docker stop."""
-    pod = Pod(quota=False).up()
+    """100 GB (allocated, not written), a million files and 500,000 more in the inner Docker's volume: the exchange
+    itself takes no longer. Sysbox changes the owner of every file at a stop, which can outlast docker stop."""
+    pod = Pod(quota=False, Mounts=INNER_DOCKER).up()
+    [data] = [m["Name"] for m in pod.info()["Mounts"]]
     pod.sh("fallocate -l 100G /large; mkdir /files; cd /files; seq 1000000 | xargs touch")
     s = pod.session()
-    pod.go(s, "park")
+    before = pod.go(s, "park")["park"]  # without the volume's files: the difference is what they cost a reboot
     pod.undo(s)
     pod.check()
+    pod.sh("mkdir /var/lib/docker/files; cd /var/lib/docker/files; seq 500000 | xargs touch")
     pod.recreate()
     assert pod.sh("stat -c %s /large; ls -U /files | wc -l").split() == [str(100 << 30), "1000000"]
+    assert pod.sh("ls -U /var/lib/docker/files | wc -l") == "500000"
     assert pod.took["exchange"] < 6, pod.took  # of it 2 s are the three reads that show the layers free
     pod.check()
     pod.delete()
-    return "ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
+    docker("volume", "rm", data)
+    return ("ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
+            + f"; park without the volume's files {before:.2f} s")
 
 
 def owners(pod):

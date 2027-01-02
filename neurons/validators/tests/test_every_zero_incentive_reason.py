@@ -493,7 +493,10 @@ def test_a_rented_node_without_confirmed_sysbox_names_the_reason(monkeypatch):
     assert _codes(result) == [ZeroIncentiveReason.RENTED_SYSBOX_NOT_CONFIRMED]
     assert result.sysbox_multiplier == 0
     assert result.incentive == 0
-    assert result.zero_incentive_reasons[0].message_for_miner.startswith("Rented node")
+    message = result.zero_incentive_reasons[0].message_for_miner
+    assert message.startswith("Rented node")
+    # a restic job has a named helper container, a tar job only its script: the reboot advice waits for both
+    assert "name=lium-storage-" in message and "(backup|restore)_storage[.]py" in message
 
 
 def test_a_rental_older_than_april_2026_without_sysbox_also_scores_zero():

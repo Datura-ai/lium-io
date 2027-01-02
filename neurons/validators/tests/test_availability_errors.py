@@ -142,7 +142,6 @@ async def _run_cycle(
         keypair=MagicMock(ss58_address="5Val"),
         private_key="key",
         public_key="pub",
-        encrypted_files=MagicMock(),
         rented_data=MagicMock(),
         default_docker_image_digests={},
     )
@@ -163,7 +162,6 @@ async def test_task_forwards_check_started_at_to_pipeline_context(check_started_
             keypair=MagicMock(ss58_address="5Val"),
             private_key="key",
             public_key="pub",
-            encrypted_files=MagicMock(),
             rented_data=MagicMock(),
             default_docker_image_digests={},
             check_started_at=check_started_at,
@@ -362,7 +360,7 @@ async def test_a_failure_after_the_shell_opened_reports_the_node_as_reachable() 
     with patch("services.task.service.InteractiveShellService", return_value=_Shell()):
         result = await service.create_task(
             miner_info=miner, executor_info=executor, keypair=MagicMock(ss58_address="5Val"),
-            private_key="key", public_key="pub", encrypted_files=MagicMock(),
+            private_key="key", public_key="pub",
             rented_data=MagicMock(), default_docker_image_digests={},
         )
 

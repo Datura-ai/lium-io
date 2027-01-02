@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from helpers import build_state
 from services.machine_spec_publisher import MachineSpecPublisher
 from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import (
@@ -34,7 +35,7 @@ from services.pod_ssh_probe import (
     pod_ssh_only_results,
     probe_rented_pods,
 )
-from services.task.checks import rented_pod_ssh
+from services.task.checks import rented_machine, rented_pod_ssh
 from services.task.checks.rented_pod_ssh import ConnectOutcome, tcp_connect_fault
 from services.task.checks.ssh_identification import is_ssh2_identification
 from services.task.models import JobResult
@@ -96,6 +97,31 @@ async def test_a_connect_that_never_completes_is_timeout():
         assert await tcp_connect_fault("127.0.0.1", 22, timeout=0.05) == ConnectOutcome(
             PodSshResult.TIMEOUT
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lost", "result"), [(2, PodSshResult.NO_BANNER), (3, PodSshResult.TIMEOUT)]
+)
+async def test_a_lost_connection_is_followed_by_a_new_one(lost, result):
+    # NO_BANNER: this server accepts and closes, so the connect after the lost ones got through
+    server, port = await _serve(lambda _r, w: w.close())
+    real_dial = rented_pod_ssh.dial_public
+    dials = []
+
+    async def dial(*args):
+        dials.append(args)
+        if len(dials) <= lost:
+            await asyncio.sleep(10)
+        return await real_dial(*args)
+
+    try:
+        with patch("services.task.checks.rented_pod_ssh.dial_public", new=dial):
+            assert await tcp_connect_fault("127.0.0.1", port, timeout=2.5) == ConnectOutcome(result)
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert len(dials) == 3
 
 
 @pytest.mark.asyncio
@@ -204,7 +230,7 @@ def _probe_with(outcomes: dict[tuple[str, int], ConnectOutcome]):
 
 
 @pytest.mark.asyncio
-async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_whatever_its_status():
+async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_once_whatever_its_status(context_factory):
     rented = _rented(
         {
             "E1": [_pod("p1"), _pod("p2", ssh_port=40101, status="REBOOT_FAILED"), _pod("p3", ssh_port=None)],
@@ -216,12 +242,18 @@ async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_whatever_its_
     fake, calls = _probe_with(
         {("198.51.100.2", 40200): ConnectOutcome(PodSshResult.REFUSED, errno.ECONNREFUSED)}
     )
+    ctx = context_factory(ssh=AsyncMock())
+    ctx.executor.address = rented.executors["E1"].executor_ip_address
+    healthy = rented.executors["E1"].pods[0]
+    pod_ssh_probe.cycle_ssh_probes.set({})
     with fake, patch.object(pod_ssh_probe, "datetime") as clock:
         clock.now.return_value = OBSERVED_AT
         observations = await probe_rented_pods(
             rented, timeout=1, concurrency=4, job_batch_id=JOB_BATCH_ID
         )
+        await rented_machine._reopen_closed_ssh(ctx, healthy, healthy.container_name)
 
+    ctx.ssh.run.assert_not_awaited()
     assert sorted(calls) == [("198.51.100.1", 40100), ("198.51.100.1", 40101), ("198.51.100.2", 40200)]
     assert observations == {
         "e1": [
@@ -232,6 +264,34 @@ async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_whatever_its_
             PodSshObservation(pod_id="p4", result=PodSshResult.REFUSED, errno=111, observed_at=OBSERVED_AT)
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_one_ssh_probe_when_the_miner_and_rental_addresses_differ(context_factory, monkeypatch):
+    monkeypatch.setattr(rented_machine.settings, "RENTED_POD_SSH_PROBE_ENABLED", True)
+    server, port = await _serve(_greet(b""))
+    token = pod_ssh_probe.cycle_ssh_probes.set({})
+    try:
+        pod = _pod("p1", ssh_port=port)
+        rented = _rented({"e1": [pod]})
+        rental = rented.executors["e1"]
+        rental.executor_ip_address = "127.0.0.1"
+        ctx = context_factory(ssh=AsyncMock(), miner_hotkey=rental.miner_hotkey, state=build_state(rented_data=rented))
+        ctx.executor.uuid = "e1"
+        ctx.executor.address = "127.0.0.2"
+        with patch.object(rented_pod_ssh, "dial_public", wraps=rented_pod_ssh.dial_public) as dial:
+            _, observations = await asyncio.gather(
+                rented_machine._reopen_closed_ssh(ctx, pod, pod.container_name),
+                probe_rented_pods(rented, timeout=2, concurrency=1, job_batch_id=JOB_BATCH_ID),
+            )
+    finally:
+        pod_ssh_probe.cycle_ssh_probes.reset(token)
+        server.close()
+        await server.wait_closed()
+
+    dial.assert_awaited_once_with("127.0.0.1", port)
+    assert observations["e1"][0].result is PodSshResult.NO_BANNER
+    ctx.ssh.run.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -350,6 +410,27 @@ def test_observations_ride_on_the_nodes_result_whatever_the_uuids_case():
     assert with_pods.pod_ssh == [_obs("p1")]
     assert without.pod_ssh is None
     assert reported == {"e1-upper", "e2"}
+
+
+def test_the_newer_observation_of_each_pod_stays_on_the_result():
+    earlier, later = datetime(2026, 12, 29, 10, 0, tzinfo=UTC), datetime(2026, 12, 29, 10, 5, tzinfo=UTC)
+    by_check = [
+        PodSshObservation(pod_id="p1", result=PodSshResult.REFUSED, observed_at=later),
+        PodSshObservation(pod_id="p2", result=PodSshResult.REFUSED, observed_at=earlier),
+    ]
+    by_cycle = [
+        PodSshObservation(pod_id="p1", result=PodSshResult.BANNER, observed_at=earlier),
+        PodSshObservation(pod_id="p2", result=PodSshResult.BANNER, observed_at=later),
+    ]
+    result = _result("e1")
+    result.pod_ssh = by_check
+
+    attach_pod_ssh({"hk": [result]}, {"e1": by_cycle})
+
+    assert {seen.pod_id: seen.result for seen in result.pod_ssh} == {
+        "p1": PodSshResult.REFUSED,
+        "p2": PodSshResult.BANNER,
+    }
 
 
 def test_a_probed_node_without_a_result_gets_one_carrying_only_its_observations():

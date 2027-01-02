@@ -35,7 +35,7 @@ when a scrape whose every row has a UUID no longer lists it (replaced); the read
 the matmul, so on an idle node only a filler or the host's own load at scrape time clears it. DAH-6469: an unrented
 node held with no new collapse and no filler gets that load from the validator, every such cycle: the kernel-fault
 probe runs dense FMA work on every card (``--heat-seconds``), and after LOAD_WARMUP_SECONDS, with the load still
-running, a fresh encrypted machine scrape reads the cards (``scrape_gpu_details``); its rows are judged like the
+running, a fresh liumd read reads the cards (``scrape_gpu_details``); its rows are judged like the
 cycle's scrape (collapsed renews). The load is then killed and its exit awaited, within LOAD_KILL_SECONDS, so the
 usage checks after this one see neither it nor its rows: ctx.state keeps the pre-load scrape. A card clears only on a
 busy judgeable reading without a thermal slowdown bit; a load that ended before the reading came back proves
@@ -408,7 +408,7 @@ class GpuThermalThrottleCheck:
         return CheckResult(passed=True, event=event)
 
     async def _load_probe(self, ctx: Context) -> list[dict[str, Any]]:
-        """The cards' rows from an encrypted scrape taken under the validator's load; [] when there is no such reading.
+        """The cards' rows from a liumd read taken under the validator's load; [] when there is no such reading.
 
         The load is killed, and its exit awaited, before this returns, whatever happened."""
         scrape_timeout = _scrape_timeout(ctx)
