@@ -2365,6 +2365,7 @@ _PARK_KILL_SETTLE_SECONDS = 2
 _PARK_KILL_WAIT_SECONDS = 30
 # each SSH command of the edit swap (stop -t 10 included); exit 124 when the host ends it
 _PARK_COMMAND_TIMEOUT_SECONDS = 60
+_GPU_START_TEST_TIMEOUT_SECONDS = 30
 _EDIT_PARKED_RECORD_TIMEOUT_SECONDS = 2
 # the undo's bring-up (start, gocryptfs remount, sshd bootstrap) is several SDK and SSH steps, not one command
 _RESTORE_BRING_UP_TIMEOUT_SECONDS = 300
@@ -2608,6 +2609,21 @@ class EncryptedVolumeNotRemountable(Exception):
         super().__init__(f"[park_current_container] {self.renter_sentence}")
 
 
+class HostCannotStartGpus(Exception):
+    """DAH-9311: the host's NVIDIA driver was updated without a reboot of the host: running containers work on, no GPU
+    container starts. ``renter_sentence`` is the wire `msg`; the text after it is what the backend classifies."""
+
+    renter_sentence = (
+        "The NVIDIA driver of this pod's server was updated without a restart of the server, so a stopped pod could not "
+        "start again. The edit or reboot was refused and your running pod was left untouched"
+    )
+
+    def __init__(self):
+        super().__init__(
+            f"[park_current_container] {self.renter_sentence}: nvml error: driver/library version mismatch"
+        )
+
+
 def _encrypted_volume_files_check(container: str) -> str:
     """Prints `plain` for a pod without an encrypted volume, else `missing:` followed by the files a remount needs that
     are gone from the running pod's ciphertext dir (none: nothing after the colon). Read from the host through the
@@ -2740,6 +2756,27 @@ class _EditSwap:
         # connector pod was replaced): the host ends each command (exit 124), the validator bounds the rest
         return await _run_with_host_timeout(self.ssh_client, command, timeout or _PARK_COMMAND_TIMEOUT_SECONDS)
 
+    async def _refuse_if_host_cannot_start_gpus(self, container_id: str) -> None:
+        """Start a container with the GPUs of the one to be parked while that still runs, and refuse only on
+        HostCannotStartGpus' error: any other answer is left to the real create. The image is the executor's, which its
+        runner keeps on the node under this tag; one left behind by a slow Docker goes with the other checks (CHECK_NAME)."""
+        try:
+            tested = await self._unless_deleted(
+                self._run(
+                    "gpus=$(/usr/bin/docker inspect -f '{{if .State.Running}}{{range .HostConfig.DeviceRequests}}"
+                    "{{if .DeviceIDs}}\"device={{join .DeviceIDs \",\"}}\"{{else}}all{{end}}{{end}}{{end}}' "
+                    f"{shlex.quote(container_id)}) && [ -n \"$gpus\" ] && "
+                    "/usr/bin/docker run -d --rm --name lium_gpu_start_test_$$_$(date +%s%N) --pull never --network none "
+                    '--gpus "$gpus" --entrypoint true daturaai/compute-subnet-executor:latest',
+                    timeout=_GPU_START_TEST_TIMEOUT_SECONDS,
+                )
+            )
+        except TimeoutError:
+            return  # no answer at all, not even the host's own time limit: as above, the real create decides
+        # the docker CLI and the NVIDIA hook write it with different capitals
+        if tested.exit_status != 0 and "driver/library version mismatch" in (tested.stderr or "").lower():
+            raise HostCannotStartGpus()
+
     async def park(self) -> str | None:
         """Rename the running container aside and stop it. None when there is nothing to park."""
         try:
@@ -2783,6 +2820,8 @@ class _EditSwap:
         if (names or recover_kept) and container_id is None:
             # its removal after the reply could only go by name, and a later edit may park another container under it
             raise Exception("[park_current_container] docker ps listed the pod without its container ID; the pod was left as it was")
+        if container_id:
+            await self._refuse_if_host_cannot_start_gpus(container_id)
         if self.container_name not in names:
             if parked in names or recover_kept:
                 # An earlier edit crashed between park and restore: the parked container is the
@@ -3396,6 +3435,7 @@ class _KeepLayerSwap(_EditSwap):
     async def _park(self) -> str | None:
         if self.parked_id is None:
             return None
+        await self._refuse_if_host_cannot_start_gpus(self.parked_id)
         mounted = await self._plaintext_mounted(self.parked_id)
         if mounted is None and self.plaintext_path:
             raise LayerNotKept("volume_mount_unreadable")
@@ -16324,6 +16364,7 @@ class DockerService:
                             ContainerKilledDuringBootstrap,
                             DockerLoginFailed,
                             EncryptedVolumeNotRemountable,
+                            HostCannotStartGpus,
                             ImageFlattenRefused,
                             RequestedCapabilityUnavailable,
                         ),

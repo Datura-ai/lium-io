@@ -288,11 +288,11 @@ def _bound_pod_id_label(container_name: str, label: str) -> str:
 
 
 # The checks of the old Python scraper (6 hex digits at the end) and of liumd (the time in nanoseconds: 16 hex or 19
-# decimal digits). A slow Docker can leave one behind that never started.
+# decimal digits), and an edit's GPU start test. A slow Docker can leave one behind that never started.
 # Only the exact name counts: a provider's lookalike name, or an unnamed executor-image diagnostic of
 # theirs, is never removed. Only never-started (Created) ones go: a running one is a check in progress.
 CHECK_NAME = re.compile(
-    r"^lium_(capability_check|storage_check|egress_probe)_[0-9]+_([0-9a-f]{6}|[0-9a-f]{16}|[0-9]{19})$"
+    r"^lium_(capability_check|storage_check|egress_probe|gpu_start_test)_[0-9]+_([0-9a-f]{6}|[0-9a-f]{16}|[0-9]{19})$"
 )
 # Docker's own age text, "About an hour ago" and older: a younger one may be a check about to start.
 CHECK_IS_OLD = re.compile(r"\b(hour|day|week|month|year)s? ago$")

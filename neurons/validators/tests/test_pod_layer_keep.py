@@ -221,6 +221,7 @@ async def test_the_replacement_gets_the_files_and_the_old_container_goes_before_
 
     assert isinstance(done.result, ContainerCreated)
     assert helper.events == ["open", *SWAP, "commit", "close"]
+    assert any("lium_gpu_start_test" in c and f" {OLD})" in c for c in done.commands)  # the container it parks
     prepared, created = helper.requests["prepare"], helper.requests["create"]
     # also under the name the recovery parks a pod it stopped (__stopped): the pod's only copy then
     assert prepared["names"] == [done.pod, f"{done.pod}__prev", f"{done.pod}__stopped"]
@@ -278,7 +279,7 @@ async def test_the_gpus_are_read_from_the_container_the_undo_left_as_the_pod(rec
     done = await recreate(helper)
 
     # the old container may be gone, and the replacement the pod under the same name
-    assert [c.rsplit(" ", 1)[1] for c in done.commands if "DeviceRequests" in c] == [done.pod]
+    assert [c.rsplit(" ", 1)[1] for c in done.commands if "DeviceRequests" in c and "docker run" not in c] == [done.pod]
 
 
 @pytest.mark.parametrize("start_error", [None, RuntimeError("no answer")])
