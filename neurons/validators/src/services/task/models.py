@@ -184,6 +184,8 @@ class JobResult(IncentiveFields):
     # DAH-5128: what Lium's fillers earn per hour in total on the node's GPU model; the most all its
     # idle spot nodes are paid together. None = no usable sample
     filler_revenue_usd_per_hour: float | None = None
+    # the least USD per GPU-hour the backend guarantees this idle node; None = no guarantee
+    idle_pay_floor_per_gpu_hour: float | None = None
 
     # tdx attestation relevant fields
     attestation_digest: str | None = None

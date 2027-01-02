@@ -776,6 +776,26 @@ async def test_a_run_stopped_for_a_renters_create_on_an_idle_node_keeps_its_idle
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("held_floor", [7.0, None])
+@pytest.mark.parametrize("new_rental", [False, True])
+async def test_a_carried_idle_pass_takes_this_cycles_guaranteed_floor_and_none_once_rented(held_floor, new_rental):
+    service = _redis_service()
+    idle_pass = _idle_scored("node-1")
+    idle_pass.idle_pay_floor_per_gpu_hour = 9.0
+    await remember_rented_scored_results({"5Miner": [idle_pass]}, service, job_block=PREV_BLOCK)
+    held = _stopped_for_a_renters_create("node-1") if new_rental else _no_task_time("node-1")
+    held.idle_pay_floor_per_gpu_hour = held_floor
+    job_results = {"5Miner": [held]}
+
+    at_end = _listed(**{"pod-new": 8}) if new_rental else _listed()
+    await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, at_end, job_block=JOB_BLOCK)
+
+    [carried] = job_results["5Miner"]
+    assert carried.carried_for_renter_gpu_reset is True
+    assert carried.idle_pay_floor_per_gpu_hour == (None if new_rental else held_floor)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rented_at_end", [None, {}])
 async def test_a_create_stop_is_withheld_when_the_cycle_end_read_does_not_list_the_rental(rented_at_end):
     service = _redis_service()

@@ -277,7 +277,7 @@ class RentalPriceIncentive(DefaultIncentive):
                     * result.sysbox_multiplier
                     * result.driver_multiplier
                 )
-                if result.filler_revenue_per_gpu_hour is not None:
+                if result.filler_revenue_per_gpu_hour is not None or result.idle_pay_floor_per_gpu_hour:
                     self._secure_floor_candidates.append((base_model, result))
 
                 # DAH-2528: a split-capable node pinned to its gpu_count bucket may
@@ -772,21 +772,19 @@ class RentalPriceIncentive(DefaultIncentive):
 
     def _floored_rate(self, result: JobResult, diluted_rate: float) -> float:
         """Secure floor: a rate diluted by the bucket cap is raised to SECURE_FILLER_REVENUE_FLOOR_FACTOR x
-        the filler average,
+        the filler average, or to the floor the backend guarantees the node, whichever is higher,
         even where that is above the node's own listed rate. A bucket with no capacity (max_cap 0)
         and a node with no listed rate stay at 0: they are not in `_secure_floor_candidates`, so
         the unbucketed cost carries no top-up for them."""
-        if (
-            result.filler_revenue_per_gpu_hour is None
-            # DAH-8593: the floor pays for what the Default Job earns on the node, so a node with none has no floor
-            or not result.has_lium_filler
-            or not result.max_cap
-            or not result.hourly_rate
-        ):
+        if not result.max_cap or not result.hourly_rate:
             return diluted_rate
+        floor: float = result.idle_pay_floor_per_gpu_hour or 0.0
+        # DAH-8593: this floor pays for what the Default Job earns on the node, so a node with none does not get it
+        if result.filler_revenue_per_gpu_hour is not None and result.has_lium_filler:
+            floor = max(floor, SECURE_FILLER_REVENUE_FLOOR_FACTOR * result.filler_revenue_per_gpu_hour)
         # diluted_rate of a FLEX node is its secure half, so the floor is weighed the same
         floor_weight: float = FLEX_MIDPOINT_WEIGHT if result.is_flex else 1.0
-        return max(diluted_rate, floor_weight * SECURE_FILLER_REVENUE_FLOOR_FACTOR * result.filler_revenue_per_gpu_hour)
+        return max(diluted_rate, floor_weight * floor)
 
     def _secure_floor_top_up(self) -> float:
         """USD/hour the secure floor adds on top of the bucket sums, paid from the unbucketed share."""

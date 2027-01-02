@@ -33,6 +33,8 @@ def expand_split_portions(job_results: dict[str, list[JobResult]]) -> list[_Part
             free_portion.gpu_count = free_gpu_count
             free_portion.is_rented = False
             free_portion.is_split_remainder = True
+            # the guaranteed floor is for a wholly idle node
+            free_portion.idle_pay_floor_per_gpu_hour = None
             # the average is per GPU-hour of the fillers on nodes of this GPU configuration, the free
             # GPUs of partly rented ones included, so a Spot remainder is paid against it and a secure
             # remainder takes the floor from it (DAH-8593)
