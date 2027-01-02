@@ -245,6 +245,7 @@ from services.redis_service import (
     FILLER_IMAGE_DIGESTS_TTL_SECONDS,
     FILLER_IMAGE_REPOSITORY_PREFIX,
     IN_CONTAINER_SSH_BOOTSTRAP_PATH,
+    KEPT_PULL_TTL_SECONDS,
     RECENT_FILLER_PREFIX,
     RECENT_FILLER_TTL_SECONDS,
     RENTAL_PROBE_FAILED_PREFIX,
@@ -257,6 +258,7 @@ from services.redis_service import (
     STOPPED_BY_RECOVERY_STOPPED,
     STREAMING_LOG_CHANNEL,
     RedisService,
+    kept_pull_key,
     resumed_create,
     sshd_bootstrap_failed_key,
     sshd_bootstrap_failed_stamp,
@@ -13212,8 +13214,8 @@ class DockerService:
             await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
         return await step_task
 
-    @staticmethod
     async def _leave_pull(
+        self,
         ssh_client: asyncssh.SSHClientConnection,
         docker_client: RentalDockerSdkClient,
         payload: ContainerCreateRequest,
@@ -13229,6 +13231,8 @@ class DockerService:
 
         async def hand_over() -> None:
             try:
+                # the validator process reads it (LiumdVerifyCheck); not written = no pull is left behind
+                await self.redis_service.set(kept_pull_key(*executor_key(payload)), "1", ex=KEPT_PULL_TTL_SECONDS)
                 _kept_pulls[executor_key(payload)] = payload.docker_image
                 log = executor_payload.KEPT_PULL_LOG + secrets.token_hex(4)
                 pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"

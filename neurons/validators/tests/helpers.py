@@ -212,6 +212,12 @@ class FakeRedis:
         else:
             self.hashes.get(PENDING_PODS_PREFIX, {}).pop(field, None)
 
+    async def incr(self, key: str, ex: int | None = None) -> int:
+        self._touch()
+        self.store[key] = str(int(self.store.get(key, 0)) + 1)
+        self.ttl[key] = ex
+        return int(self.store[key])
+
     async def expire(self, key: str, seconds: int):
         self._touch()
         if key in self.store or key in self.hashes:
