@@ -631,7 +631,7 @@ async def test_rental_price_gpu_variants_exceeds_cap(
 # ---------------------------------------------------------------------------
 
 
-# ── Per-count rental subsidy cap (Fish table) ────────────────────────────────
+# ── Per-count rental subsidy cap ────────────────────────────────
 #
 # Direct-algorithm tests for `IncentiveConfig.max_unrented_gpus = {bucket: cap}`.
 # These test `RentalPriceIncentive` end-to-end (pre + finish + post) without

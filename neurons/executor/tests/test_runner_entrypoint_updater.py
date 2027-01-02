@@ -1,4 +1,4 @@
-"""Fish, 6 Nov 2026: no provider should ever have to update by hand. The runner is the one container every
+"""No provider should ever have to update by hand. The runner is the one container every
 updater recreates, so its entrypoint replaces a stack's out-of-date updater container (executor: anything but
 the pinned daturaai/lium-watchtower; miner: containrrr/watchtower, which stops on Docker Engine 29).
 
