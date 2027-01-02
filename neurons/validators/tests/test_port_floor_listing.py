@@ -23,6 +23,8 @@ from neurons.validators.src.services.task.checks.port_connectivity import PortCo
 from neurons.validators.src.services.task.checks.port_count import (
     PortCountCheck,
     port_floor_what,
+    port_shortfall_remediation,
+    split_port_shortfall_remediation,
 )
 from neurons.validators.src.services.task.checks.rented_machine import TenantEnforcementCheck
 from neurons.validators.src.services.task.messages import (
@@ -1294,3 +1296,20 @@ async def test_an_ssh_drop_during_the_port_probe_is_reported_as_a_lost_connectio
     if reason == "PORT_VERIFY_FAILED":
         assert "SSH connection closed" in count_result.event.what_we_saw["details"]
         assert "lost its connection" in count_result.event.remediation
+
+
+@pytest.mark.parametrize(
+    ("declared", "probed", "verified", "advice"),
+    [
+        ({"port_range": "40000-40100"}, 101, 0, "None of the renting ports Lium tried can be reached"),
+        ({"port_mappings": "[[40001, 50001]]"}, 1, 0, "None of the renting ports Lium tried can be reached"),
+        ({"port_range": "40000-40100"}, 101, 2, "Widen RENTING_PORT_RANGE"),
+        ({"port_range": "40000-40100"}, 0, 0, "Widen RENTING_PORT_RANGE"),
+    ],
+)
+def test_a_range_with_no_answering_port_is_told_to_open_it(declared, probed, verified, advice):
+    state = build_state(specs=declared, probed_port_count=probed, verified_port_count=verified)
+
+    assert port_shortfall_remediation(state).startswith(advice)
+    closed = advice.startswith("None")
+    assert ("RENTING_PORT_RANGE" in split_port_shortfall_remediation(state)) is not closed

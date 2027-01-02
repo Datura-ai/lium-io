@@ -119,6 +119,14 @@ def ports_answered_text(state: ContextState, port_count: int, required: int) -> 
     return f"{port_count} renting ports answered, {required} required."
 
 
+# more ports behind the same closed router do not help, so no advice to widen the range
+NO_PORT_ANSWERED_REMEDIATION = (
+    "None of the renting ports Lium tried can be reached from the internet. Forward them (TCP) in your router to "
+    "this server and open them in your firewall or cloud security group. A wider range does not help, and nothing "
+    "has to be restarted: the next check tries again."
+)
+
+
 def port_shortfall_remediation(state: ContextState) -> str:
     mappings = state.specs.get("port_mappings")
     # the port selector takes any mappings before the range: with an empty list it probes nothing
@@ -129,6 +137,8 @@ def port_shortfall_remediation(state: ContextState) -> str:
             "neurons/executor."
         )
     if mappings or state.specs.get("port_range"):
+        if state.probed_port_count and not state.verified_port_count:
+            return NO_PORT_ANSWERED_REMEDIATION
         return Msg.INSUFFICIENT_PORTS.remediation
     # the node declares nothing: "widen the range" would send its owner to a setting that is not there
     # a cycle probes only the lowest free ports of the default range; no count (a probe error) states none
@@ -143,6 +153,8 @@ def port_shortfall_remediation(state: ContextState) -> str:
 
 def split_port_shortfall_remediation(state: ContextState) -> str:
     fix = port_shortfall_remediation(state)
+    if fix == NO_PORT_ANSWERED_REMEDIATION:
+        return fix
     if fix == Msg.INSUFFICIENT_PORTS.remediation:
         fix = (
             "widen RENTING_PORT_RANGE or add RENTING_PORT_MAPPINGS, then run `docker compose restart "
