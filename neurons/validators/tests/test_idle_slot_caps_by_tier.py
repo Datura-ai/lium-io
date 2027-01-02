@@ -212,6 +212,7 @@ RTX_PRO_6000_SERVER = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
 RTX_PRO_6000_WORKSTATION = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
 RTX_PRO_6000_MAX_Q = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"
 RTX_PRO_5000 = "NVIDIA RTX PRO 5000 Blackwell"
+RTX_4090_48GB = "NVIDIA GeForce RTX 4090 48GB"
 GB300 = "NVIDIA GB300"
 GB200 = "NVIDIA GB200"
 
@@ -266,16 +267,38 @@ def test_rtx_pro_5000_idle_caps_are_five_single_cards_and_four_chassis():
     assert IncentiveConfig().max_unrented_gpus["RTX PRO 5000"] == {1: 5, 8: 32}
 
 
-@pytest.mark.parametrize("gpu_count", [1, 8])
-def test_idle_rtx_pro_5000_node_is_rated_at_forty_seven_cents(gpu_count: int):
-    """An idle RTX PRO 5000 node of each size is rated at $0.47 per GPU-hour (Rustam, 15 Dec 2026)."""
-    assert IncentiveConfig().rental_prices_per_hour[RTX_PRO_5000] == 0.47
-    jobs = {"miner": [_make_pcc_job("rtx-pro-5000", RTX_PRO_5000, gpu_count)]}
+@pytest.mark.parametrize(
+    ("gpu_model", "gpu_count", "rate"),
+    [(RTX_PRO_5000, 1, 0.47), (RTX_PRO_5000, 8, 0.17), (RTX_4090_48GB, 1, 0.42), (RTX_4090_48GB, 8, 0.15)],
+)
+def test_an_idle_8_card_node_of_these_models_has_its_own_rate(gpu_model: str, gpu_count: int, rate: float):
+    """USD per GPU-hour; single cards keep the model's rate."""
+    jobs = {"miner": [_make_pcc_job("node", gpu_model, gpu_count)]}
 
     _run_with_production_config(jobs)
 
-    assert jobs["miner"][0].hourly_rate == pytest.approx(0.47)
-    assert jobs["miner"][0].effective_rate == pytest.approx(0.47)
+    assert jobs["miner"][0].hourly_rate == pytest.approx(rate)
+    assert jobs["miner"][0].effective_rate == pytest.approx(rate)
+
+
+@pytest.mark.parametrize(
+    ("gpu_model", "base_model", "singles", "rate", "cap"),
+    [(RTX_4090_48GB, "RTX 4090 48GB", 10, 0.42, 10), (RTX_PRO_5000, "RTX PRO 5000", 5, 0.47, 5)],
+)
+def test_an_8_card_node_split_into_single_cards_shares_the_single_card_cap(
+    gpu_model: str, base_model: str, singles: int, rate: float, cap: int
+):
+    """It is paid the single-card rate, so it counts there even while the 8-card bucket has room."""
+    split = _make_pcc_job("split-8x", gpu_model, 8, supports_gpu_splitting=True, gpu_splitting_min_count=1)
+    jobs = {"owner_a": [split], "owner_b": [_make_pcc_job(f"single-{i}", gpu_model, 1) for i in range(singles)]}
+
+    incentive = _run_with_production_config(jobs)
+
+    assert split.count_bucket == 1
+    assert incentive.unrented_count_by_bucket == {(base_model, 1): singles + 8}
+    for result in [split, *jobs["owner_b"]]:
+        assert result.hourly_rate == pytest.approx(rate)
+        assert result.effective_rate == pytest.approx(rate * cap / (singles + 8))
 
 
 @pytest.mark.parametrize("gpu_model", [RTX_PRO_6000_SERVER, RTX_PRO_6000_WORKSTATION, RTX_PRO_6000_MAX_Q])

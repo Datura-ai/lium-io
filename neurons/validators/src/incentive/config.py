@@ -152,7 +152,7 @@ RENTAL_PRICES_PER_HOUR.update({
     "NVIDIA A100-PCIE-40GB": 0.37,  # vast 0.553 x 0.668
     "NVIDIA A100-SXM4-40GB": 0.48,  # vast 0.715 x 0.668 = 0.477
 })
-# RTX PRO 5000 idle rate = 0.47 and RTX PRO 6000 idle rate = 0.70 (each edition), for every node size
+# RTX PRO 5000 idle rate = 0.47 (8 cards: GPU_COUNT_CUSTOM_PRICES) and RTX PRO 6000 idle rate = 0.70 (each edition)
 # (Rustam, 15 Dec 2026): idle pay was close to the rent price, so it competed with renting. Validator-only
 # pins, set after the tables above: lium-core keeps its own values for its other readers.
 RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 5000 Blackwell"] = 0.47
@@ -312,6 +312,9 @@ GPU_COUNT_CUSTOM_PRICES: dict[str, dict[str, float | DefaultPrice]] = {
     "NVIDIA RTX A6000": {"*": 0, "1": D, "8": D},
     # RTX PRO 6000
     "RTX PRO 6000": {"*": 0, "1": D, "8": D},
+    # Idle pay follows renter demand: a lower rate for whole 8-card nodes, single cards keep theirs
+    "NVIDIA GeForce RTX 4090 48GB": {"*": 0, "1": D, "8": 0.15},
+    "NVIDIA RTX PRO 5000 Blackwell": {"*": 0, "1": D, "8": 0.17},
 }
 
 

@@ -72,8 +72,8 @@ class RentalPriceIncentive(DefaultIncentive):
     Cap dilution is applied per `(base_model, gpu_count_bucket)`. An executor is
     rated against its `gpu_count` bucket; a split-capable executor falls back to
     its `gpu_splitting_min_count` tier when the `gpu_count` bucket has no cap
-    configured, or (DAH-2528) when that bucket is over cap and the whole node
-    fits under the split tier's cap.
+    configured, when that tier pays the higher rate, or (DAH-2528) when that bucket
+    is over cap and the whole node fits under the split tier's cap.
     """
 
     def __init__(self, *args, snapshot: "RentalPriceSnapshot | None" = None, **kwargs):
@@ -185,13 +185,13 @@ class RentalPriceIncentive(DefaultIncentive):
             exclusions.append(MinerLogLine.no_payout_because_hotkey_excluded_from_scoring(job_result))
         return exclusions
 
-    @staticmethod
-    def _resolve_bucket(result: JobResult, cap_spec: dict[int, int]) -> int:
+    def _resolve_bucket(self, result: JobResult, cap_spec: dict[int, int]) -> int:
         """Pick the gpu_count bucket the executor is rated against.
 
         Non-splitting executor always uses `gpu_count`. A splitting-capable
         executor prefers the `gpu_count` bucket when it is configured with a
-        positive cap, otherwise falls back to the `min_count` tier.
+        positive cap and its rate is the one paid, otherwise falls back to the
+        `min_count` tier.
         """
         if not (result.supports_gpu_splitting and result.gpu_splitting_min_count):
             return result.gpu_count
@@ -199,7 +199,12 @@ class RentalPriceIncentive(DefaultIncentive):
         # Its own size IS rentable as one bundle — this is a pricing decision, not a limitation.
         if result.is_split_remainder:
             return result.gpu_splitting_min_count
-        if cap_spec.get(result.gpu_count, 0) > 0:
+        bundle_rate: float = get_hourly_rate(
+            result.gpu_model, result.gpu_count,
+            self.config.gpu_count_custom_prices, self.config.rental_prices_per_hour,
+        )
+        # a node paid the higher min-count rate shares that tier's cap (DAH-9291)
+        if cap_spec.get(result.gpu_count, 0) > 0 and bundle_rate >= self._listed_hourly_rate(result):
             return result.gpu_count
         return result.gpu_splitting_min_count
 
@@ -223,8 +228,8 @@ class RentalPriceIncentive(DefaultIncentive):
         """Aggregate per-`(base_model, bucket)` metrics for the rental-share
         algorithm. A split-capable executor lands in its `gpu_count` bucket when
         that bucket has a configured cap (falling back to its
-        `gpu_splitting_min_count` tier only when it has none); its rate is the
-        best of the bundle rate and the min-count rate. Occupancy-aware
+        `gpu_splitting_min_count` tier when it has none or that tier pays more);
+        its rate is the best of the bundle rate and the min-count rate. Occupancy-aware
         reassignment happens later in `_reassign_split_candidates`, once every
         bucket's fill is known.
         """
