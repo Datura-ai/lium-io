@@ -47,7 +47,9 @@ from .capability import (
     allcards_enforced,
     get_filler_only_container,
     judge_gpu_model,
+    node_gpu_metrics,
     record_all_cards_pass,
+    sm_counts,
     unanswered_cards_on_lium_workload,
 )
 from .gpu_fault_probe import GpuFaultProbeCheck
@@ -345,6 +347,8 @@ class PostRentalGpuRecheckCheck:
             card_metrics = {c["card_index"]: c["metrics"] for c in all_cards_probe.per_card if c.get("metrics")}
             specs = ctx.state.specs or {}
             measured = judged_cards(None, card_metrics)
+            # kept for the capability check, which publishes the node's metrics
+            await node_gpu_metrics(ctx, specs, None, sm_counts(card_metrics))
             # a card that did the work but gave no numbers is only logged: no prod data yet for this path
             no_numbers = {
                 c["card_index"]

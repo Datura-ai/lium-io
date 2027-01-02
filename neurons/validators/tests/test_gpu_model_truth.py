@@ -1545,3 +1545,84 @@ async def test_a_full_check_on_idle_cards_clears_a_stored_full_check_failure(con
     assert service.gpu_uuids == [None, "GPU-1"]
     assert result.passed is True
     assert _stored_kinds(redis) == []
+
+
+# --- the node's published metrics carry the lowest SM count of its cards
+
+TWO_A100 = _two_card_specs("NVIDIA A100-PCIE-40GB")
+
+
+def _a100(sm_count: int) -> dict:
+    return {"cc": "8.0", "sm_count": sm_count, "fp32_tflops": 4.8}
+
+
+async def _full_run(context_factory, redis, first_card: int, cards: dict[int, int] | None = None, specs=None):
+    """One idle cycle: the full matmul on the first card, `cards` what the all-cards proof read under each card."""
+    result = ValidationResult(success=True, metrics=_a100(first_card))
+    result.card_metrics = {card: _a100(count) for card, count in (cards or {}).items()}
+    if cards:
+        per_card = [{"card_index": card, "ok": True, "reason": ""} for card in (0, 1)]
+        result.all_cards = AllCardsProbe(True, "", 1.0, False, per_card)
+    ctx = context_factory(
+        services=build_services(validation=SamplingValidationService(result=result), redis=redis),
+        config=build_context_config(),
+        state=build_state(specs=specs or TWO_A100),
+    )
+    checked = await CapabilityCheck().run(ctx)
+    assert checked.passed is True
+    return checked
+
+
+@pytest.mark.asyncio
+async def test_the_lowest_card_stands_for_the_node_until_that_card_is_read_again(context_factory):
+    redis = FakeRedis()
+    first = await _full_run(context_factory, redis, 124, {0: 124, 1: 120})
+    assert first.updates["state"].gpu_metrics == {**_a100(124), "sm_count": 120}
+    assert first.measurement.gpu_metrics["sm_count"] == 120
+
+    # the proof did not run, or gave no count for a card: that card's last count stands
+    for cards in (None, {0: 124}):
+        later = await _full_run(context_factory, redis, 124, cards)
+        assert later.updates["state"].gpu_metrics["sm_count"] == 120
+
+    read_again = await _full_run(context_factory, redis, 124, {1: 122})
+    assert read_again.updates["state"].gpu_metrics["sm_count"] == 122
+
+
+@pytest.mark.asyncio
+async def test_a_card_that_left_the_node_no_longer_counts(context_factory):
+    redis = FakeRedis()
+    await _full_run(context_factory, redis, 124, {1: 100})
+    swapped = {"gpu": {"count": 2, "details": [TWO_A100["gpu"]["details"][0], {"name": "NVIDIA A100-PCIE-40GB", "uuid": "GPU-9"}]}}
+
+    result = await _full_run(context_factory, redis, 124, specs=swapped)
+
+    assert result.updates["state"].gpu_metrics == _a100(124)
+
+
+@pytest.mark.asyncio
+async def test_a_sample_beside_a_filler_lowers_the_count_and_keeps_the_last_full_runs_speed(context_factory):
+    redis = FakeRedis()
+    sampled = {"cc": "8.0", "sm_count": 100, "fp32_tflops": 0.9}
+
+    # no full run stored yet: nothing to publish, the sampled card's count is kept
+    ctx, _ = _filler_ctx(context_factory, redis, sampled, specs=TWO_A100)
+    assert (await CapabilityCheck().run(ctx)).updates == {}
+    full = await _full_run(context_factory, redis, 124)
+    assert full.updates["state"].gpu_metrics["sm_count"] == 100
+
+    redis.store.pop(_verdict_key())  # so the next filler cycle samples a card again
+    ctx, _ = _filler_ctx(context_factory, redis, {**sampled, "sm_count": 98}, specs=TWO_A100)
+    result = await CapabilityCheck().run(ctx)
+    assert result.updates["state"].gpu_metrics == {**_a100(124), "sm_count": 98}
+
+
+@pytest.mark.asyncio
+async def test_unread_counts_publish_no_metrics_instead_of_a_higher_count(context_factory):
+    redis = FakeRedis()
+    await _full_run(context_factory, redis, 124, {1: 120})
+    redis.failing = True
+
+    result = await _full_run(context_factory, redis, 124)
+
+    assert "state" not in result.updates
