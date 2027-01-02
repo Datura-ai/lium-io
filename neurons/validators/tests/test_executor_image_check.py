@@ -2,6 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from core.config import settings
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
     RentedExecutorsResponse,
@@ -363,7 +364,8 @@ def test_an_unbound_executors_incentive_line_says_its_image_could_not_be_verifie
 
     report = {"status": "UNOFFICIAL", "observed_digest": None, "expected_ref": "executor:latest"}
     result = SimpleNamespace(
-        executor_info=SimpleNamespace(uuid="node"), gpu_model="NVIDIA H200", gpu_count=1, executor_image_report=report
+        executor_info=SimpleNamespace(uuid="node"), gpu_model="NVIDIA H200", gpu_count=1, executor_image_report=report,
+        attestation_digest=None,
     )
 
     line = MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"])
@@ -373,6 +375,9 @@ def test_an_unbound_executors_incentive_line_says_its_image_could_not_be_verifie
     # a digest that was read and is not ours keeps the unofficial text
     report["observed_digest"] = STALE_DIGEST
     assert "not running the current" in MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"]).message
+    result.attestation_digest = "verified"
+    cvm = MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"])
+    assert "redeploy the CVM" in cvm.message and "Watchtower" not in cvm.message
 
 
 @pytest.mark.asyncio
@@ -392,13 +397,49 @@ async def test_a_build_the_registry_says_we_never_published_keeps_the_unofficial
 
 
 @pytest.mark.asyncio
-async def test_a_cvm_skip_still_sends_an_empty_list():
+@pytest.mark.parametrize("rented", [False, True])
+@pytest.mark.parametrize(
+    "whitelist, gpu_passed, published, digest, scores",
+    [
+        pytest.param(False, None, True, STALE_DIGEST, True, id="older-official-build"),
+        pytest.param(False, False, True, STALE_DIGEST, True, id="older-build-gpu-verdict-only"),
+        pytest.param(False, None, None, STALE_DIGEST, True, id="registry-gave-no-answer"),
+        pytest.param(False, None, False, STALE_DIGEST, False, id="not-our-build"),
+        pytest.param(False, None, False, "", False, id="no-digest-read"),
+        pytest.param(True, None, False, STALE_DIGEST, True, id="whitelist-on"),
+    ],
+)
+async def test_image_check_and_score_on_an_attested_node(
+    monkeypatch, no_registry_lookup_for_executor_build, whitelist, gpu_passed, published, digest, scores, rented
+):
+    monkeypatch.setattr(settings, "ENABLE_ATTESTATION_WHITELIST", whitelist)
+    no_registry_lookup_for_executor_build.return_value = published
     context = make_context(
         config=build_context_config(executor_image_snapshot=policy()),
-        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
-        tdx_attestation_passed=True,
+        state=build_state(
+            gpu_model="NVIDIA H200",
+            specs=specs(executor_digest=digest),
+            rented_data=rented_data() if rented else SimpleNamespace(executors={}),
+        ),
+        collateral_deposited=True,
+        tdx_attestation_passed=gpu_passed is not False,
+        gpu_attestation_passed=gpu_passed,
     )
 
     result = await ExecutorImageCheck().run(context)
+    scored = context.model_copy(update=result.updates)
 
-    assert run_availability_errors(True, [result.event]) == []
+    # as on any other node: a free one fails, a rented one keeps its rental and earns no incentive
+    assert result.passed is (rented or scores)
+    # verifyx_ema_required: this context has no speed on record, which zeroes a free node whatever its image
+    assert (calculate_scores(scored, rented, verifyx_ema_required=False)[0] > 0) is scores
+    if published:
+        assert scored.state.executor_image_report.status is ImageVerdict.CURRENT
+    elif not digest:
+        assert result.event.event == Msg.UNVERIFIED.event
+        assert result.event.remediation == Msg.UNVERIFIED.remediation
+        recovered = context.model_copy(update={"state": replace(context.state, specs=specs())})
+        current = await ExecutorImageCheck().run(recovered)
+        assert current.passed and current.event.event == Msg.CURRENT.event
+    elif not scores:
+        assert "redeploy the CVM" in result.event.remediation and "Watchtower" not in result.event.remediation

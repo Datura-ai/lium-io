@@ -54,6 +54,10 @@ def build_machine_spec(
     sent_at: float,
     pod_states: list[dict] | None,
 ) -> dict[str, object]:
+    # null: this run holds no image verdict
+    tdx_passed: bool | None = result.tdx_attestation_passed
+    if tdx_passed and not settings.ENABLE_ATTESTATION_WHITELIST and result.executor_image_report is None:
+        tdx_passed = None
     # One executor's Redis message, including unscored reports and explicit null fields.
     return {
         "specs": published_spec(result),
@@ -92,7 +96,7 @@ def build_machine_spec(
         "ssh_pub_keys": result.ssh_pub_keys,
         "attestation_digest": result.attestation_digest,
         "tee_type": result.tee_type,
-        "tdx_attestation_passed": result.tdx_attestation_passed,
+        "tdx_attestation_passed": tdx_passed,
         "gpu_attestation_passed": result.gpu_attestation_passed,
         "executor_image": result.executor_image_report,
         "sent_at": sent_at,
@@ -323,6 +327,12 @@ class MachineSpecPublisher:
                     result.availability_errors,
                     self.cycle_published_availability.get(published_key),
                     is_partial_report(result),
+                    # the backend's own rule (worker.py)
+                    image_read=bool(
+                        spec["executor_image"].get("observed_digest")
+                        if spec["executor_image"]
+                        else spec["tdx_attestation_passed"]
+                    ),
                 )
                 if receivers and after is not None:
                     # what the backend now holds, not only what was sent: a partial report leaves the codes it lacks

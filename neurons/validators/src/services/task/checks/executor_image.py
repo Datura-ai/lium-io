@@ -4,12 +4,13 @@ import logging
 from collections.abc import Callable
 from dataclasses import replace
 
+from core.config import settings
 from core.utils import _m, get_extra_info
 from services.default_docker_image_digest_service import executor_build_published
 from services.executor_image_policy import (
     ImageVerdict,
+    image_remediation,
     normalize_sha256_digest,
-    outdated_image_remediation,
 )
 
 from ..messages import ExecutorImageMessages as Msg
@@ -55,21 +56,26 @@ class ExecutorImageCheck:
     replays_after_session_drop = True
     fatal = True
 
+    def _cvm_skip(self, ctx: Context) -> CheckResult:
+        event = render_message(
+            Msg.SKIPPED,
+            ctx=ctx,
+            check_id=self.check_id,
+            extra={"skip_reason": "cvm", "tdx_attestation_passed": ctx.tdx_attestation_passed},
+        )
+        return CheckResult(passed=True, event=event)
+
     async def run(self, ctx: Context) -> CheckResult:
-        if ctx.tdx_attestation_passed:
-            event = render_message(
-                Msg.SKIPPED,
-                ctx=ctx,
-                check_id=self.check_id,
-                extra={"skip_reason": "cvm", "tdx_attestation_passed": True},
-            )
-            return CheckResult(passed=True, event=event)
+        # with the whitelist on, the attestation already compared the image (attestation_service._verify_tdx)
+        if ctx.tdx_attestation_passed and settings.ENABLE_ATTESTATION_WHITELIST:
+            return self._cvm_skip(ctx)
 
         snapshot = ctx.config.executor_image_snapshot
         if snapshot is None or snapshot.executor is None:
             event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id)
             return CheckResult(passed=True, event=event)
 
+        attested = ctx.tdx_attestation_passed or ctx.gpu_attestation_passed is False
         report = snapshot.report(observed_executor_digest(ctx.state.specs))
         if report.status is ImageVerdict.OUTDATED:
             published = await executor_build_published(report.observed_digest)
@@ -89,6 +95,11 @@ class ExecutorImageCheck:
             )
             if published is False:
                 report = replace(report, status=ImageVerdict.UNOFFICIAL)
+            elif attested:
+                # a CVM keeps the release it was measured with: an older official build is fine there
+                if published is None:
+                    return self._cvm_skip(ctx)
+                report = replace(report, status=ImageVerdict.CURRENT)
         # DAH-6845: a free node fails and leaves the rent list until it updates; a rented one passes, and keeps its
         # score too when the image is only OUTDATED (score_calculator, DefaultIncentive), so its renter is untouched.
         # Judged on the rental state of this reading, carried on the report, not on the state at the end of the cycle
@@ -104,7 +115,9 @@ class ExecutorImageCheck:
         else:
             passed = is_rented
             impact = None  # the OUTDATED templates carry their own impact
-            remediation = outdated_image_remediation(report.expected_ref, report.status.value)
+            remediation = image_remediation(
+                report.expected_ref, report.status.value, report.observed_digest, attested=attested
+            )
             if report.status is ImageVerdict.UNOFFICIAL:
                 template = Msg.UNOFFICIAL
                 if report.observed_digest is None:

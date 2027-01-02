@@ -94,10 +94,15 @@ UNVERIFIED_IMAGE_REMEDIATION = (
 )
 
 
-def image_remediation(expected_ref: str, status: str | None, observed_digest: str | None) -> str:
+def image_remediation(expected_ref: str, status: str | None, observed_digest: str | None, *, attested: bool) -> str:
     """What the provider is told for a non-current image, in the event and the incentive line alike."""
     if status == ImageVerdict.UNOFFICIAL and observed_digest is None:
         return f"This node's executor image could not be verified. {UNVERIFIED_IMAGE_REMEDIATION}"
+    if status == ImageVerdict.UNOFFICIAL and attested:
+        return (
+            "The executor image is not an official build. After rentals end, redeploy the CVM with the approved "
+            "runner digest (EXECUTOR_RUNNER_IMAGE_DIGEST) from the release notes."
+        )
     return outdated_image_remediation(expected_ref, status)
 
 

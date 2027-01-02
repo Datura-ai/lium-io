@@ -353,7 +353,10 @@ class MinerLogLine(BaseModel):
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE,
-            message=image_remediation(str(expected_ref), report.get("status"), report.get("observed_digest")),
+            message=image_remediation(
+                str(expected_ref), report.get("status"), report.get("observed_digest"),
+                attested=result.attestation_digest is not None,
+            ),
             extra_fields={
                 "executor_image_status": report.get("status"),
                 "observed_digest": report.get("observed_digest"),

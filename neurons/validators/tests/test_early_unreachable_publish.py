@@ -248,24 +248,41 @@ async def test_a_partial_report_records_the_backends_merged_list(monkeypatch, re
 
 
 @pytest.mark.asyncio
-async def test_a_run_that_could_not_read_the_released_image_publishes_its_empty_list_after_a_restart(monkeypatch):
+@pytest.mark.parametrize(
+    ("attested", "whitelist", "errors"),
+    [(False, False, []), (True, False, []), (True, False, [SSH]), (True, True, [])],
+    ids=["after-restart", "attested", "attested-with-ssh-error", "whitelisted"],
+)
+async def test_a_run_without_the_released_image_publishes_its_own_errors(monkeypatch, attested, whitelist, errors):
     # the backend keeps the image hold itself, so the run's own list goes out and a recovered SSH failure clears
     from services.task.checks.executor_image import ExecutorImageCheck
     from tests.helpers import build_context_config, build_state, make_context
     from tests.test_failed_check_availability import _create_task, _service as _task_service
 
+    monkeypatch.setattr("services.machine_spec_publisher.settings.ENABLE_ATTESTATION_WHITELIST", whitelist)
     context = make_context(
+        tdx_attestation_passed=attested,
         config=build_context_config(executor_image_snapshot=None),
         state=build_state(specs={}, rented_data=SimpleNamespace(executors={})),
     )
     skipped = (await ExecutorImageCheck().run(context)).event
     node = await _create_task(_task_service(pipeline_run=(True, [skipped], MagicMock(success=True))))
-    service, _ = _publisher(monkeypatch, receivers=1, remembered=[SSH])
-    service.cycle_published_availability = {}  # a validator just restarted
+    node.tdx_attestation_passed = attested
+    node.spec = {"tdx_attestation_passed": attested}
+    node.availability_errors.extend(errors)
+    service, _ = _publisher(monkeypatch, receivers=1, remembered=[])
+    image = {"reason_code": "VERIFICATION_FAILED", "what_we_saw": {"failed_reason": "EXECUTOR_IMAGE_UNOFFICIAL"}}
+    key = ("hk", str(node.executor_info.uuid).lower())
+    service.cycle_published_availability = {key: [image, BY_MINER]} if attested else {}
 
     await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
 
-    assert service.redis_service.publish.await_args[0][1]["availability_errors"] == []
+    sent = service.redis_service.publish.await_args[0][1]
+    keep = attested and not whitelist
+    assert sent["specs"]["tdx_attestation_passed"] is attested
+    assert sent["tdx_attestation_passed"] is (None if keep else attested)
+    assert sent["executor_image"] is None and sent["availability_errors"] == errors
+    assert service.cycle_published_availability[key] == ([*errors, image] if keep else errors)
 
 
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64

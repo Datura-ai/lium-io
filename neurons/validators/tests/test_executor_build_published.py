@@ -21,7 +21,7 @@ class _Response:
         return {"token": "t"}
 
 
-def fake_registry(monkeypatch: pytest.MonkeyPatch, head_status: int) -> list[str]:
+def fake_registry(monkeypatch: pytest.MonkeyPatch, head_status: int | Exception) -> list[str]:
     heads: list[str] = []
 
     class _Session:
@@ -39,6 +39,8 @@ def fake_registry(monkeypatch: pytest.MonkeyPatch, head_status: int) -> list[str
 
         def head(self, url: str, **_kwargs) -> _Response:
             heads.append(url)
+            if isinstance(head_status, Exception):
+                raise head_status
             return _Response(head_status)
 
     monkeypatch.setattr(service.aiohttp, "ClientSession", _Session)
@@ -75,6 +77,23 @@ async def test_a_refused_registry_answer_is_logged_and_left_open(monkeypatch, ca
 
     assert await service.executor_build_published(DIGEST) is None
     assert f"HTTP {head_status}" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent", [429, OSError("registry down")])
+@pytest.mark.parametrize(("before", "expected"), [(404, False), (None, None)])
+async def test_a_silent_registry_leaves_the_last_known_answer(monkeypatch, silent, before, expected):
+    monkeypatch.setattr(service, "_NOT_PUBLISHED_TTL_SECONDS", 0)  # ask again each time
+    known = {}
+    if before is not None:
+        fake_registry(monkeypatch, before)
+        await service.executor_build_published(DIGEST)
+        known = service._executor_build_cache
+    heads = fake_registry(monkeypatch, silent)
+    monkeypatch.setattr(service, "_executor_build_cache", known)
+
+    assert await service.executor_build_published(DIGEST) is expected
+    assert len(heads) == 1
 
 
 @pytest.mark.asyncio

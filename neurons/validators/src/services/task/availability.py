@@ -608,16 +608,25 @@ def is_partial_report(result: JobResult) -> bool:
     )
 
 
-def list_after_report(sent: list[dict], before: list[dict] | None, partial: bool) -> list[dict] | None:
+def _is_image_hold(error: dict) -> bool:
+    return (error.get("what_we_saw") or {}).get("failed_reason") == "EXECUTOR_IMAGE_UNOFFICIAL"
+
+
+def list_after_report(
+    sent: list[dict], before: list[dict] | None, partial: bool, *, image_read: bool = True
+) -> list[dict] | None:
     """The node's list on the backend after this report, which is what the outage restore puts back. A partial
     report keeps the last list's entries for every reason code it does not carry; with no last list known, the
     backend's list is unknown (None)."""
-    if not partial:
-        return list(sent)
-    if before is None:
-        return None
-    codes = {error.get("reason_code") for error in sent}
-    return list(sent) + [error for error in before if error.get("reason_code") not in codes]
+    after = list(sent)
+    if partial:
+        if before is None:
+            return None
+        codes = {error.get("reason_code") for error in sent}
+        after.extend(error for error in before if error.get("reason_code") not in codes)
+    if not image_read and not any(_is_image_hold(error) for error in after):
+        after.extend(error for error in before or [] if _is_image_hold(error))
+    return after
 
 
 def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEvent | None:
