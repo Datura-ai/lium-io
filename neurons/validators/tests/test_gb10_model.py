@@ -21,7 +21,7 @@ HOST_RAM_BYTES = 121_856 * 1024**2  # a DGX Spark's MemTotal, ~119 GiB of its 12
 def test_gb10_is_its_own_model_and_idle_tier():
     assert GPU_MODEL_RATES[GB10] == 0.0
     assert BASE_GPU_MAP[GB10] == "GB10"
-    assert MAX_UNRENTED_GPUS_BY_TYPE["GB10"] == {1: 10, 8: 64}
+    assert MAX_UNRENTED_GPUS_BY_TYPE["GB10"] == {1: 5, 8: 16}
     # the owner's idle rate, below the backend's listing price 0.25
     assert RENTAL_PRICES_PER_HOUR[GB10] == 0.20
     assert GB10 not in GPU_REFERENCE_TABLE
