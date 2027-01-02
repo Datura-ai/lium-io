@@ -102,6 +102,9 @@ class RecordingSSHClient:
         # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
         pass
 
+    def is_closed(self):
+        return False
+
 
 class RecordingRentalDockerClient:
     def __init__(self):

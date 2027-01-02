@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, NamedTuple, TypeVar
+from typing import Annotated, Any, Literal, NamedTuple, TypeVar
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
@@ -34,6 +34,7 @@ import redis.exceptions
 from clients.backend_client import BackendClient
 from core.docker_utils import (
     ALPINE_HELPER_IMAGE,
+    DIND_IMAGE_FOR_HOST_CPU,
     MAIN_PROCESS_EXITED,
     ContainerDeathDiagnostics,
     DockerCommand,
@@ -123,6 +124,7 @@ from services.const import (
     CACHE_SWEEP_CONTAINER_NAME,
     DPHN_CACHE_VOLUME_PREFIX,
     FILLER_CONTAINER_PREFIX,
+    GPU_WEDGE_SWEEP_MEMORY_MAX_MIB,
     GPU_WEDGE_SWEEP_SETTLE_SECONDS,
     MAX_POD_PORT_MAPPINGS,
     MAX_DISK_UTILIZATION_PERCENT,
@@ -246,6 +248,7 @@ from services.redis_service import (
     FILLER_IMAGE_DIGESTS_TTL_SECONDS,
     FILLER_IMAGE_REPOSITORY_PREFIX,
     IN_CONTAINER_SSH_BOOTSTRAP_PATH,
+    KEPT_PULL_TTL_SECONDS,
     RECENT_FILLER_PREFIX,
     RECENT_FILLER_TTL_SECONDS,
     RENTAL_PROBE_FAILED_PREFIX,
@@ -258,6 +261,7 @@ from services.redis_service import (
     STOPPED_BY_RECOVERY_STOPPED,
     STREAMING_LOG_CHANNEL,
     RedisService,
+    kept_pull_key,
     resumed_create,
     sshd_bootstrap_failed_key,
     sshd_bootstrap_failed_stamp,
@@ -1072,6 +1076,23 @@ def _remove_and_list_containers_command(targets: list[str], volume_names: list[s
 
 # `docker ps -a` as parse_container_listing reads it: the names, and name -> full ID
 ContainerListing = tuple[tuple[str, ...], dict[str, str]]
+
+
+_GPUS_FREE = "GPUS_FREE"
+
+
+def _remove_and_list_unless_gpus_free_command(targets: list[str]) -> str:
+    """DAH-9293: `_remove_and_list_containers_command`, or `GPUS_FREE` at once when every GPU of the host is empty while
+    `docker rm` still waits. One command: the host may allow one SSH session, and `docker rm` blocks until the exit."""
+    return (
+        f"{_docker_rm_command(targets)} >/dev/null 2>&1 & rm_pid=$!; while kill -0 $rm_pid 2>/dev/null; do "
+        # no answer (nvidia-smi hangs on the driver's teardown) or no number counts as in use
+        "{ timeout -k 1 5 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || echo failed; } | "
+        f"awk '$1 + 0 != $1 || $1 > {GPU_WEDGE_SWEEP_MEMORY_MAX_MIB} {{ used = 1 }} END {{ exit used || !NR }}' "
+        f"&& {{ echo {_GPUS_FREE}; exit; }}; sleep 1; done; "
+        # no second `docker rm` here: it would block with no look at the GPUs; the caller sends the command again
+        f"wait $rm_pid; printf 'RM\\t%s\\n' \"$?\"; {_RUNNING_CHECK_LISTING_CMD}"
+    )
 
 
 def _killed_filler_volumes_rm_command(volume_names: list[str]) -> str:
@@ -3901,6 +3922,7 @@ async def require_rental_egress_rules(
     miner_hotkey: str,
     *,
     edit: bool = False,
+    lent: bool = False,
 ) -> Callable[[], Awaitable[bool]] | None:
     """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
     writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
@@ -3911,7 +3933,7 @@ async def require_rental_egress_rules(
     again, so an unread host refuses before the running pod is touched. The pod's own bridge is made and guarded right before its start
     (``_guard_pod_network_before_start``), which binds the container to it by ID. Returns the executor's own apply when
     it writes the rules, for that pre-start guard to call then read back; None for an older executor, whose rules the
-    guard writes."""
+    guard writes. ``lent``: ``connect_ssh`` lends a connection others use next, so only a read that failed ends it."""
     client = ExecutorApiClient(
         keypair,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
@@ -3944,8 +3966,11 @@ async def require_rental_egress_rules(
                 if executor_apply is None:  # an older executor: the validator writes them here, before anything changes
                     applied = (await apply_rules(run))[1] is None
                 found, error = await verify_rules(run)
-            finally:
-                own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
+            except BaseException:
+                own_ssh.abort()
+                raise
+            if not lent:
+                own_ssh.abort()  # nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         if not applied or edit:  # unread, not a confirmed miss: the guard's refusal, which holds the node
             raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
@@ -4068,9 +4093,19 @@ _exiting_fillers_of_create: contextvars.ContextVar[dict[str, float] | None] = co
 )
 
 
+# The five most common kernel stacks among the threads of $p, as `STACK<TAB>pid<TAB><threads>x <stack>`. The main thread
+# of a killed process is mostly a zombie without a stack, while its other threads still wait in the GPU driver.
+_COMMON_THREAD_STACKS = (
+    "grep -s . /proc/$p/task/*/stack /dev/null | "
+    "awk -v p=\"$p\" '{ i = index($0, \":\"); file = substr($0, 1, i - 1); if (file != last) { if (s) n[s]++; s = \"\"; last = file } "
+    "s = s substr($0, i + 1) \"|\" } END { if (s) n[s]++; for (s in n) print \"STACK\\t\" p \"\\t\" n[s] \"x \" s }' | "
+    "sort -s -t \"$(printf '\\t')\" -k3,3nr | head -5"
+)
+
+
 def _kill_and_read_filler_processes_command(container_ids: list[str]) -> str:
     """DAH-5012: SIGKILL every host process whose cgroup names one of ``container_ids``, wait a second,
-    then print `PROC<TAB>id<TAB>pid<TAB>state<TAB>flags<TAB>wchan` and `STACK<TAB>pid<TAB>kernel stack` per process
+    then print `PROC<TAB>id<TAB>pid<TAB>state<TAB>flags<TAB>wchan` and `_COMMON_THREAD_STACKS` per process
     still there, then the host's Dirty/Writeback. `HOSTPID` first when dockerd is visible: without the host's
     pid namespace no process line proves anything."""
     ids = " ".join(shlex.quote(container_id) for container_id in container_ids)
@@ -4083,7 +4118,7 @@ def _kill_and_read_filler_processes_command(container_ids: list[str]) -> str:
         "echo \"$pairs\" | while read -r id p; do [ -n \"$p\" ] || continue; "
         "s=$(sed 's/^.*) //' /proc/$p/stat 2>/dev/null); [ -n \"$s\" ] || continue; set -- $s; "
         "printf 'PROC\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$id\" \"$p\" \"$1\" \"$7\" \"$(cat /proc/$p/wchan 2>/dev/null)\"; "
-        "printf 'STACK\\t%s\\t%s\\n' \"$p\" \"$(tr '\\n' '|' < /proc/$p/stack 2>/dev/null)\"; done; "
+        f"{_COMMON_THREAD_STACKS}; done; "
         # a dockerd umount waiting on writeback of a huge dirty page cache shows here (Mikhail, 21 Oct B300)
         "grep -E '^(Dirty|Writeback):' /proc/meminfo"
     )
@@ -4786,11 +4821,16 @@ class _CreateOwnSsh:
     create connects and lent to one user at a time (MaxSessions=1). The executor removes the validator's uploaded key
     EXECUTOR_UPLOADED_KEY_TTL_S (900 s) after its upload, and an open connection outlives that while a new dial does
     not: a create whose image step ran 17 min was refused its pod bridge's guard (8 Dec, 5e0e8399). Only when the
-    connection is gone (a user aborted it after a stall, or it never opened) does a user dial its own."""
+    connection is gone (a user aborted it after a stall, or it never opened) does its next user dial again, and that
+    one is kept for the users after it: by then the key may be gone."""
 
     def __init__(self, dial: Callable[..., Any]):
         self._dial = dial
         self._lock = asyncio.Lock()
+        self._open()
+
+    def _open(self) -> None:
+        self._error: Exception | None = None
         self._ready: asyncio.Future = asyncio.get_running_loop().create_future()
         self._holder = asyncio.create_task(self._hold())
 
@@ -4802,7 +4842,8 @@ class _CreateOwnSsh:
             ) as ssh:
                 self._ready.set_result(ssh)
                 await asyncio.Event().wait()  # until the create ends
-        except Exception as exc:  # noqa: BLE001 - its users dial their own, and that dial's error is theirs
+        except Exception as exc:  # noqa: BLE001 - its next user dials again, and that dial's error is theirs
+            self._error = exc
             logger.warning(_m("Create's own SSH connection not opened", extra={"error": repr(exc)[:300]}))
         finally:
             if not self._ready.done():
@@ -4821,11 +4862,14 @@ class _CreateOwnSsh:
     async def __call__(self):
         async with self._lock:
             ssh = await asyncio.shield(self._ready)
-            if ssh is not None and not ssh.is_closed():
-                yield ssh
-                return
-        async with self._dial() as own_ssh:
-            yield own_ssh
+            if ssh is None or ssh.is_closed():
+                self._holder.cancel()
+                await asyncio.gather(self._holder, return_exceptions=True)
+                self._open()
+                ssh = await asyncio.shield(self._ready)
+                if ssh is None:
+                    raise self._error
+            yield ssh
 
 
 async def _run_on_own_ssh_connection(
@@ -8614,7 +8658,7 @@ class DockerService:
                     "container_names": fillers,
                     "host_pid_view": host_pid_view,
                     "processes": [process._asdict() for process in processes[:20]],
-                    "stacks": [line.split("\t", 2)[1:] for line in lines if line.startswith("STACK\t")][:20],
+                    "stacks": [line.split("\t", 2)[1:] for line in lines if line.startswith("STACK\t")][:50],  # 8 GPU processes
                     "dirty_writeback": [line for line in lines if line.startswith(("Dirty:", "Writeback:"))],
                     "exiting": exiting,
                 }),
@@ -8637,52 +8681,64 @@ class DockerService:
         return CustomerContainerRemoval(False, await self._list_all_containers(ssh_client))
 
     async def _listing_once_gone(
-        self, ssh_client: asyncssh.SSHClientConnection, targets: list[str], deadline: float
-    ) -> ContainerListing | None:
+        self, ssh_client: asyncssh.SSHClientConnection, targets: list[str], deadline: float, *, or_gpus_free: bool = False
+    ) -> ContainerListing | Literal["GPUS_FREE"] | None:
         """The host listing once none of ``targets`` is on it, `docker rm -fv` of them sent again with each
         listing every few seconds until ``deadline``; None if they are still listed (or the host cannot be
-        listed) by then."""
+        listed) by then. ``or_gpus_free``: ``_GPUS_FREE`` as soon as the host's GPUs are empty."""
         loop = asyncio.get_running_loop()
+        command = (
+            _remove_and_list_unless_gpus_free_command(targets)
+            if or_gpus_free
+            else _remove_and_list_containers_command(targets, [])
+        )
         while (remaining := deadline - loop.time()) > 0:
             await asyncio.sleep(min(_STUCK_FILLER_RELIST_SECONDS, remaining))
             try:
                 # asyncssh's timeout= bounds only the command, not its channel open
                 async with asyncio.timeout_at(deadline):
-                    result = await ssh_client.run(
-                        _remove_and_list_containers_command(targets, []),
-                        check=False,
-                        timeout=max(deadline - loop.time(), 0.001),
-                    )
+                    result = await ssh_client.run(command, check=False, timeout=max(deadline - loop.time(), 0.001))
             except TimeoutError:
                 return None
             except Exception:
                 continue
+            if or_gpus_free and (result.stdout or "").strip() == _GPUS_FREE:
+                return _GPUS_FREE
             listing = _parse_remove_and_list_containers(result.stdout or "").listing_after_rm
             if listing is not None and not set(targets) & (set(listing[0]) | set(listing[1].values())):
                 return listing
         return None
 
     async def _wait_for_exiting_fillers_gone(
-        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, more_seconds: float | None = None
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        default_extra: dict,
+        more_seconds: float | None = None,
+        *,
+        or_gpus_free: bool = False,
     ) -> bool:
         """DAH-8174: the fillers this create killed and let exit (DAH-5012/5019) hold the GPU until dockerd
         finishes them, so the rental-start power read races them; wait for them to leave the listing, within the
         cleanup deadline the kill already had, or ``more_seconds`` from now. Past it the create goes on as before.
+        ``or_gpus_free`` ends the wait at empty GPUs (DAH-9293): Dolphin can take a minute more to free 1 TB of RAM.
         True if it waited and they are gone."""
         exiting = _exiting_fillers_of_create.get()
         if not exiting:
             return False
         deadline = max(exiting.values()) if more_seconds is None else asyncio.get_running_loop().time() + more_seconds
-        listing = await self._listing_once_gone(ssh_client, list(exiting), deadline)
+        listing = await self._listing_once_gone(ssh_client, list(exiting), deadline, or_gpus_free=or_gpus_free)
+        gone = listing not in (None, _GPUS_FREE)
         logger.info(
             _m(
                 "Waited for the killed fillers to exit before the rental-start power read",
-                extra=get_extra_info({**default_extra, "container_names": list(exiting), "gone": listing is not None}),
+                extra=get_extra_info({
+                    **default_extra, "container_names": list(exiting), "gone": gone, "gpus_free": listing == _GPUS_FREE,
+                }),
             )
         )
-        if listing is not None:
+        if gone:
             exiting.clear()  # the create can wait twice (DAH-6249); the second wait has nothing left to wait for
-        return listing is not None
+        return gone
 
     @staticmethod
     async def _rm_containers(
@@ -12614,7 +12670,6 @@ class DockerService:
         # `ready_timeout_s`. Before this bound a hung `docker run` here kept
         # the renter PENDING until the backend's 1 h stale-pod sweep.
         setup_timeout_s = int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)
-        dind_image = settings.CUSTOM_DOCKERFILE_DIND_IMAGE
         cidrs = self._parse_egress_block_cidrs(settings.CUSTOM_DOCKERFILE_EGRESS_BLOCK_CIDRS)
 
         # Defense-in-depth size cap. Route is authoritative; this is a wire-trust guard.
@@ -12649,7 +12704,10 @@ class DockerService:
                 check=False,
                 timeout=setup_timeout_s,
             )
-            if info.exit_status != 0 or "sysbox-runc" not in (info.stdout or ""):
+            runtimes = (info.stdout or "").strip()
+            # "null" is Docker failing to collect its own info, not a missing runtime: the DinD start below
+            # names --runtime=sysbox-runc, so Docker still refuses it where sysbox is really absent.
+            if info.exit_status != 0 or (runtimes != "null" and "sysbox-runc" not in runtimes):
                 await self.stream_log(
                     "sysbox-runc runtime unavailable on executor", "error", log_tag
                 )
@@ -12657,7 +12715,7 @@ class DockerService:
                     _m(
                         "Custom build aborted: sysbox-runc unavailable",
                         extra=get_extra_info(
-                            {**default_extra, "runtimes": (info.stdout or "").strip()}
+                            {**default_extra, "runtimes": runtimes}
                         ),
                     )
                 )
@@ -12699,7 +12757,6 @@ class DockerService:
                 if not await self._teardown_dind_build(
                     ssh_client=ssh_client,
                     dind_name=dind_name,
-                    dind_image=dind_image,
                     dind_ip=old_ip,
                     cidrs=cidrs,
                     default_extra=default_extra,
@@ -12721,7 +12778,7 @@ class DockerService:
                 f"--name {shlex.quote(dind_name)} "
                 f"--cpus={shlex.quote(self._dind_build_cpus(payload.cpu_count))} "
                 f"--memory={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_MEMORY))} "
-                f"{shlex.quote(dind_image)}"
+                f"{DIND_IMAGE_FOR_HOST_CPU}"
             )
             try:
                 start_res = await ssh_client.run(
@@ -12875,7 +12932,7 @@ class DockerService:
             egress_cmd = self._bounded_helper_command(
                 f"/usr/bin/docker run --rm --network=host --cap-add=NET_ADMIN "
                 f"--name {shlex.quote(apply_helper)} "
-                f"--entrypoint /bin/sh {shlex.quote(dind_image)} "
+                f"--entrypoint /bin/sh {DIND_IMAGE_FOR_HOST_CPU} "
                 f"-c {shlex.quote(apply_script)}",
                 setup_timeout_s,
                 "Build egress firewall helper",
@@ -13086,7 +13143,6 @@ class DockerService:
             await self._teardown_dind_build(
                 ssh_client=ssh_client,
                 dind_name=dind_name,
-                dind_image=dind_image,
                 dind_ip=dind_ip,
                 cidrs=cidrs,
                 default_extra=default_extra,
@@ -13141,7 +13197,6 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         dind_name: str,
-        dind_image: str,
         dind_ip: str | None,
         cidrs: list[str],
         default_extra: dict,
@@ -13180,7 +13235,7 @@ class DockerService:
                     self._bounded_helper_command(
                         f"/usr/bin/docker run --rm --network=host --cap-add=NET_ADMIN "
                         f"--name {shlex.quote(remove_helper)} "
-                        f"--entrypoint /bin/sh {shlex.quote(dind_image)} "
+                        f"--entrypoint /bin/sh {DIND_IMAGE_FOR_HOST_CPU} "
                         f"-c {shlex.quote(remove_script)}",
                         setup_timeout_s,
                         "Build egress firewall remove helper",
@@ -13366,8 +13421,8 @@ class DockerService:
             await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
         return await step_task
 
-    @staticmethod
     async def _leave_pull(
+        self,
         ssh_client: asyncssh.SSHClientConnection,
         docker_client: RentalDockerSdkClient,
         payload: ContainerCreateRequest,
@@ -13383,6 +13438,8 @@ class DockerService:
 
         async def hand_over() -> None:
             try:
+                # the validator process reads it (LiumdVerifyCheck); not written = no pull is left behind
+                await self.redis_service.set(kept_pull_key(*executor_key(payload)), "1", ex=KEPT_PULL_TTL_SECONDS)
                 _kept_pulls[executor_key(payload)] = payload.docker_image
                 log = executor_payload.KEPT_PULL_LOG + secrets.token_hex(4)
                 pull = f"{executor_payload.KEPT_PULL} {shlex.quote(payload.docker_image)} & p=$!; {_WATCH_KEPT_PULL}"
@@ -14137,14 +14194,18 @@ class DockerService:
                     connections.callback(digest_lookup.cancel)
                 # DAH-6855: on a connection of its own, so it runs beside the SSH connect and the host reads; its answer
                 # is judged at the rental_egress step, before any container, volume or image on the node is touched.
-                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked
+                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked. By
+                # then it has its pod guard's connection open and borrows it: some hosts take four from one address
                 check_rental_egress = partial(
                     require_rental_egress_rules,
-                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                    (lambda: connect_own_ssh())
+                    if local_volume
+                    else partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
                     executor_info,
                     keypair,
                     payload.miner_hotkey,
                     edit=bool(local_volume),
+                    lent=bool(local_volume),
                 )
                 early_egress_check: asyncio.Task[Callable[[], Awaitable[bool]] | None] | None = None
                 if not local_volume:
@@ -14196,9 +14257,8 @@ class DockerService:
                 if payload.keep_container_layer:
                     if not local_volume:
                         raise LayerNotKept("no_volume", retry=False)
-                    layer_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
-                    connections.push_async_callback(layer_ssh.aclose)
-                    swap_class = partial(_KeepLayerSwap, connect=layer_ssh, pod_id=payload.pod_id)
+                    # the undo takes the start lock only after the layer session closed: both use one connection in turn
+                    swap_class = partial(_KeepLayerSwap, connect=start_lock_ssh, pod_id=payload.pod_id)
                 # DAH-2740: undoes a failed edit while this SSH session is still open
                 edit_swap = await connections.enter_async_context(
                     swap_class(
@@ -15318,7 +15378,7 @@ class DockerService:
                     # restore a filler create may have capped these GPUs (its Redis records) or the
                     # host may have lowered a limit with no record (the live floor raise).
                     if not beside_fillers:
-                        await self._wait_for_exiting_fillers_gone(ssh_client, default_extra)
+                        await self._wait_for_exiting_fillers_gone(ssh_client, default_extra, or_gpus_free=True)
                         current_step = "gpu_power_restore"  # the host's nvidia-smi, unless the state error below
                         restore_power = partial(
                             self._restore_gpu_power_for_uncapped_pod,
@@ -18886,8 +18946,8 @@ class DockerService:
         docker_client: RentalDockerSdkClient,
         payload: ContainerDeleteRequest,
         log: _BoundLog,
-    ) -> bool:
-        """True once the container is stopped or absent."""
+    ) -> Exception | None:
+        """None once the container is stopped or absent, else why it is not."""
         # DAH-2364: SIGTERM plus a grace window, so the workload exits cleanly before the forced
         # removal. Never fatal — the forced removal stays the single source of truth for deletion.
         # Called directly rather than through run_logged_rental_docker_sdk_operation so that an
@@ -18919,8 +18979,8 @@ class DockerService:
                     container_name=payload.container_name,
                     error=str(exc),
                 )
-                return False
-            return True
+                return exc
+            return None
 
         log.info(
             "Graceful container stop completed",
@@ -18928,7 +18988,7 @@ class DockerService:
             stop_grace_seconds=stop_grace_seconds,
             duration_ms=int((time.monotonic() - stop_started) * 1000),
         )
-        return True
+        return None
 
     async def _removal_after_read_timeout(
         self,
@@ -19093,7 +19153,7 @@ class DockerService:
 
         Retrying the same `rm -f` every 10 min failed 4 times in ticket-0287 and left the orphan
         holding the rental ports. Kill its init + shim over SSH (the executor runs pid: host,
-        privileged), then remove once more; a second failure propagates as before.
+        privileged), then remove once more; a second failure is raised with the first refusal.
         """
         try:
             return await self._force_remove_container(docker_client, payload, log)
@@ -19105,12 +19165,17 @@ class DockerService:
                 container_name=payload.container_name,
                 error=str(exc),
             )
-        killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
-        log.info("Killed the container's processes", result=(killed.stdout or "").strip())
-        if DockerCommand.processes_left(killed.stdout):
-            # removing the container now would confirm a delete while its processes still run on the host
-            raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
-        return await self._force_remove_container(docker_client, payload, log)
+            refusal = str(exc)
+        try:
+            killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
+            log.info("Killed the container's processes", result=(killed.stdout or "").strip())
+            if DockerCommand.processes_left(killed.stdout):
+                # removing the container now would confirm a delete while its processes still run on the host
+                raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
+            return await self._force_remove_container(docker_client, payload, log)
+        except Exception as exc:
+            # DAH-9270: the backend reads a bare dropped link as a node that never answered; dockerd did answer
+            raise RuntimeError(f"{refusal}; then: {exc}") from exc
 
     async def _reset_leftover_clock_locks_before_create(
         self, ssh_client, payload: ContainerCreateRequest, default_extra: dict
@@ -19374,6 +19439,7 @@ class DockerService:
 
                 # a failed or skipped first wipe keeps the SDK stop: its fresh SSH dial may fail while the open
                 # Docker connection is healthy, and the own-connection wait would then skip the grace
+                stop_failure = None
                 wipe_token = new_wipe_token()
                 if self._wipes_volume_before_stop(payload) and await self._wipe_volume(
                     connect_ssh, payload, log, wipe_token, stage="before the stop"
@@ -19382,7 +19448,8 @@ class DockerService:
                     if not stopped:
                         await self._wipe_volume(connect_ssh, payload, log, wipe_token, stage="before the kill")
                 else:
-                    stopped = await self._stop_container_gracefully(docker_client, payload, log)
+                    stop_failure = await self._stop_container_gracefully(docker_client, payload, log)
+                    stopped = stop_failure is None
 
                 # Fatal boundary: the forced removal is the only step whose failure fails the
                 # undeploy. Every step below runs after the container is gone and is best-effort.
@@ -19399,7 +19466,7 @@ class DockerService:
                                 await _sweep_wedged_gpus_after_teardown(ssh_client, log)
                         pending_deletions.mark(payload.pod_id)
                         return removal.failure
-                except Exception:
+                except Exception as exc:
                     await _restore_cap_claims_if_container_alive()
                     # DAH-2427: a failed force-remove (backend FAILED / STOP_FAILED) is the
                     # classic wedge path — sweep before propagating so a wedged card does not
@@ -19407,6 +19474,9 @@ class DockerService:
                     if payload.workload_kind == WorkloadKind.FILLER:
                         with _best_effort_delete_step(log, "sweep_wedged_gpus_after_failed_remove"):
                             await _sweep_wedged_gpus_after_teardown(ssh_client, log)
+                    if "cannot stop container" in str(stop_failure).lower():
+                        # DAH-9270: as in _force_remove_or_kill, dockerd did answer before the link dropped
+                        raise RuntimeError(f"{stop_failure}; then: {exc}") from exc
                     raise
 
                 if payload.workload_kind == WorkloadKind.FILLER:

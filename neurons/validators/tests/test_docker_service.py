@@ -1593,7 +1593,8 @@ async def test_delete_filler_restores_cap_claim_only_when_removal_fails(
     monkeypatch.setattr("services.docker_service.clear_filler_pod_applied_caps", clear_claims)
     restore_claims = AsyncMock()
     monkeypatch.setattr("services.docker_service.restore_filler_pod_applied_caps", restore_claims)
-    monkeypatch.setattr(docker_service, "_stop_container_gracefully", AsyncMock(return_value=stopped))
+    stop_failure = None if stopped else RuntimeError("stop failed")
+    monkeypatch.setattr(docker_service, "_stop_container_gracefully", AsyncMock(return_value=stop_failure))
     if removal_fails:
         monkeypatch.setattr(
             docker_service, "_force_remove_or_kill", AsyncMock(side_effect=RuntimeError("remove failed"))

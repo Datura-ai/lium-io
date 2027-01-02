@@ -102,7 +102,12 @@ def recreate(monkeypatch):
     svc._hold_pod_start_host_lock = no_host_start_lock
     svc._read_host_pid_max = AsyncMock(return_value=4_194_304)
     svc._read_host_ram_kib = AsyncMock(return_value=None)
-    monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
+
+    async def rules_read(connect, *args, **kwargs):
+        async with connect():
+            return None
+
+    monkeypatch.setattr("services.docker_service.require_rental_egress_rules", rules_read)
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
     async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, volume_read=None, rented_since=None, **payload):
@@ -176,11 +181,20 @@ def recreate(monkeypatch):
         client.run_container = sdk.run_container
         client.image_default_command = AsyncMock(return_value=((), ("sleep", "infinity")))
 
+        own_open = []
+
         @contextlib.asynccontextmanager
         async def own_ssh(*args, **kwargs):
-            yield Mock(
-                create_process=helper.create_process, run=AsyncMock(return_value=_ssh_result()), is_closed=lambda: False
-            )
+            # a host that takes four connections from one address: the create's session, Docker's and two more
+            if len(own_open) == 2:
+                raise ConnectionRefusedError("a fifth connection")
+            own_open.append(True)
+            try:
+                yield Mock(
+                    create_process=helper.create_process, run=AsyncMock(return_value=_ssh_result()), is_closed=lambda: False
+                )
+            finally:
+                own_open.pop()
 
         monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
         result = await asyncio.wait_for(_run(svc, payload), 20)
