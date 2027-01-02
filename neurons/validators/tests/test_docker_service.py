@@ -3181,6 +3181,33 @@ async def test_an_own_connection_waits_for_a_full_host_only_as_long_as_it_may(mo
     assert len(dials) == 1 if not wait else len(dials) > 1
 
 
+@pytest.mark.asyncio
+async def test_a_login_under_way_ends_with_the_wait_for_a_full_host_and_an_open_connection_does_not(monkeypatch):
+    monkeypatch.setattr(docker_service_module, "_FULL_HOST_REDIAL_SEC", 0.01)
+    dials, ended = [], []
+
+    @contextlib.asynccontextmanager
+    async def dial(**options):
+        dials.append(options)
+        if len(dials) == 1:
+            raise asyncssh.ConnectionLost("the host takes no fifth connection")
+        try:
+            if len(dials) == 2:
+                await asyncio.Event().wait()  # a slot is free, the login gets no answer
+            yield Mock(is_closed=lambda: False)
+        finally:
+            ended.append(len(dials))
+
+    own = docker_service_module._CreateOwnSsh(dial, 0.3)
+    async with asyncio.timeout(5):
+        assert await own._ready is None and ended == [2]
+        async with own():  # the next step has a wait of its own
+            await asyncio.sleep(0.4)
+            assert ended == [2]
+        await own.aclose()
+    assert len(dials) == 3
+
+
 class RecordingSSHConnectionManager(DummySSHConnectionManager):
     closed = False
 

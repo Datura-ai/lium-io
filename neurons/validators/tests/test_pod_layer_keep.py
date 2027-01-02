@@ -41,6 +41,7 @@ class Helper:
     """miner_jobs/pod_layer_swap.py as the validator sees it: a line in, a line out, a journal that outlives it."""
 
     disk_limit = "1g"
+    leaves = True  # its channel closes while the validator waits for it
 
     def __init__(self, container=OLD, found_journal=False, answers=None):
         self.container = container
@@ -80,7 +81,7 @@ class Helper:
         return Mock(
             stdin=Mock(write=write, write_eof=lambda: self.events.append("close")),
             stdout=Mock(readline=lines.get),
-            wait_closed=AsyncMock(),
+            wait_closed=AsyncMock(side_effect=None if self.leaves else TimeoutError),
         )
 
 
@@ -368,16 +369,19 @@ def _the_stop_after_our_limit_fails_too():
         raise rental_docker_sdk.RentalDockerOperationError("Docker SDK stop failed")
 
 
-@pytest.mark.parametrize("start_error, ours", [
-    (RuntimeError("docker start: no such device"), False),
-    (docker_service.RentalEgressGuardRefused("refused"), True),
-    (_the_stop_after_our_limit_fails_too, True),
+@pytest.mark.parametrize("start_error, helper_leaves, ours", [
+    (RuntimeError("docker start: no such device"), True, False),
+    (docker_service.RentalEgressGuardRefused("refused"), True, True),
+    (_the_stop_after_our_limit_fails_too, True, True),
     # the layer helper was still on the connection the start lock needs
-    (asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "open failed"), True),
+    (asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "open failed"), False, True),
+    # it had left: another channel the host did not open
+    (asyncssh.ChannelOpenError(asyncssh.OPEN_CONNECT_FAILED, "open failed"), True, False),
 ])
 @pytest.mark.asyncio
-async def test_a_refused_pod_docker_cannot_start_again_is_the_hosts(recreate, start_error, ours):
+async def test_a_refused_pod_docker_cannot_start_again_is_the_hosts(recreate, start_error, helper_leaves, ours):
     helper = Helper(answers={"exchange": [{"reason": "in_use_by_sysbox"}]})
+    helper.leaves = helper_leaves
     done = await recreate(helper, "down", start_error=start_error)
 
     assert f"start {done.pod}" in helper.events

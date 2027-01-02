@@ -3340,7 +3340,7 @@ class _EditSwap:
                     budget.expired()
                     or is_rental_docker_start_timeout(exc)
                     # the layer helper still had the connection's only session
-                    or isinstance(_last_attempt_exception(exc), asyncssh.ChannelOpenError)
+                    or (self.layer.still_open and isinstance(_last_attempt_exception(exc), asyncssh.ChannelOpenError))
                 )
                 self.undo_guard_refused = isinstance(_last_attempt_exception(exc), _GUARD_REFUSALS)
                 if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
@@ -4815,11 +4815,14 @@ class _CreateOwnSsh:
         give_up_at = time.monotonic() + self._full_host_wait
         try:
             while True:
+                # a login under way ends with the wait too
+                left = give_up_at - time.monotonic() if self._full_host_wait else None
                 try:
-                    async with self._dial(
+                    async with asyncio.timeout(left) as login, self._dial(
                         keepalive_interval=_CREATE_CONTAINER_SSH_KEEPALIVE_INTERVAL_SEC,
                         keepalive_count_max=_CREATE_CONTAINER_SSH_KEEPALIVE_COUNT_MAX,
                     ) as ssh:
+                        login.reschedule(None)  # open: it stays for the whole create
                         self._ready.set_result(ssh)
                         await asyncio.Event().wait()  # until the create ends
                 except (ConnectionError, TimeoutError, asyncssh.ConnectionLost):

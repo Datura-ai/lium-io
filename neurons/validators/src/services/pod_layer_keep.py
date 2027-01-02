@@ -86,6 +86,7 @@ class LayerSession:
     def __init__(self, connect: Callable[[], Any], pod_id: str):
         self._connect, self._pod_id = connect, pod_id
         self._process: asyncssh.SSHClientProcess | None = None
+        self.still_open = False  # the last helper had not left its channel when `close` stopped waiting
         self._stack = AsyncExitStack()
         # a step whose caller gave up still ends first: the helper answers in order
         self._turn = asyncio.Lock()
@@ -122,9 +123,11 @@ class LayerSession:
         process, self._process = self._process, None
         with suppress(asyncssh.Error, OSError):
             if process is not None:
+                self.still_open = True
                 process.stdin.write_eof()
                 async with asyncio.timeout(wait):
                     await process.wait_closed()
+                self.still_open = False
         if process is not None:
             process.close()
         with suppress(Exception):
