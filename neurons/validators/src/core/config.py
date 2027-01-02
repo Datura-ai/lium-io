@@ -1055,11 +1055,6 @@ class Settings(BaseSettings):
     # `--network` out for deps while a build-time escape stays confined to an
     # unprivileged-on-host (user-namespaced) container. Egress is firewalled
     # host-side to block cloud metadata + RFC1918. See the DAH-2211 build flow.
-    CUSTOM_DOCKERFILE_DIND_IMAGE: str = Field(
-        env="CUSTOM_DOCKERFILE_DIND_IMAGE",
-        default="daturaai/dind:0.0.3",
-        description="Sysbox DinD image used to build custom-dockerfile pods in isolation.",
-    )
     CUSTOM_DOCKERFILE_DIND_CPUS: str = Field(
         env="CUSTOM_DOCKERFILE_DIND_CPUS",
         default="4",

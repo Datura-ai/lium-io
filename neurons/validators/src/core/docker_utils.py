@@ -39,8 +39,8 @@ MAIN_PROCESS_EXITED = (
     "printf '%s\\n' \"$s\" | awk '/^State:/ {n++; if ($2 !~ /^[ZX]$/) live=1} END {exit !n || live}'; }; }"
 )
 
-# the host's CPU picks the DinD probe image when the command runs there (DAH-5863)
-_DIND_IMAGE_FOR_HOST_CPU = (
+# the host's CPU picks the DinD image when the command runs there (DAH-5863); shell text, so never quote it
+DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
 )
 
@@ -215,7 +215,7 @@ class DockerCommand:
             f"/usr/bin/docker run -d {runtime} --name {shlex.quote(name)} "
             f"--label {shlex.quote(f'{LIUM_POD_ID_LABEL}={name}')} "
             "--gpus all "
-            f"-p {int(port)}:22 {_DIND_IMAGE_FOR_HOST_CPU} sh -c {shlex.quote(inner)}"
+            f"-p {int(port)}:22 {DIND_IMAGE_FOR_HOST_CPU} sh -c {shlex.quote(inner)}"
         )
 
     @staticmethod

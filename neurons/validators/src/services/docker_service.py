@@ -33,6 +33,7 @@ import redis.exceptions
 from clients.backend_client import BackendClient
 from core.docker_utils import (
     ALPINE_HELPER_IMAGE,
+    DIND_IMAGE_FOR_HOST_CPU,
     MAIN_PROCESS_EXITED,
     ContainerDeathDiagnostics,
     DockerCommand,
@@ -12462,7 +12463,6 @@ class DockerService:
         # `ready_timeout_s`. Before this bound a hung `docker run` here kept
         # the renter PENDING until the backend's 1 h stale-pod sweep.
         setup_timeout_s = int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)
-        dind_image = settings.CUSTOM_DOCKERFILE_DIND_IMAGE
         cidrs = self._parse_egress_block_cidrs(settings.CUSTOM_DOCKERFILE_EGRESS_BLOCK_CIDRS)
 
         # Defense-in-depth size cap. Route is authoritative; this is a wire-trust guard.
@@ -12550,7 +12550,6 @@ class DockerService:
                 if not await self._teardown_dind_build(
                     ssh_client=ssh_client,
                     dind_name=dind_name,
-                    dind_image=dind_image,
                     dind_ip=old_ip,
                     cidrs=cidrs,
                     default_extra=default_extra,
@@ -12572,7 +12571,7 @@ class DockerService:
                 f"--name {shlex.quote(dind_name)} "
                 f"--cpus={shlex.quote(self._dind_build_cpus(payload.cpu_count))} "
                 f"--memory={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_MEMORY))} "
-                f"{shlex.quote(dind_image)}"
+                f"{DIND_IMAGE_FOR_HOST_CPU}"
             )
             try:
                 start_res = await ssh_client.run(
@@ -12726,7 +12725,7 @@ class DockerService:
             egress_cmd = self._bounded_helper_command(
                 f"/usr/bin/docker run --rm --network=host --cap-add=NET_ADMIN "
                 f"--name {shlex.quote(apply_helper)} "
-                f"--entrypoint /bin/sh {shlex.quote(dind_image)} "
+                f"--entrypoint /bin/sh {DIND_IMAGE_FOR_HOST_CPU} "
                 f"-c {shlex.quote(apply_script)}",
                 setup_timeout_s,
                 "Build egress firewall helper",
@@ -12937,7 +12936,6 @@ class DockerService:
             await self._teardown_dind_build(
                 ssh_client=ssh_client,
                 dind_name=dind_name,
-                dind_image=dind_image,
                 dind_ip=dind_ip,
                 cidrs=cidrs,
                 default_extra=default_extra,
@@ -12992,7 +12990,6 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         dind_name: str,
-        dind_image: str,
         dind_ip: str | None,
         cidrs: list[str],
         default_extra: dict,
@@ -13031,7 +13028,7 @@ class DockerService:
                     self._bounded_helper_command(
                         f"/usr/bin/docker run --rm --network=host --cap-add=NET_ADMIN "
                         f"--name {shlex.quote(remove_helper)} "
-                        f"--entrypoint /bin/sh {shlex.quote(dind_image)} "
+                        f"--entrypoint /bin/sh {DIND_IMAGE_FOR_HOST_CPU} "
                         f"-c {shlex.quote(remove_script)}",
                         setup_timeout_s,
                         "Build egress firewall remove helper",
