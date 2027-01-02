@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from uuid import UUID
 
 from core.utils import _m, get_extra_info, get_logger
 from services.redis_service import DUPLICATED_MACHINE_SET, gpu_uuid_key
@@ -107,10 +108,32 @@ def _reported_keys(result: JobResult) -> list[tuple[str, str]]:
     return keys
 
 
-def _keeper(copies: list[tuple[str, JobResult]], rental_hotkeys: dict[str, str]) -> str:
-    """The hotkey the backend's rental names, then a hotkey with a rented copy, then the hotkey
-    whose SS58 address sorts first. Copies under one executor UUID all read as rented, so the
-    rental's own hotkey decides between them."""
+def _uuid_key(result: JobResult) -> str:
+    """The executor UUID in the backend's spelling."""
+    reported = str(result.executor_info.uuid)
+    try:
+        return str(UUID(reported))
+    except ValueError:
+        return reported.lower()
+
+
+def _listed_elsewhere(hotkey: str, result: JobResult, owner_hotkeys: dict[str, str]) -> bool:
+    return owner_hotkeys.get(_uuid_key(result), hotkey) != hotkey
+
+
+def _listed_copies(copies: list[tuple[str, JobResult]], owner_hotkeys: dict[str, str]) -> dict[str, str]:
+    """The listed hotkey of each executor UUID that has its listed copy in `copies`."""
+    return {_uuid_key(result): hotkey for hotkey, result in copies if owner_hotkeys.get(_uuid_key(result)) == hotkey}
+
+
+def _keeper(
+    copies: list[tuple[str, JobResult]], rental_hotkeys: dict[str, str], listed_scored: dict[str, str]
+) -> str:
+    """A copy under another hotkey than the one its UUID scored under (`listed_scored`) keeps the score
+    only when every copy is one. Among the rest: the hotkey the backend's rental names, then a hotkey
+    with a rented copy, then the hotkey whose SS58 address sorts first. Copies under one executor UUID
+    all read as rented, so the rental's own hotkey decides between them."""
+    copies = [copy for copy in copies if not _listed_elsewhere(*copy, listed_scored)] or copies
     hotkeys = {hotkey for hotkey, _ in copies}
     holders = {
         rental_hotkeys.get(str(result.executor_info.uuid).lower()) for _, result in copies if result.is_rented
@@ -156,6 +179,7 @@ def keep_one_miner_per_executor(
     job_results: dict[str, list[JobResult]],
     default_extra: dict | None = None,
     rental_hotkeys: dict[str, str] | None = None,
+    owner_hotkeys: dict[str, str] | None = None,
 ) -> list[AcrossMinersDuplicate]:
     """One machine earns under one miner hotkey per cycle.
 
@@ -165,7 +189,12 @@ def keep_one_miner_per_executor(
     (`_keeper`; `rental_hotkeys` maps a rented executor UUID to the hotkey its rental names); the copies of the others are logged with every hotkey involved and score 0 with
     EXECUTOR_DUPLICATE_ACROSS_MINERS.
 
-    Matches on what the node itself reports (executor UUID, listed ip:port, GPU UUIDs) are
+    `owner_hotkeys` maps an executor UUID to the hotkey the backend lists it under. While that
+    hotkey's copy keeps its score, copies of the UUID under other hotkeys score 0 on any endpoint.
+    Two copies on one endpoint are settled with the same preference. A UUID that is not listed, or
+    whose listed copy did not score, changes nothing.
+
+    Other matches on what the node itself reports (executor UUID, listed ip:port, GPU UUIDs) are
     logged only, never zeroed: any miner can report another node's values. So is one verified
     SSH host key on two endpoints, which also covers two copies under one hotkey. One hotkey's own
     repeats are left to MinerService, unscored copies have nothing to pay twice, and a result
@@ -183,13 +212,26 @@ def keep_one_miner_per_executor(
         if result.executor_info.ssh_port > 0:
             by_endpoint[_ssh_endpoint(result)].append((hotkey, result))
 
+    # The first round finds the listed copies that hold their score, also in keep_one_executor_per_gpu;
+    # the second settles each endpoint knowing them, so its keeper does not lose the score further down.
+    listed_scored: dict[str, str] = {}
+    aliases: set[int] = set()
+    for _ in range(2):
+        keepers = {}
+        for endpoint, copies in by_endpoint.items():
+            listed_here = _listed_copies([c for c in copies if id(c[1]) not in aliases], owner_hotkeys or {})
+            keepers[endpoint] = _keeper(copies, rental_hotkeys or {}, {**listed_here, **listed_scored})
+        standing = [(hotkey, r) for hotkey, r in scored if keepers.get(_ssh_endpoint(r), hotkey) == hotkey]
+        aliases = {id(result) for _, result, *_ in _gpu_aliases(standing)}
+        listed_scored = _listed_copies([c for c in standing if id(c[1]) not in aliases], owner_hotkeys or {})
+
     duplicates: list[AcrossMinersDuplicate] = []
     zeroed: list[tuple[JobResult, str, bool, dict]] = []
     for endpoint, copies in by_endpoint.items():
         hotkeys = {hotkey for hotkey, _ in copies}
         if len(hotkeys) < 2:
             continue
-        kept_by = _keeper(copies, rental_hotkeys or {})
+        kept_by = keepers[endpoint]
         kept_uuids = {str(r.executor_info.uuid).lower() for h, r in copies if h == kept_by}
         for hotkey, result in copies:
             if hotkey == kept_by:
@@ -210,13 +252,37 @@ def keep_one_miner_per_executor(
                 "miner_hotkey": hotkey,
                 "kept_by_hotkey": kept_by,
             }
-            zeroed.append((result, kept_by, str(result.executor_info.uuid).lower() in kept_uuids, what))
+            shares_row = str(result.executor_info.uuid).lower() in kept_uuids
+            zeroed.append((result, kept_by, shares_row or _listed_elsewhere(hotkey, result, listed_scored), what))
+
+    reported_once: set[tuple[str, int]] = set()
+    for hotkey, result in standing:
+        if not _listed_elsewhere(hotkey, result, listed_scored):
+            continue
+        kept_by = listed_scored[_uuid_key(result)]
+        duplicate = AcrossMinersDuplicate(
+            executor_uuid=str(result.executor_info.uuid),
+            hotkey=hotkey,
+            other_hotkeys=(kept_by,),
+            matched_on=MATCH_EXECUTOR_UUID,
+            kept_by=kept_by,
+            enforced=True,
+        )
+        duplicates.append(duplicate)
+        _log(duplicate, result, default_extra)
+        reported_once.add((hotkey, id(result)))
+        what = {
+            "executor_uuid": duplicate.executor_uuid,
+            "ssh_endpoint": _ssh_endpoint(result),
+            "miner_hotkey": hotkey,
+            "kept_by_hotkey": kept_by,
+        }
+        zeroed.append((result, kept_by, True, what))
 
     by_reported: dict[tuple[str, str], list[tuple[str, JobResult]]] = defaultdict(list)
     for hotkey, result in scored:
         for key in _reported_keys(result):
             by_reported[key].append((hotkey, result))
-    reported_once: set[tuple[str, int]] = set()
     for (kind, _), copies in sorted(by_reported.items()):
         hotkeys = {hotkey for hotkey, _ in copies}
         if len(hotkeys) < 2 or len({_ssh_endpoint(result) for _, result in copies}) == 1:
@@ -273,6 +339,26 @@ def keep_one_miner_per_executor(
     return duplicates
 
 
+def _gpu_aliases(scored: list[tuple[str, JobResult]]) -> list[tuple[str, JobResult, JobResult, str]]:
+    """(hotkey, result, keeper, GPU UUID) for each result that loses to another executor of its hotkey."""
+    aliases: list[tuple[str, JobResult, JobResult, str]] = []
+    by_gpu: dict[tuple[str, str], list[JobResult]] = defaultdict(list)
+    for hotkey, result in scored:
+        for gpu_uuid in _gpu_uuids(result):
+            by_gpu[hotkey, gpu_uuid].append(result)
+    seen: set[int] = set()
+    for (hotkey, gpu_uuid), copies in sorted(by_gpu.items(), key=lambda item: item[0]):
+        if len({str(r.executor_info.uuid).lower() for r in copies}) < 2:
+            continue
+        keeper = min(copies, key=lambda r: (not r.is_rented, str(r.executor_info.uuid).lower()))
+        for result in copies:
+            if result is keeper or result.is_rented or id(result) in seen:
+                continue
+            seen.add(id(result))
+            aliases.append((hotkey, result, keeper, gpu_uuid))
+    return aliases
+
+
 def keep_one_executor_per_gpu(
     job_results: dict[str, list[JobResult]],
     default_extra: dict | None = None,
@@ -284,45 +370,31 @@ def keep_one_executor_per_gpu(
     is never zeroed. The others are logged and score 0. Returns the (hotkey, result) pairs that
     lost the score.
     """
-    aliases: list[tuple[str, JobResult]] = []
-    for hotkey in sorted(job_results):
-        by_gpu: dict[str, list[JobResult]] = defaultdict(list)
-        for result in job_results[hotkey]:
-            if result.is_successful:
-                for gpu_uuid in _gpu_uuids(result):
-                    by_gpu[gpu_uuid].append(result)
-        seen: set[int] = set()
-        for gpu_uuid, copies in sorted(by_gpu.items()):
-            if len({str(r.executor_info.uuid).lower() for r in copies}) < 2:
-                continue
-            keeper = min(copies, key=lambda r: (not r.is_rented, str(r.executor_info.uuid).lower()))
-            for result in copies:
-                if result is keeper or result.is_rented or id(result) in seen:
-                    continue
-                seen.add(id(result))
-                aliases.append((hotkey, result))
-                what = {
-                    "executor_uuid": str(result.executor_info.uuid),
-                    "kept_by_executor_uuid": str(keeper.executor_info.uuid),
-                    "gpu_uuid": gpu_uuid,
-                    "miner_hotkey": hotkey,
-                }
-                logger.warning(
-                    _m(
-                        "One miner reported the same GPU under two executors this cycle; one executor keeps the score",
-                        extra=get_extra_info(
-                            {
-                                **(default_extra or {}),
-                                "outcome": GPU_ALIAS_OUTCOME,
-                                **what,
-                            }
-                        ),
-                    )
-                )
-                result.score = 0
-                result.job_score = 0
-                result.failure_reason_code = Msg.GPU_ALIAS.reason
-                result.validation_event = render_message(
-                    Msg.GPU_ALIAS, ctx=None, check_id=GPU_ALIAS_CHECK_ID, what=what
-                )
-    return aliases
+    scored = [(hotkey, r) for hotkey, results in job_results.items() for r in results if r.is_successful]
+    aliases = _gpu_aliases(scored)
+    for hotkey, result, keeper, gpu_uuid in aliases:
+        what = {
+            "executor_uuid": str(result.executor_info.uuid),
+            "kept_by_executor_uuid": str(keeper.executor_info.uuid),
+            "gpu_uuid": gpu_uuid,
+            "miner_hotkey": hotkey,
+        }
+        logger.warning(
+            _m(
+                "One miner reported the same GPU under two executors this cycle; one executor keeps the score",
+                extra=get_extra_info(
+                    {
+                        **(default_extra or {}),
+                        "outcome": GPU_ALIAS_OUTCOME,
+                        **what,
+                    }
+                ),
+            )
+        )
+        result.score = 0
+        result.job_score = 0
+        result.failure_reason_code = Msg.GPU_ALIAS.reason
+        result.validation_event = render_message(
+            Msg.GPU_ALIAS, ctx=None, check_id=GPU_ALIAS_CHECK_ID, what=what
+        )
+    return [(hotkey, result) for hotkey, result, *_ in aliases]
