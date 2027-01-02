@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache, partial
 from pathlib import Path
-from typing import Annotated, Any, NamedTuple, TypeVar
+from typing import Annotated, Any, Literal, NamedTuple, TypeVar
 from uuid import UUID, uuid4
 
 import asyncssh
@@ -123,6 +123,7 @@ from services.const import (
     CACHE_SWEEP_CONTAINER_NAME,
     DPHN_CACHE_VOLUME_PREFIX,
     FILLER_CONTAINER_PREFIX,
+    GPU_WEDGE_SWEEP_MEMORY_MAX_MIB,
     GPU_WEDGE_SWEEP_SETTLE_SECONDS,
     MAX_POD_PORT_MAPPINGS,
     MAX_DISK_UTILIZATION_PERCENT,
@@ -1073,6 +1074,23 @@ def _remove_and_list_containers_command(targets: list[str], volume_names: list[s
 
 # `docker ps -a` as parse_container_listing reads it: the names, and name -> full ID
 ContainerListing = tuple[tuple[str, ...], dict[str, str]]
+
+
+_GPUS_FREE = "GPUS_FREE"
+
+
+def _remove_and_list_unless_gpus_free_command(targets: list[str]) -> str:
+    """DAH-9293: `_remove_and_list_containers_command`, or `GPUS_FREE` at once when every GPU of the host is empty while
+    `docker rm` still waits. One command: the host may allow one SSH session, and `docker rm` blocks until the exit."""
+    return (
+        f"{_docker_rm_command(targets)} >/dev/null 2>&1 & rm_pid=$!; while kill -0 $rm_pid 2>/dev/null; do "
+        # no answer (nvidia-smi hangs on the driver's teardown) or no number counts as in use
+        "{ timeout -k 1 5 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || echo failed; } | "
+        f"awk '$1 + 0 != $1 || $1 > {GPU_WEDGE_SWEEP_MEMORY_MAX_MIB} {{ used = 1 }} END {{ exit used || !NR }}' "
+        f"&& {{ echo {_GPUS_FREE}; exit; }}; sleep 1; done; "
+        # no second `docker rm` here: it would block with no look at the GPUs; the caller sends the command again
+        f"wait $rm_pid; printf 'RM\\t%s\\n' \"$?\"; {_RUNNING_CHECK_LISTING_CMD}"
+    )
 
 
 def _killed_filler_volumes_rm_command(volume_names: list[str]) -> str:
@@ -8486,52 +8504,64 @@ class DockerService:
         return CustomerContainerRemoval(False, await self._list_all_containers(ssh_client))
 
     async def _listing_once_gone(
-        self, ssh_client: asyncssh.SSHClientConnection, targets: list[str], deadline: float
-    ) -> ContainerListing | None:
+        self, ssh_client: asyncssh.SSHClientConnection, targets: list[str], deadline: float, *, or_gpus_free: bool = False
+    ) -> ContainerListing | Literal["GPUS_FREE"] | None:
         """The host listing once none of ``targets`` is on it, `docker rm -fv` of them sent again with each
         listing every few seconds until ``deadline``; None if they are still listed (or the host cannot be
-        listed) by then."""
+        listed) by then. ``or_gpus_free``: ``_GPUS_FREE`` as soon as the host's GPUs are empty."""
         loop = asyncio.get_running_loop()
+        command = (
+            _remove_and_list_unless_gpus_free_command(targets)
+            if or_gpus_free
+            else _remove_and_list_containers_command(targets, [])
+        )
         while (remaining := deadline - loop.time()) > 0:
             await asyncio.sleep(min(_STUCK_FILLER_RELIST_SECONDS, remaining))
             try:
                 # asyncssh's timeout= bounds only the command, not its channel open
                 async with asyncio.timeout_at(deadline):
-                    result = await ssh_client.run(
-                        _remove_and_list_containers_command(targets, []),
-                        check=False,
-                        timeout=max(deadline - loop.time(), 0.001),
-                    )
+                    result = await ssh_client.run(command, check=False, timeout=max(deadline - loop.time(), 0.001))
             except TimeoutError:
                 return None
             except Exception:
                 continue
+            if or_gpus_free and (result.stdout or "").strip() == _GPUS_FREE:
+                return _GPUS_FREE
             listing = _parse_remove_and_list_containers(result.stdout or "").listing_after_rm
             if listing is not None and not set(targets) & (set(listing[0]) | set(listing[1].values())):
                 return listing
         return None
 
     async def _wait_for_exiting_fillers_gone(
-        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, more_seconds: float | None = None
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        default_extra: dict,
+        more_seconds: float | None = None,
+        *,
+        or_gpus_free: bool = False,
     ) -> bool:
         """DAH-8174: the fillers this create killed and let exit (DAH-5012/5019) hold the GPU until dockerd
         finishes them, so the rental-start power read races them; wait for them to leave the listing, within the
         cleanup deadline the kill already had, or ``more_seconds`` from now. Past it the create goes on as before.
+        ``or_gpus_free`` ends the wait at empty GPUs (DAH-9293): Dolphin can take a minute more to free 1 TB of RAM.
         True if it waited and they are gone."""
         exiting = _exiting_fillers_of_create.get()
         if not exiting:
             return False
         deadline = max(exiting.values()) if more_seconds is None else asyncio.get_running_loop().time() + more_seconds
-        listing = await self._listing_once_gone(ssh_client, list(exiting), deadline)
+        listing = await self._listing_once_gone(ssh_client, list(exiting), deadline, or_gpus_free=or_gpus_free)
+        gone = listing not in (None, _GPUS_FREE)
         logger.info(
             _m(
                 "Waited for the killed fillers to exit before the rental-start power read",
-                extra=get_extra_info({**default_extra, "container_names": list(exiting), "gone": listing is not None}),
+                extra=get_extra_info({
+                    **default_extra, "container_names": list(exiting), "gone": gone, "gpus_free": listing == _GPUS_FREE,
+                }),
             )
         )
-        if listing is not None:
+        if gone:
             exiting.clear()  # the create can wait twice (DAH-6249); the second wait has nothing left to wait for
-        return listing is not None
+        return gone
 
     @staticmethod
     async def _rm_containers(
@@ -15171,7 +15201,7 @@ class DockerService:
                     # restore a filler create may have capped these GPUs (its Redis records) or the
                     # host may have lowered a limit with no record (the live floor raise).
                     if not beside_fillers:
-                        await self._wait_for_exiting_fillers_gone(ssh_client, default_extra)
+                        await self._wait_for_exiting_fillers_gone(ssh_client, default_extra, or_gpus_free=True)
                         current_step = "gpu_power_restore"  # the host's nvidia-smi, unless the state error below
                         restore_power = partial(
                             self._restore_gpu_power_for_uncapped_pod,

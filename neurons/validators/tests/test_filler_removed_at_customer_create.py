@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shlex
 import subprocess
 from unittest.mock import AsyncMock, Mock
@@ -808,6 +809,48 @@ async def test_the_rental_start_power_read_waits_for_a_killed_filler_to_exit(svc
 
     assert isinstance(result, ContainerCreated)
     assert read.listed_at_read == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_rental_start_goes_on_once_the_gpus_are_free(svc, monkeypatch):
+    # DAH-9293: the killed Dolphin gave the GPUs back and still frees 1 TB of RAM, so dockerd lists it for a minute more
+    ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=10**6, deadline_s=30)
+    host_run = ssh_client.run.side_effect
+    ssh_client.run.side_effect = lambda cmd, *args, **kwargs: (
+        _listing("GPUS_FREE\n") if "echo GPUS_FREE" in cmd else host_run(cmd, *args, **kwargs)
+    )
+
+    result = await asyncio.wait_for(_run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL)), timeout=20)
+
+    assert isinstance(result, ContainerCreated)
+    assert read.listed_at_read == [True]
+
+
+@pytest.mark.parametrize(
+    ("gpu_memory", "smi_exit", "rm_seconds", "free"),
+    [
+        ("0\n4\n", 0, 30, True),
+        ("0\n4\n", 1, 2, False),
+        ("0\n81000\n", 0, 2, False),  # one GPU still holds memory: wait for the container
+        ("[N/A]\n", 0, 2, False),
+        ("", 0, 2, False),  # nvidia-smi gives no answer
+    ],
+)
+def test_the_wait_ends_at_empty_gpus_or_at_the_removed_container(tmp_path, gpu_memory, smi_exit, rm_seconds, free):
+    (tmp_path / "docker").write_text(
+        f'#!/bin/sh\necho "$1" >> {tmp_path}/calls\n[ "$1" = ps ] && exit 0\nsleep {rm_seconds}\nexit 1\n'
+    )
+    (tmp_path / "nvidia-smi").write_text(f"#!/bin/sh\nprintf '{gpu_memory}'\nexit {smi_exit}\n")
+    for name in ("docker", "nvidia-smi"):
+        (tmp_path / name).chmod(0o755)
+    command = ds_module._remove_and_list_unless_gpus_free_command([_STUCK_ID]).replace("/usr/bin/docker", f"{tmp_path}/docker")
+
+    done = subprocess.run(
+        ["sh", "-c", command], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=15
+    )
+
+    assert done.stdout == ("GPUS_FREE\n" if free else "RM\t1\nPS\t0\n")
+    assert (tmp_path / "calls").read_text() == ("rm\n" if free else "rm\nps\n")  # dockerd gave up on the one rm
 
 
 @pytest.mark.asyncio
