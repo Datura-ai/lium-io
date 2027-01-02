@@ -348,7 +348,7 @@ class LayerSwap:
                 raise Refused("path_too_long", f"with the layer's own path a file has {PATH_MAX} bytes or more")
         # by name, which is part of the path with every driver: Docker gives no Source for a volume a plugin made
         layer["volumes"] = [volume["Name"] for volume in own_volumes(info).values()]
-        self.save(decision="PREPARED", name=names[0], token=token, a=layer, b=None, creating=False,
+        self.save(decision="PREPARED", name=names[0], token=token, a=layer, b=None, creating=False, parking=False,
                   restart=info["HostConfig"].get("RestartPolicy") or {"Name": "no"}, sysbox=under_sysbox(info))
         return {"container": container, "image": info["Image"],
                 "disk_limit": (info["HostConfig"].get("StorageOpt") or {}).get("size")}
@@ -357,6 +357,7 @@ class LayerSwap:
         """Take A off its name, to one no sweep removes, and stop it; its layer is then free and every file has its own
         owner."""
         a = self.journal["a"]
+        self.save(parking=True)
         restart_policy(a["id"], {"Name": "no"})
         rename(a["id"], aside)
         stop(a["id"])
@@ -512,7 +513,8 @@ class LayerSwap:
             raise Refused("no_container_for_files", self.journal[side]["dir"])
         for container in self._replacements():
             stop(container)  # waits for a start of it that is still under way
-        if old and running(old) and old["Name"] != "/" + self.journal["name"]:
+        # a journal without the field is from before it existed: its park may have begun
+        if old and running(old) and old["Name"] != "/" + self.journal["name"] and self.journal.get("parking", True):
             stop(a["id"])  # a park was cut off: its stop may be under way and would end the pod after the caller's start
         if side == "b" or not old or not running(inspect(a["id"])):
             wait_free(*filter(None, (a, b)))

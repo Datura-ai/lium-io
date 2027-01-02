@@ -195,6 +195,16 @@ def test_an_undo_before_the_park_leaves_the_pod_running(host):
     assert_pod(host, "aaaa")
 
 
+@pytest.mark.parametrize("name", ["pod__prev", "kept_2"])
+def test_an_undo_before_the_park_never_stops_a_pod_running_under_another_name(host, monkeypatch, name):
+    host.containers["aaaa"]["Name"] = f"/{name}"
+    swap.LayerSwap("pod-id").prepare(["pod", "pod__prev"], "kept_", "token")
+    monkeypatch.setattr(swap, "stop", lambda container: pytest.fail("the pod was stopped"))
+    assert swap.LayerSwap("pod-id").recover() == {"pod": "aaaa"}
+    assert host.containers["aaaa"]["State"]["Running"]
+    assert_pod(host, "aaaa")
+
+
 def test_a_start_that_docker_has_not_ended_is_not_undone(host):
     job = go(host, "exchange")
     host.start_error = TimeoutError()
