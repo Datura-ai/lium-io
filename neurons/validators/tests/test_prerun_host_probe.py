@@ -613,7 +613,7 @@ def _relisting_commands(ssh_client) -> list[str]:
     return [
         cmd
         for cmd in _cmds(ssh_client)
-        if "docker volume ls" in cmd
+        if cmd.startswith("/usr/bin/docker volume ls")  # the flatten wait holds one too, to find Docker's disk
         or cmd == DOCKER_MOUNTED_VOLUME_NAMES_CMD
         or cmd == port_check_containers_command("miner")
     ]

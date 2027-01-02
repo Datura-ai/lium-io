@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import asyncssh
 
-from core.docker_utils import ALPINE_HELPER_IMAGE, df_command, parse_df_available_bytes
+from core.docker_utils import ALPINE_HELPER_IMAGE, df_command, docker_root_dir_shell, parse_df_available_bytes
 
 FLATTENED_IMAGE_REPO = "lium-flattened"
 # headroom left on the Docker disk after the copy, so the pod and the node still have room to write
@@ -52,6 +52,9 @@ FLATTEN_NO_DISK_EXIT = 95
 FLATTEN_MEASURE_FAILED_EXIT = 90
 # flatten_wait: flock's wait for the node flatten lock ran out, so a copy is still running
 FLATTEN_LOCK_TIMEOUT_EXIT = 96
+
+# free bytes on Docker's disk; the root's ROOTERR line must not mix with the df output
+_DOCKER_ROOT_DF = f"{{ {docker_root_dir_shell()}}} >/dev/null; " + df_command('"$root"')
 
 FLATTEN_NO_DISK_RENTER_SENTENCE = (
     "not enough free disk on this node to prepare this image; choose another node or a smaller image"
@@ -222,7 +225,6 @@ def _flatten_command(
     change_args = " ".join(f"--change {shlex.quote(c)}" for c in changes)
     # an empty volume per VOLUME path: create would otherwise copy the image's files there (extra disk)
     mounts = " ".join(f"--mount {shlex.quote(f'type=volume,dst={v},volume-nocopy')}" for v in volumes)
-    root = "\"$(/usr/bin/docker info --format '{{.DockerRootDir}}')\""
     return (
         # one flatten per node: concurrent rentals would each pass the disk check and copy at once
         f"exec 9>>{FLATTEN_LOCK_PATH}; flock -w {t} 9 || exit 96; "
@@ -244,7 +246,7 @@ def _flatten_command(
         f'do live=$(find {FLATTEN_LEASE_DIR} -maxdepth 1 -name "${{old#*:}}.*" ! -mmin +{FLATTEN_LEASE_MINUTES}) '
         '&& [ -z "$live" ] && /usr/bin/docker rmi "$old" >/dev/null 2>&1; done; '
         "else echo 'flatten: lease dir unreadable, cleanup skipped' >&2; fi; flock -u 8; "
-        f"avail=$({df_command(root)} | awk 'NR==2{{print $4}}'); "
+        f"avail=$({_DOCKER_ROOT_DF} | awk 'NR==2{{print $4}}'); "
         'case "$avail" in ""|*[!0-9]*) echo "flatten failed: unexpected df output" >&2; exit 94;; esac; '
         f'[ "$avail" -ge {int(need_bytes)} ] || {{ echo "flatten avail=$avail" >&2; exit {FLATTEN_NO_DISK_EXIT}; }}; '
         # the ID, not the tag: a pull may move the tag after inspect and the copy would not match its name
@@ -286,7 +288,6 @@ def flatten_sized_mark_command() -> str:
 
 
 def flatten_wait_command() -> str:
-    root = "\"$(/usr/bin/docker info --format '{{.DockerRootDir}}')\""
     # under the lock a copy holds for its whole run: no copy is half-written while df measures, and a
     # flatten that has not started copying refuses once it sees the mark (nothing to print without flock)
     return (
@@ -296,7 +297,7 @@ def flatten_wait_command() -> str:
         f"flock -E {FLATTEN_LOCK_TIMEOUT_EXIT} -w {FLATTEN_TIMEOUT_SECONDS + 300} 9 || "
         f'{{ s=$?; [ "$s" -eq {FLATTEN_LOCK_TIMEOUT_EXIT} ] && exit $s; echo "flock failed: exit $s" >&2; exit 1; }}; '
         f"touch {FLATTEN_SIZED_PATH} || exit 1; "
-        f"{df_command(root)} || exit {FLATTEN_MEASURE_FAILED_EXIT}"
+        f"{_DOCKER_ROOT_DF} || exit {FLATTEN_MEASURE_FAILED_EXIT}"
     )
 
 
@@ -381,6 +382,15 @@ class ImageDiskFacts:
     size_bytes: int | None = None
 
 
+def storage_driver_command(image: str) -> str:
+    """Prints Docker's storage driver; some hosts' `docker info` prints none, so it is then read from the local `image`."""
+    return (
+        "driver=$(/usr/bin/docker info --format '{{.Driver}}'); "
+        "[ -n \"$driver\" ] || driver=$(/usr/bin/docker image inspect --format '{{.GraphDriver.Name}}' "
+        f"{shlex.quote(image)}); [ -n \"$driver\" ] && echo \"$driver\""
+    )
+
+
 async def flatten_copy_bytes(
     ssh_client: asyncssh.SSHClientConnection, image: str, facts: ImageDiskFacts | None = None
 ) -> int | None:
@@ -393,7 +403,7 @@ async def flatten_copy_bytes(
     try:
         result = await ssh_client.run(
             "/usr/bin/docker image inspect --format '{{.Size}} {{len .RootFS.Layers}} {{.Id}}' "
-            f"{shlex.quote(image)} && /usr/bin/docker info --format '{{{{.Driver}}}}'",
+            f"{shlex.quote(image)} && {{ {storage_driver_command(image)}; }}",
             check=True,
             timeout=_DOCKER_READ_TIMEOUT_SECONDS,
         )
@@ -664,9 +674,7 @@ async def flatten_image_on_host(
     (flatten_sized_mark_command, before the caller checked for other creates); any other error when it failed or the node does not
     use the classic overlay2 store.
     """
-    driver = await ssh_client.run(
-        "/usr/bin/docker info --format '{{.Driver}}'", check=True, timeout=_DOCKER_READ_TIMEOUT_SECONDS
-    )
+    driver = await ssh_client.run(storage_driver_command(image), check=True, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
     # the containerd store reports its snapshotter (e.g. overlayfs) and keeps images outside DockerRootDir
     if str(driver.stdout).strip() != "overlay2":
         # only the overlayfs snapshotter's directory is checked; any other snapshotter writes where nothing measures

@@ -79,7 +79,7 @@ def _ssh(
             return Mock(exit_status=same_disk_rc, stdout="version = 3\n")
         if command.startswith("root=$(/usr/bin/docker info --format '{{.DockerRootDir}}')"):
             return Mock(exit_status=0, stdout="")
-        if command.startswith("/usr/bin/docker info --format '{{.Driver}}'"):
+        if command.startswith("driver=$(/usr/bin/docker info --format '{{.Driver}}')"):
             return Mock(exit_status=0, stdout=f"{driver}\n")
         if command.startswith("/usr/bin/docker image inspect --format"):
             return Mock(exit_status=0, stdout=json.dumps({"Id": _IMAGE_ID, "Size": size, "Config": _CONFIG}))
@@ -488,7 +488,7 @@ def _flatten_script(
         "#!/bin/sh\n"
         f'echo "$*" >> {log}\n'
         'case "$1" in\n'
-        "  info) echo /var/lib/docker ;;\n"
+        "  info) echo DOCKERROOT=/var/lib/docker ;;\n"
         f"  run) printf 'Filesystem 1-blocks Used Available Capacity Mounted\\n/dev/x 1 1 {avail} 1%% /hostfs\\n' ;;\n"
         f'  image) if [ "$2" = ls ]; then cat {tmp_path}/copies 2>/dev/null; else [ -e {tmp_path}/tagged ]; fi ;;\n'
         "  create) echo cid1 ;;\n"
@@ -720,7 +720,7 @@ async def test_a_replacement_sizes_on_disk_measured_under_the_flatten_lock(tmp_p
     fake.write_text(
         "#!/bin/sh\n"
         'case "$1" in\n'
-        "  info) echo /var/lib/docker ;;\n"
+        "  info) echo DOCKERROOT=/var/lib/docker ;;\n"
         f"  run) printf 'Filesystem 1-blocks Used Available Capacity Mounted\\n/dev/x 1 1 %s 1%% /hostfs\\n' "
         f"$(( (120 - $(cat {used})) * {gib} )) ;;\n"
         "esac\n"
@@ -747,6 +747,33 @@ async def test_a_replacement_sizes_on_disk_measured_under_the_flatten_lock(tmp_p
     assert (tmp_path / "sized").exists()
     if copy == "running":
         running.wait()
+
+
+@pytest.mark.asyncio
+async def test_a_host_whose_docker_info_prints_nothing_still_gives_the_driver_and_the_free_disk(tmp_path, monkeypatch):
+    fake = tmp_path / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$1 $2" in\n'
+        '  "image inspect") echo overlay2 ;;\n'
+        '  "volume ls") echo renter_cache ;;\n'
+        '  "volume inspect") echo /data/docker/volumes/renter_cache/_data ;;\n'
+        "  run*) case \"$*\" in *' /data/docker:/hostfs:ro '*) ;; *) exit 1 ;; esac\n"
+        "    printf 'Filesystem 1-blocks Used Available Capacity Mounted\\n/dev/x 9 2 7 1%% /hostfs\\n' ;;\n"
+        "esac\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(image_flatten, "FLATTEN_LOCK_PATH", str(tmp_path / "lock"))
+    monkeypatch.setattr(image_flatten, "FLATTEN_SIZED_PATH", str(tmp_path / "sized"))
+
+    async def run(command, check=False, timeout=None):
+        done = subprocess.run(
+            ["sh", "-c", command.replace("/usr/bin/docker", str(fake))], capture_output=True, text=True
+        )
+        return Mock(exit_status=done.returncode, stdout=done.stdout)
+
+    assert (await run(image_flatten.storage_driver_command("sglang"))).stdout == "overlay2\n"
+    assert await image_flatten.wait_for_node_flatten(Mock(run=run)) == 7
 
 
 def test_no_flatten_lock_or_mark_lives_on_tmp():
