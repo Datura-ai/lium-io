@@ -23,8 +23,9 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache, partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, NamedTuple, TypeVar
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import asyncssh
@@ -308,6 +309,7 @@ from services.rental_docker_sdk import (
     RentalPodNetworkMoveFailed,
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
+    UncoveredImageVolumes,
     VolumeFileMount,
     VolumeMount,
     build_authorized_keys_exec_spec,
@@ -4003,6 +4005,13 @@ def _refuse_filler_during_customer_create(payload: ContainerCreateRequest) -> No
         )
 
 
+def _refuse_create(payload: ContainerCreateRequest) -> None:
+    """In the Docker thread, right before `containers/create`: after a delete, Docker would make the pod's removed
+    workspace volume anew, empty."""
+    _refuse_filler_during_customer_create(payload)
+    _refuse_start_after_delete(payload)
+
+
 def _refuse_filler_beside_unlisted_pod(payload: ContainerCreateRequest, container_names: Iterable[str]) -> None:
     """Stop a filler create on a host with a `pod_*` its active_container_names do not name.
 
@@ -4320,6 +4329,14 @@ def _is_stale_vloopback_mountpoint_error(error_text: str) -> bool:
     # Takes raw text so it serves both sources: a create-time exception, and the State.Error of a
     # container the host already tried to auto-restart.
     return all(phrase in error_text for phrase in _VLOOPBACK_MOUNT_ERROR_PHRASES)
+
+
+def _is_repairable_mount_error(error_text: str) -> bool:
+    """What _repair_stale_mountpoint_of_container_volume repairs: a stale mountpoint, or the deleted folder of an image's
+    VOLUME path."""
+    return _is_stale_vloopback_mountpoint_error(error_text) or (
+        f"/{_IMAGE_VOLUMES_DIR}" in error_text and "no such file or directory" in error_text
+    )
 
 
 # a half-started pod's stop, retried until Docker reports it stopped
@@ -5409,6 +5426,48 @@ def pod_seccomp_profile() -> str:
 
 
 _DIND_STOP_ATTEMPTS = 3
+_IMAGE_VOLUMES_DIR = ".lium-image-volumes"  # in the pod's workspace volume
+# beside a folder that waits for the image's files; quote() writes an "@" of a path as %40, so no folder has this name.
+# One character: a path inside this one has a folder name at least 4 longer, so the mark is within the 255 of a name too
+_AWAITS_IMAGE_FILES = "@"
+
+
+def _image_volume_folders_script(folders: dict[str, str], *, for_start: bool = False) -> str:
+    """Makes the folder of each VOLUME path (``{path: folder}``) in the workspace volume and prints the empty ones.
+
+    A path inside another one (/data/sub in /data) is mounted on a directory Docker makes in the outer folder. A renter
+    who empties the workspace cannot remove that one, and Docker copies the image's files only into an empty folder.
+    So an outer folder that holds nothing else is emptied first, but only when the innermost paths' own folders are gone
+    too: a renter who emptied just the outer path left those. The folder itself stays, a failed edit's previous container
+    still mounts it.
+    The outer folder is marked, too, until a create has given it the image's files: the inner folders are made here, and
+    a failed create's previous container makes its directories in it again. Marks are printed as well.
+    ``for_start``: for a stopped container's own start, at which Docker copies nothing. It only marks."""
+    lines = [f"mkdir -p {_IMAGE_VOLUMES_DIR}"]
+    for outer, folder in folders.items():
+        mountpoints, innermost = set(), []
+        for inner in folders:
+            if inner.startswith(f"{outer}/"):
+                path = PurePosixPath(inner[len(outer) + 1 :])
+                mountpoints |= {f"{folder}/{part}" for part in (path, *path.parents[:-1])}
+                if not any(other.startswith(f"{inner}/") for other in folders):
+                    innermost.append(shlex.quote(folders[inner]))
+        if mountpoints:
+            deepest_first = [shlex.quote(path) for path in sorted(mountpoints, reverse=True)]
+            mark = shlex.quote(folder + _AWAITS_IMAGE_FILES)
+            rmdir = "" if for_start else f"; rmdir {' '.join(deepest_first)}"
+            lines.append(
+                f"{{ [ ! -e {mark} ] && {{ [ -e {' ] || [ -e '.join(innermost)} ]; }}; }} || "
+                f"find {shlex.quote(folder)} -mindepth 1 2>/dev/null | grep -qvxF -e {' -e '.join(deepest_first)} "
+                f"|| {{ touch {mark}{rmdir}; }} 2>/dev/null"
+            )
+    names = " ".join(shlex.quote(folder) for folder in folders.values())
+    lines += [
+        f"mkdir -p {names} || exit 1",
+        f'for folder in {names}; do [ -n "$(ls -A "$folder")" ] || echo "$folder"; '
+        f'[ ! -e "$folder{_AWAITS_IMAGE_FILES}" ] || echo "$folder{_AWAITS_IMAGE_FILES}"; done',
+    ]
+    return "\n".join(lines)
 
 
 class DockerService:
@@ -5871,21 +5930,29 @@ class DockerService:
         """
         async def clear_failed_container(exc: Exception, warning_event: str) -> None:
             """The failed run's container still holds the pod's name (and a kept layer the pod's files)."""
+            nonlocal left_behind
             if run_spec.keep_layer is not None:
                 await run_spec.keep_layer.park_again()
                 return
-            await self._remove_failed_rental_container_for_retry(
+            created_id = created_container_id(exc)
+            removed = await self._remove_failed_rental_container_for_retry(
                 docker_client=docker_client,
-                container_name=created_container_id(exc) or container_name,
+                container_name=created_id or container_name,
                 default_extra=default_extra,
                 warning_event=warning_event,
             )
+            left_behind = None if removed else created_id
 
+        # the ID of this run's own failed container Docker would not remove yet: it still holds the pod's name
+        left_behind: str | None = None
         attempt = 0
         vloopback_mount_repair_attempted = False
         image_flattened = False
         remaps = 0
         own_leftover_removed = False
+        image_volumes_mounted = False
+        empty_folders: list[str] = []  # of the image's VOLUME paths: Docker fills them at the create
+        marks: list[str] = []  # of those folders, until the container is created
         if run_spec.network:
             run_spec.network_id = await self._guard_pod_network_before_start(
                 docker_client=docker_client,
@@ -5907,6 +5974,8 @@ class DockerService:
                     attempt=attempt + 1,
                     **rental_run_spec_log_fields(run_spec),
                 )
+                if marks:
+                    await self._remove_image_volume_marks(ssh_client, local_volume, marks, default_extra)
                 return container_id if isinstance(container_id, str) else None
             except ContainerCreateRefused:
                 raise
@@ -5914,6 +5983,29 @@ class DockerService:
                 # another create's labelled container under the pod's name: kept, resumed or not
                 raise _SameNameContainerKept(str(exc)) from exc
             except Exception as exc:
+                if marks and created_container_id(exc) is not None:  # created, so filled; only its start failed
+                    await self._remove_image_volume_marks(ssh_client, local_volume, marks, default_extra)
+                    marks = []
+                if (
+                    empty_folders
+                    and created_container_id(exc) is None
+                    and "no space left on device" in str(exc).lower()
+                    and (pod_id is None or inflight_creates.is_only_create(pod_id))
+                ):
+                    # Docker copies an image's files only into an empty folder: half a copy would stay half for good
+                    await self._empty_image_volume_folders(ssh_client, local_volume, empty_folders, default_extra)
+                if isinstance(exc, UncoveredImageVolumes) and local_volume and not image_volumes_mounted:
+                    await clear_failed_container(exc, "IMAGE_VOLUME_RETRY_RM_FAILED")
+                    if before_flatten_retry is not None:
+                        # a delete that landed meanwhile has removed the volume: the helper would make it anew
+                        await before_flatten_retry()
+                    mounts, empty_folders, marks = await self._image_volume_mounts(
+                        ssh_client, local_volume, exc.targets, default_extra
+                    )
+                    image_volumes_mounted = True
+                    run_spec = dataclasses.replace(run_spec, volumes=(*run_spec.volumes, *mounts))
+                    attempt += 1
+                    continue
                 # A re-sent create for this pod meets its earlier attempt's container under the
                 # pod's own (unique) name: 409 "The container name "/pod_<id>" is already in use".
                 # Only that exact name is removed, once, and only while no other create for this pod is
@@ -5935,10 +6027,14 @@ class DockerService:
                     )
                 ):
                     resumed = resumed_create.get()
-                    if not resumed and not (
-                        await self._leftover_container_never_started(docker_client, container_name)
-                        # another create may have registered (and started the pod) during the status read
-                        and inflight_creates.is_only_create(pod_id)
+                    if (
+                        left_behind is None
+                        and not resumed
+                        and not (
+                            await self._leftover_container_never_started(docker_client, container_name)
+                            # another create may have registered (and started the pod) during the status read
+                            and inflight_creates.is_only_create(pod_id)
+                        )
                     ):
                         raise _SameNameContainerKept(str(exc)) from exc
                     own_leftover_removed = True
@@ -5947,11 +6043,15 @@ class DockerService:
                     # meanwhile; a resumed create's leftover may be running, so that one is forced
                     if not await self._remove_failed_rental_container_for_retry(
                         docker_client=docker_client,
-                        container_name=container_name,
+                        container_name=left_behind or container_name,
                         default_extra=default_extra,
                         warning_event="OWN_LEFTOVER_CONTAINER_RM_FAILED",
-                        force=resumed,
+                        force=resumed or left_behind is not None,
                     ):
+                        if left_behind is not None:
+                            # the create's cleanup and an edit's undo remove it by its ID
+                            exc.container_id = left_behind
+                            raise
                         raise _SameNameContainerKept(str(exc)) from exc
                     continue
                 if _should_repair_stale_mountpoint(
@@ -6107,6 +6207,83 @@ class DockerService:
                 )
                 await self.stream_log(error_text, "error", log_tag)
                 raise
+
+    async def _image_volume_mounts(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, targets: list[str], default_extra: dict
+    ) -> tuple[list[VolumeMount], list[str], list[str]]:
+        """The image's own VOLUME paths as folders of the pod's workspace volume, made here: they share its size.
+        Docker copies the image's files into a folder that is still empty, as it does for a new volume. Returned with
+        the folders that are empty and the marks to take away once the container is created."""
+        mounts = [
+            VolumeMount(source=local_volume, target=target, subpath=f"{_IMAGE_VOLUMES_DIR}/{quote(target, safe='')}")
+            for target in targets
+        ]
+        script = _image_volume_folders_script({mount.target: mount.subpath for mount in mounts})
+        volume = shlex.quote(local_volume)
+        command = (
+            f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "  # a run would make a deleted one anew
+            f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
+            f"sh -c {shlex.quote(script)}"
+        )
+        made = await ssh_client.run(command, check=False)
+        # an edit's first mount of the volume since the old container stopped: repaired once, as the pod's own start is
+        if (
+            made.exit_status
+            and _is_stale_vloopback_mountpoint_error(made.stderr or "")
+            and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra)
+        ):
+            made = await ssh_client.run(command, check=False)
+        if made.exit_status:
+            logger.warning(
+                _m("Image volume folders not made", extra=get_extra_info({**default_extra, "error": made.stderr}))
+            )
+            raise RentalDockerOperationError("could not make the image's VOLUME folders in the pod's workspace volume")
+        answer = str(made.stdout or "").splitlines()
+        folders = [mount.subpath for mount in mounts]
+        return (
+            mounts,
+            [folder for folder in folders if folder in answer],
+            [folder + _AWAITS_IMAGE_FILES for folder in folders if folder + _AWAITS_IMAGE_FILES in answer],
+        )
+
+    async def _remove_image_volume_marks(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, marks: list[str], default_extra: dict
+    ) -> None:
+        """A mark that stays gives a folder the renter empties later the image's files once more, so it fails no create."""
+        volume = shlex.quote(local_volume)
+        try:
+            removed = await ssh_client.run(
+                f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+                f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
+                f"rm -f {' '.join(shlex.quote(mark) for mark in marks)}",
+                check=False,
+            )
+            error = removed.stderr if removed.exit_status else None
+        except (OSError, asyncssh.Error) as exc:
+            error = str(exc)
+        if error is not None:
+            logger.warning(_m("Image volume marks not removed", extra=get_extra_info({**default_extra, "error": error})))
+
+    async def _empty_image_volume_folders(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, folders: list[str], default_extra: dict
+    ) -> None:
+        """Takes a cut-off copy out of folders that were empty before the create; the folders stay, marked for the next
+        create: the previous container's start makes directories in them again. Nothing is taken
+        when a container runs on the volume: another create for the pod has started it, and the files can be the renter's."""
+        volume = shlex.quote(local_volume)
+        names = " ".join(shlex.quote(folder) for folder in folders)
+        marks = " ".join(shlex.quote(folder + _AWAITS_IMAGE_FILES) for folder in folders)
+        emptied = await ssh_client.run(
+            f"timeout 60 /usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+            f"running=$(timeout 60 /usr/bin/docker ps -q --filter volume={volume}) && [ -z \"$running\" ] || exit 4; "
+            f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v -w /v {ALPINE_HELPER_IMAGE} "
+            f"sh -c {shlex.quote(f'find {names} -mindepth 1 -delete && touch {marks}')}",
+            check=False,
+        )
+        if emptied.exit_status:
+            logger.warning(
+                _m("Image volume folders not emptied", extra=get_extra_info({**default_extra, "error": emptied.stderr}))
+            )
 
     async def _flatten_rental_image(
         self,
@@ -6558,7 +6735,7 @@ class DockerService:
             entrypoint=START_COMMAND_WRAPPER_ENTRYPOINT if start_argv else custom_options.entrypoint,
             network=rental_network_for(container_name),
             labels={LIUM_POD_ID_LABEL: payload.pod_id, LIUM_CREATE_COMMAND_LABEL: payload.command_id},
-            before_create=lambda: _refuse_filler_during_customer_create(payload),
+            before_create=lambda: _refuse_create(payload),
             # a customer pod created since the cleanup's listing is seen here, before the filler starts
             before_start=(
                 (lambda names: _refuse_filler_beside_unlisted_pod(payload, names))
@@ -15606,6 +15783,8 @@ class DockerService:
                         raise Exception("Run docker run command but container is not running")
                 except Exception as docker_run_error:
                     edit_swap.name_held_by_other = isinstance(docker_run_error, _SameNameContainerKept)
+                    if not edit_swap.keeps_layer:
+                        edit_swap.replacement_id = container_id or created_container_id(docker_run_error)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
                         default_extra=default_extra,
@@ -16889,7 +17068,7 @@ class DockerService:
                     try:
                         await _start()
                     except Exception as exc:
-                        if not _is_stale_vloopback_mountpoint_error(str(exc)) and not is_missing_gpu_link_error(str(exc)):
+                        if not _is_repairable_mount_error(str(exc)) and not is_missing_gpu_link_error(str(exc)):
                             raise
                         start_error = exc
                     async with node_ssh_connect(
@@ -17494,7 +17673,8 @@ class DockerService:
                         # container's own start fails on "file exists" and the customer's pod stays down
                         # (pod 6577912c, 22 Oct). Same repair as the create retry: rmdir only an empty,
                         # unmounted mountpoint, then start once more.
-                        if not _is_stale_vloopback_mountpoint_error(str(exc)):
+                        # A workspace the renter emptied lacks the folders of the image's VOLUME paths: made again.
+                        if not _is_repairable_mount_error(str(exc)):
                             raise
                         if not await self._repair_stale_mountpoint_of_container_volume(
                             ssh_client, container_id, default_extra
@@ -17635,7 +17815,7 @@ class DockerService:
             orphaned_task_id
             or stale_cgroup
             or missing_gpu_link
-            or _is_stale_vloopback_mountpoint_error(container_error)
+            or _is_repairable_mount_error(container_error)
         ):
             return False
         # one recovery per pod at a time: a second check cycle acting on the same stale verdict
@@ -18067,7 +18247,7 @@ class DockerService:
         stopped = await self._stop_half_recovered_container(ssh_client, container_id)
         if not stopped or (
             start_error
-            and (_is_stale_vloopback_mountpoint_error(start_error) or _is_stale_container_cgroup_error(start_error))
+            and (_is_repairable_mount_error(start_error) or _is_stale_container_cgroup_error(start_error))
         ):
             return False
         return await self._park_by_id(ssh_client, container_id, parked)
@@ -18393,7 +18573,38 @@ class DockerService:
                 {**log_extra, "local_volume": candidate_volume},
             )
         ]
+        repaired += await self._make_image_volume_folders_of_container(ssh_client, container_name)
         return repaired[0] if repaired else None
+
+    async def _make_image_volume_folders_of_container(
+        self, ssh_client: asyncssh.SSHClientConnection, container_name: str
+    ) -> list[str]:
+        """Makes the folders a stopped container mounts for its image's VOLUME paths: Docker refuses its start without
+        them. The volumes they were made in."""
+        inspected = await ssh_client.run(
+            f"/usr/bin/docker inspect {shlex.quote(container_name)} --format '{{{{json .HostConfig.Mounts}}}}'",
+            timeout=_VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC,
+        )
+        try:
+            mounts = json.loads(inspected.stdout or "null") or ()
+        except ValueError:  # Docker's answer was cut off or is an error
+            return []
+        folders: dict[str, dict[str, str]] = {}
+        for mount in mounts:
+            subpath = (mount.get("VolumeOptions") or {}).get("Subpath") or ""
+            if subpath.startswith(f"{_IMAGE_VOLUMES_DIR}/"):
+                folders.setdefault(mount["Source"], {})[mount["Target"]] = subpath
+        made = []
+        for volume, subpaths in folders.items():
+            result = await ssh_client.run(
+                f"timeout 60 /usr/bin/docker volume inspect {shlex.quote(volume)} >/dev/null || exit 3; "
+                f"timeout 60 /usr/bin/docker run --rm --network none -v {shlex.quote(volume)}:/v -w /v "
+                f"{ALPINE_HELPER_IMAGE} sh -c {shlex.quote(_image_volume_folders_script(subpaths, for_start=True))}",
+                check=False,
+            )
+            if not result.exit_status:
+                made.append(volume)
+        return made
 
     async def _log_failed_bootstrap(
         self,
@@ -19332,7 +19543,11 @@ class DockerService:
                 # retried before the step gives it up; every volume failure stays best-effort. A
                 # re-ask after DeletionInProgress finds the container absent, not confirmed by
                 # inspect: the pod's marker keeps its volume cleanup on the retried path (review).
-                retry_volume_in_use = removal.confirmed_by_inspect
+                # So is one a cancelled create still in its run step mounts in its helper: that create, an edit, never
+                # removes the pod's volume itself.
+                retry_volume_in_use = removal.confirmed_by_inspect or inflight_creates.is_cancelled(
+                    payload.pod_id, executor_key(payload)
+                )
                 if pending_deletions.is_pending(payload.pod_id):
                     retry_volume_in_use = True
                     log.info(

@@ -405,6 +405,26 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_failed_edits_undo_removes_the_failed_runs_container_by_its_id(svc, monkeypatch):
+    # Docker refused to remove it twice, so it can still hold the pod's name
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    in_use = RuntimeError("the container name is already in use")
+    in_use.container_id = "failed-id"
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=in_use))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert ssh.commands[-2:] == [
+        "/usr/bin/docker rm -fv failed-id",
+        f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
     # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
     # has no replacement id, and must not remove that container by the pod's name
@@ -2146,6 +2166,9 @@ _STALE_MOUNT_START_ERROR = (
     "Docker SDK start failed: 500 Server Error: error while mounting volume '': VolumeDriver.Mount: 01M5: "
     "cannot create mount point dir '/mnt/volume_x': mkdir /mnt/volume_x: file exists"
 )
+_MISSING_FOLDER_START_ERROR = (
+    "Docker SDK start failed: 500 Server Error: lstat /mnt/volume_x/.lium-image-volumes: no such file or directory"
+)
 
 
 @pytest.mark.asyncio
@@ -2153,6 +2176,7 @@ _STALE_MOUNT_START_ERROR = (
     "start_error, repaired, starts, raises",
     [
         (_STALE_MOUNT_START_ERROR, "volume_x", 2, False),  # the 22 Oct undo: repair, start again, pod up
+        (_MISSING_FOLDER_START_ERROR, "volume_x", 2, False),
         (_STALE_MOUNT_START_ERROR, None, 1, True),  # nothing safe to repair: the start's own error stands
         ("Docker SDK start failed: 500 no such device", None, 1, True),  # another error is never repaired
     ],
@@ -2188,7 +2212,7 @@ async def test_the_undo_repairs_a_stale_vloopback_mountpoint_left_by_park_and_st
         await bring_up()
         svc._restore_mount_and_sshd_after_start.assert_awaited_once()
     assert docker_client.start.await_count == starts
-    if "file exists" in start_error:
+    if start_error in (_STALE_MOUNT_START_ERROR, _MISSING_FOLDER_START_ERROR):
         svc._repair_stale_mountpoint_of_container_volume.assert_awaited_once_with(ssh, "cid", {})
     else:
         svc._repair_stale_mountpoint_of_container_volume.assert_not_awaited()

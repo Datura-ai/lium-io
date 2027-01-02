@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import shlex
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -44,6 +45,8 @@ from services.rental_docker_sdk import (
     ContainerStateSnapshot,
     RentalDockerOperationError,
     RentalDockerTransportError,
+    UncoveredImageVolumes,
+    VolumeMount,
     build_gpu_docker_config,
 )
 from services.static_sshd import ENVIRONMENT_SCRIPT
@@ -1468,6 +1471,270 @@ async def test_create_container_streams_sdk_run_error_details(
     assert "Creating docker container" in streamed_messages
     assert any("VolumeDriver.Mount" in message for message in streamed_messages)
     assert any("fstype should be s3fs" in message for message in streamed_messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_uncovered", [False, True])
+async def test_create_container_puts_the_images_own_volumes_into_the_pods_volume(
+    docker_service, executor_info, keypair, monkeypatch, still_uncovered
+):
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    client = docker_service.rental_docker_client_factory.client
+    run_container = client.run_container
+
+    async def refuse_uncovered_volumes(spec):
+        await run_container(spec)
+        if still_uncovered or len(client.run_specs) == 1:
+            raise UncoveredImageVolumes(["/a b", "/a b/c"])
+
+    monkeypatch.setattr(client, "run_container", refuse_uncovered_volumes)
+    payload = _base_create_payload()
+
+    result = await docker_service.create_container(
+        payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+    )
+
+    first, second = client.run_specs  # a second refusal ends the create
+    workspace = first.volumes[0].source
+    assert second.volumes == (
+        *first.volumes,
+        VolumeMount(workspace, "/a b", subpath=".lium-image-volumes/%2Fa%20b"),
+        VolumeMount(workspace, "/a b/c", subpath=".lium-image-volumes/%2Fa%20b%2Fc"),
+    )
+    (made,) = [command for command in ssh_client.commands if ".lium-image-volumes" in command]
+    assert f"-v {workspace}:/v " in made
+    assert "mkdir -p .lium-image-volumes/%2Fa%20b .lium-image-volumes/%2Fa%20b%2Fc" in made
+    assert client.removed_containers[0]["remove_volumes"] is True
+    assert isinstance(result, FailedContainerRequest) is still_uncovered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, container_id, other_create, emptied",
+    [
+        ("failed to populate volume: write /big/f4: no space left on device", None, False, True),
+        ("no space left on device", None, True, False),  # the files can be the other create's
+        ("no space left on device", "created-id", False, False),
+        ("server error", None, False, False),
+    ],
+)
+async def test_a_copy_cut_off_by_a_full_workspace_is_taken_out_of_the_folders_that_were_empty(
+    docker_service, executor_info, keypair, monkeypatch, error, container_id, other_create, emptied
+):
+    class Helper(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            result = await super().run(command, *args, **kwargs)
+            if "mkdir -p .lium-image-volumes" in command:
+                return SimpleNamespace(exit_status=0, stdout=".lium-image-volumes/%2Fbig\n", stderr="")
+            return result
+
+    ssh_client = Helper()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    failed = RentalDockerOperationError(error)
+    if container_id:
+        failed.container_id = container_id
+    docker_service.rental_docker_client_factory.client.run_container = AsyncMock(
+        side_effect=[UncoveredImageVolumes(["/big", "/kept"]), failed]
+    )
+
+    monkeypatch.setattr(docker_service_module.inflight_creates, "is_only_create", lambda *_: not other_create)
+
+    result = await docker_service.create_container(
+        payload=_base_create_payload(), executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    commands = [command for command in ssh_client.commands if "-mindepth 1 -delete" in command]
+    assert len(commands) == emptied
+    assert all(" ps -q --filter volume=" in command.split(" run --rm ")[0] for command in commands)
+    emptying = "'find .lium-image-volumes/%2Fbig -mindepth 1 -delete && touch .lium-image-volumes/%2Fbig@'"
+    assert all(command.endswith(emptying) for command in commands)
+
+
+@pytest.mark.parametrize(
+    "files, printed, left",
+    [
+        # what an emptied workspace keeps: the directories a nested path is mounted on. Our folders stay (a parked pod's)
+        (["%2Fd/a/b/"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"]),
+        # an empty directory of the renter's own is theirs
+        (["%2Fd/a/b/", "%2Fd/logs/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd/logs", "%2Fd%2Fa%2Fb"]),
+        (
+            ["%2Fd/a/b/", "mine-empty/"],
+            ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"],
+            ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb", "mine-empty"],
+        ),
+        ([], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"]),
+        # only this image's marks are named: another one can be a file of the renter's, or another image's
+        (["%2Fd@", "%2Fe@"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd@", "%2Fd%2Fa%2Fb", "%2Fe@"]),
+        # only the outer path was emptied: the nested path still has its own folder, so /d stays as the renter left it
+        (["%2Fd/a/b/", "%2Fd%2Fa%2Fb/"], ["%2Fd%2Fa%2Fb"], ["%2Fd", "%2Fd/a", "%2Fd/a/b", "%2Fd%2Fa%2Fb"]),
+    ],
+)
+def test_the_volume_folders_script_empties_only_what_docker_left(tmp_path, files, printed, left):
+    ours = tmp_path / ".lium-image-volumes"
+    for name in files:
+        path = ours / name
+        (path if name.endswith("/") else path.parent).mkdir(parents=True, exist_ok=True)
+        if not name.endswith("/"):
+            path.write_text("mine")
+    folders = {path: f".lium-image-volumes/{path.replace('/', '%2F')}" for path in ("/d", "/d/a/b")}
+
+    done = subprocess.run(
+        ["sh", "-c", docker_service_module._image_volume_folders_script(folders)],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    )
+
+    assert [line.removeprefix(".lium-image-volumes/") for line in done.stdout.splitlines()] == printed
+    assert sorted(str(path.relative_to(ours)) for path in ours.rglob("*")) == sorted(left)
+
+
+@pytest.mark.parametrize(
+    "path, whole_workspace, refilled",
+    [("/d", True, True), ("/d", False, False), ("/" + "d" * 246, True, True)],  # the last: folder names of 249 and 255
+)
+def test_an_emptied_workspace_gets_the_image_files_after_the_container_was_started_again(
+    tmp_path, path, whole_workspace, refilled
+):
+    folders = {name: f".lium-image-volumes/{name.replace('/', '%2F')}" for name in (path, f"{path}/sub")}
+    outer, inner = (tmp_path / folder for folder in folders.values())
+
+    def run(**kwargs):
+        script = docker_service_module._image_volume_folders_script(folders, **kwargs)
+        done = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
+        return folders[path] in done.stdout.splitlines()
+
+    (outer / "sub").mkdir(parents=True)  # what is left: the directory Docker mounts the nested path on
+    if not whole_workspace:
+        inner.mkdir()
+    for _ in range(2):  # a second stop and start changes nothing
+        run(for_start=True)
+        assert (outer / "sub").is_dir() and inner.is_dir()
+
+    for _ in range(2):  # Docker copies the image's files into an empty folder; a create that fails before keeps the mark
+        assert run() is refilled
+        (outer / "sub").mkdir(exist_ok=True)  # the previous container's start
+    outer.with_name(outer.name + "@").unlink(missing_ok=True)  # the create has filled the folder
+    assert run() is False  # the renter emptied only the outer path afterwards: it stays as left
+    assert sorted(folder.name for folder in outer.parent.iterdir()) == [outer.name, inner.name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, container_id, removed", [(None, None, True), ("server error", None, False), ("start failed", "created-id", True)]
+)
+async def test_a_mark_goes_only_once_the_container_is_created(
+    docker_service, executor_info, keypair, monkeypatch, error, container_id, removed
+):
+    class Helper(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            result = await super().run(command, *args, **kwargs)
+            if "mkdir -p .lium-image-volumes" in command:
+                return SimpleNamespace(exit_status=0, stdout=".lium-image-volumes/%2Fd@\n", stderr="")
+            return result
+
+    ssh_client = Helper()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    failed = RentalDockerOperationError(error)
+    if container_id:
+        failed.container_id = container_id
+    docker_service.rental_docker_client_factory.client.run_container = AsyncMock(
+        side_effect=[UncoveredImageVolumes(["/d", "/d/sub"]), failed if error else "cid"]
+    )
+
+    result = await docker_service.create_container(
+        payload=_base_create_payload(), executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+    )
+
+    assert isinstance(result, FailedContainerRequest) is bool(error)
+    marks = [command for command in ssh_client.commands if command.endswith(" rm -f .lium-image-volumes/%2Fd@")]
+    assert len(marks) == removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_status, repaired", [(0, "volume_x"), (3, None)])
+async def test_the_folders_a_stopped_container_mounts_are_made_again(docker_service, exit_status, repaired):
+    folder = ".lium-image-volumes/%2Fa%20b"
+    mounts = [
+        {"Type": "volume", "Source": "volume_x", "Target": "/a b", "VolumeOptions": {"Subpath": folder}},
+        {"Type": "volume", "Source": "other", "Target": "/c", "VolumeOptions": {"Subpath": "theirs"}},
+        {"Type": "volume", "Target": "/var/lib/docker", "VolumeOptions": {"DriverConfig": {"Name": "vloopback"}}},
+    ]
+    commands = []
+
+    async def run(command, **kwargs):
+        commands.append(command)
+        if ".HostConfig.Mounts" in command:
+            return SimpleNamespace(exit_status=0, stdout=json.dumps(mounts), stderr="")
+        return SimpleNamespace(exit_status=exit_status if "mkdir -p" in command else 0, stdout="", stderr="")
+
+    ssh_client = SimpleNamespace(run=run)
+
+    assert await docker_service._repair_stale_mountpoint_of_container_volume(ssh_client, "cid", {}) == repaired
+    (made,) = [command for command in commands if "mkdir -p" in command]
+    assert "-v volume_x:/v " in made and f"mkdir -p {folder} || exit 1" in made
+
+
+@pytest.mark.asyncio
+async def test_a_delete_while_the_image_volume_folders_are_made_ends_the_create(
+    docker_service, executor_info, keypair, monkeypatch
+):
+    # a second `containers/create` would make the deleted pod's workspace volume anew
+    payload = _base_create_payload()
+    executor = docker_service_module.executor_key(payload)
+
+    class DeleteDuringTheHelper(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            if ".lium-image-volumes" in command:
+                docker_service_module.inflight_creates.cancel(payload.pod_id, executor)
+            return await super().run(command, *args, **kwargs)
+
+    _patch_create_harness(monkeypatch, docker_service, DeleteDuringTheHelper())
+    created = []
+
+    async def run_container(spec):
+        spec.before_create()  # as the SDK, right before `containers/create`
+        created.append(spec)
+        raise UncoveredImageVolumes(["/data"])
+
+    monkeypatch.setattr(docker_service.rental_docker_client_factory.client, "run_container", run_container)
+
+    with docker_service_module.inflight_creates.track(payload.pod_id, executor):
+        result = await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+        )
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "cancelled_by_delete"
+    assert len(created) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused_removals", [1, 2])
+async def test_a_first_container_docker_does_not_remove_is_removed_by_its_own_id(
+    docker_service, executor_info, keypair, monkeypatch, refused_removals
+):
+    # it still holds the pod's name, so the second run meets it: never kept as another create's container
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    client = docker_service.rental_docker_client_factory.client
+    payload = _base_create_payload()
+    uncovered = UncoveredImageVolumes(["/data"])
+    uncovered.container_id = "first-id"
+    conflict = Exception(f'409 Conflict. The container name "/pod_{payload.pod_id}" is already in use by container "x"')
+    client.run_container = AsyncMock(side_effect=[uncovered, conflict, "second-id"])
+    busy = Exception("driver failed to remove root filesystem: device or resource busy")
+    client.remove_container = AsyncMock(side_effect=[busy] * refused_removals + [None])
+
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        result = await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+        )
+
+    assert [call.kwargs["container_name"] for call in client.remove_container.await_args_list] == ["first-id"] * 2
+    failed = refused_removals == 2
+    assert isinstance(result, FailedContainerRequest) is failed
+    assert any("docker rm -fv first-id" in command for command in ssh_client.commands) is failed
+    assert any(f"docker volume rm volume_{payload.pod_id}" in command for command in ssh_client.commands) is failed
 
 
 @pytest.mark.asyncio

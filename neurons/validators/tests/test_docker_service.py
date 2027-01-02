@@ -68,10 +68,12 @@ from services.rental_docker_sdk import (
     ContainerRunSpec,
     ContainerStateSnapshot,
     DriverVolumeMount,
+    VolumeMount,
     RentalDockerOperationError,
     RentalDockerSdkClient,
     RentalPodBridgeGone,
     RentalDockerTransportNotReopened,
+    UncoveredImageVolumes,
     VolumeFileMount,
     _wrap_error_message,
     build_gpu_docker_config,
@@ -2534,6 +2536,32 @@ async def test_delete_of_an_absent_container_without_a_pending_deletion_stays_be
     assert not docker_service_module.pending_deletions.is_pending(payload.pod_id)
 
 
+@pytest.mark.asyncio
+async def test_a_delete_retries_the_volume_a_cancelled_edits_run_step_still_mounts(
+    docker_service, monkeypatch, retry_ssh_mock
+):
+    # the edit's helper mounts the pod's volume while the delete removes it; the edit itself never removes it
+    _patch_delete_container_connect(docker_service, monkeypatch, retry_ssh_mock)
+    _arm_volume_retry_timing(monkeypatch)
+    client = docker_service.rental_docker_client_factory.client
+    payload = ContainerDeleteRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        container_name="pod_edited",
+        local_volume="volume_edited",
+    )
+    client.remove_volume_errors = [_volume_in_use_error(payload.local_volume), None]
+    creates, executor = docker_service_module.inflight_creates, docker_service_module.executor_key(payload)
+
+    with creates.track(payload.pod_id, executor), creates.removes_own_container(payload.pod_id, executor):
+        result = await _delete(docker_service, payload, _delete_container_executor_info(payload.executor_id))
+
+    assert isinstance(result, ContainerDeleted)
+    assert client.removed_volumes == [{"volume_name": payload.local_volume, "force": False}] * 2
+
+
 def test_pending_deletions_expire_after_the_ttl_and_a_new_mark_restarts_it():
     """Regression (review round 4): the marker set never evicted, so a pod the backend gave up on, or
     a rental-probe pod (a fresh id per run, never re-asked), stayed in it for the life of the process.
@@ -3741,7 +3769,13 @@ _MISSING_GPU_LINK_ERROR = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error, repaired, starts", [(_STALE_START, "volume_x", 2), (_STALE_START, None, 1), (_MISSING_GPU_LINK_ERROR, None, 2)]
+    "error, repaired, starts",
+    [
+        (_STALE_START, "volume_x", 2),
+        (_STALE_START, None, 1),
+        (_MISSING_GPU_LINK_ERROR, None, 2),
+        ("lstat /mnt/volume_x/.lium-image-volumes: no such file or directory", "volume_x", 2),
+    ],
 )
 async def test_start_existing_container_repairs_what_a_reboot_left_and_starts_again(
     docker_service, monkeypatch, error, repaired, starts
@@ -7523,6 +7557,37 @@ async def test_rental_create_removes_the_failed_container_before_the_stale_mount
 
     assert container_id == "cid"
     assert events == ["run", "rm pod_test", "run"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repaired", [True, False])
+async def test_an_images_volume_folders_are_made_after_a_stale_mountpoint_is_repaired(
+    docker_service, monkeypatch, repaired
+):
+    # on an edit the folder helper mounts the kept volume before the pod does, so it meets the stale mountpoint
+    client = Mock(remove_container=AsyncMock())
+    client.run_container = AsyncMock(side_effect=[UncoveredImageVolumes(["/data"]), "cid"])
+    stale = _make_ssh_command_result(exit_status=125, stderr=_VLOOPBACK_STALE_MOUNT_ERR)
+    ssh_client = Mock(run=AsyncMock(side_effect=[stale, _make_ssh_command_result(exit_status=0)]))
+    repair = AsyncMock(return_value=repaired)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", repair)
+
+    create = docker_service._run_rental_docker_create_with_port_retry(
+        docker_client=client,
+        ssh_client=ssh_client,
+        run_spec=ContainerRunSpec(image="img", name="pod_test", volumes=(VolumeMount("volume_test", "/root"),)),
+        container_name="pod_test",
+        default_extra={},
+        local_volume="volume_test",
+    )
+    if repaired:
+        assert await create == "cid"
+    else:
+        with pytest.raises(RentalDockerOperationError, match="VOLUME folders"):
+            await create
+
+    repair.assert_awaited_once_with(ssh_client, "volume_test", {})
+    assert ssh_client.run.await_count == client.run_container.await_count == (2 if repaired else 1)
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import ipaddress
 import logging
+import posixpath
 import re
 import shlex
 import socket as socket_module
@@ -163,6 +164,15 @@ class ContainerCreateRefused(Exception):
 
 class RentalDockerOperationError(RuntimeError):
     """Raised when Docker SDK reports a rental Docker operation failure."""
+
+
+class UncoveredImageVolumes(RentalDockerOperationError):
+    """The image declares VOLUME paths (``targets``) the spec mounts nothing on: Docker made each an anonymous volume
+    with no size, outside the pod's disk limit. The container is created, never started."""
+
+    def __init__(self, targets: list[str]):
+        super().__init__("the image declares a VOLUME path outside the pod's own volumes")
+        self.targets = targets
 
 
 class RentalDockerPullStalled(RentalDockerOperationError):
@@ -424,6 +434,8 @@ class VolumeMount:
     source: str
     target: str
     read_only: bool = False
+    # an existing folder of the volume, mounted instead of its root (Docker 26 and later)
+    subpath: str | None = None
 
 
 @dataclass(slots=True)
@@ -1545,13 +1557,29 @@ class RentalDockerSdkClient:
                     # the bridge removed between the check above and the create: the same refusal, the host's
                     self._guarded_pod_network_sync(spec.network, spec.network_id)
                 raise
-        if spec.before_create is not None and adopt_existing:
-            spec.before_create()
         container_id = created.get("Id") if isinstance(created, dict) else adopted_id
         container_id = container_id if isinstance(container_id, str) and container_id else None
         # Started by ID, never a same-name successor (a restored container that took the name since the create); a
         # failure carries the ID (created_container_id), so its cleanup removes this container, never the successor.
         try:
+            if spec.before_create is not None and adopt_existing:
+                spec.before_create()
+            if spec.storage_limit_gb:
+                covered = {
+                    posixpath.normpath(mount.target)
+                    for mount in (*spec.volumes, *spec.driver_volumes, *spec.cached_model)
+                }
+                info = self._api_client.inspect_container(container_id or spec.name)
+                # a reboot's helper binds the old container's own volumes to this one, with the renter's data (DAH-9207)
+                covered |= {bind.split(":")[1] for bind in (info.get("HostConfig") or {}).get("Binds") or ()}
+                volumes = {mount["Destination"] for mount in info.get("Mounts") or () if mount.get("Type") == "volume"}
+                if uncovered := sorted(volumes - covered):
+                    from docker.utils import version_gte
+
+                    if version_gte(self._api_client.api_version, "1.45"):
+                        raise UncoveredImageVolumes(uncovered)
+                    # Docker 25 and older drops the folder and mounts the whole workspace there
+                    logger.warning("Docker is older than 26: the image of %s keeps its own volumes", spec.name)
             if spec.before_start is not None:
                 spec.before_start(
                     [
@@ -2565,7 +2593,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _mounts(spec.driver_volumes, spec.cached_model),
+        "mounts": _mounts(spec.driver_volumes, spec.cached_model, [volume for volume in spec.volumes if volume.subpath]),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2673,22 +2701,25 @@ def _port_key(port: PortBinding) -> str:
 
 
 def _container_volumes(volumes: tuple[VolumeMount, ...]) -> list[str]:
-    return [volume.target for volume in volumes]
+    return [volume.target for volume in volumes if not volume.subpath]
 
 
 def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     return [
         f"{volume.source}:{volume.target}:{'ro' if volume.read_only else 'rw'}"
         for volume in volumes
+        if not volume.subpath
     ]
 
 
-def _mounts(volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]) -> list | None:
-    if not volumes and not files:
+def _mounts(
+    volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount], folders: Sequence[VolumeMount] = ()
+) -> list | None:
+    if not folders and not volumes and not files:
         return None
     from docker.types import DriverConfig, Mount
 
-    return [
+    return [Mount(target=folder.target, source=folder.source, subpath=folder.subpath) for folder in folders] + [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
         for volume in volumes
     ] + [

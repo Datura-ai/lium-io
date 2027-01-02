@@ -172,6 +172,7 @@ def recreate(monkeypatch):
             api_version="1.45",
             create_host_config=dict,
             create_container_config=lambda **config: {"Labels": config["labels"], **config},
+            inspect_container=Mock(return_value={"Mounts": []}),
         )
         sdk = RentalDockerSdkClient(api)
         monkeypatch.setattr(sdk, "_guarded_pod_network_sync", Mock(return_value={}))
