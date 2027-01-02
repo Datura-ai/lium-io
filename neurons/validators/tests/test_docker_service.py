@@ -3208,6 +3208,33 @@ async def test_a_login_under_way_ends_with_the_wait_for_a_full_host_and_an_open_
     assert len(dials) == 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True])
+async def test_a_step_waits_for_a_full_host_once_and_the_next_step_has_the_second_wait(monkeypatch, late):
+    monkeypatch.setattr(docker_service_module, "_FULL_HOST_REDIAL_SEC", 0.1)
+    dials = []
+
+    @contextlib.asynccontextmanager
+    async def dial(**options):
+        dials.append(options)
+        if len(dials) == 1:
+            await asyncio.Event().wait()  # no slot until the first wait is over
+        yield Mock(is_closed=lambda: False)
+
+    own = docker_service_module._CreateOwnSsh(dial, 0.6)
+    async with asyncio.timeout(5):
+        if late:  # it came halfway through the first wait: the rest of its own is left
+            await asyncio.sleep(0.3)
+        else:
+            with pytest.raises(TimeoutError):
+                async with own():
+                    pass
+            assert len(dials) == 1
+        async with own():
+            assert len(dials) == 2
+        await own.aclose()
+
+
 class RecordingSSHConnectionManager(DummySSHConnectionManager):
     closed = False
 

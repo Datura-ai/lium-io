@@ -4797,22 +4797,21 @@ class _CreateOwnSsh:
     EXECUTOR_UPLOADED_KEY_TTL_S (900 s) after its upload, and an open connection outlives that while a new dial does
     not: a create whose image step ran 17 min was refused its pod bridge's guard (8 Dec, 5e0e8399). Only when the
     connection is gone (a user aborted it after a stall, or it never opened) does its next user dial again, and that
-    one is kept for the users after it: by then the key may be gone. ``full_host_wait``: seconds a dial is tried again
-    while the host takes no further connection (one with a low limit, during a node check)."""
+    one is kept for the users after it: by then the key may be gone. ``full_host_wait``: seconds each user's dial is
+    tried again while the host takes no further connection (one with a low limit, during a node check)."""
 
     def __init__(self, dial: Callable[..., Any], full_host_wait: float = 0):
         self._dial = dial
         self._full_host_wait = full_host_wait
         self._lock = asyncio.Lock()
-        self._open()
+        self._open(time.monotonic() + full_host_wait)
 
-    def _open(self) -> None:
+    def _open(self, give_up_at: float) -> None:
         self._error: Exception | None = None
         self._ready: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._holder = asyncio.create_task(self._hold())
+        self._holder = asyncio.create_task(self._hold(give_up_at))
 
-    async def _hold(self) -> None:
-        give_up_at = time.monotonic() + self._full_host_wait
+    async def _hold(self, give_up_at: float) -> None:
         try:
             while True:
                 # a login under way ends with the wait too
@@ -4859,10 +4858,14 @@ class _CreateOwnSsh:
     @contextlib.asynccontextmanager
     async def __call__(self):
         async with self._lock:
+            give_up_at = time.monotonic() + self._full_host_wait
             ssh = await self._dialled()
             if ssh is None or ssh.is_closed():
+                # it waited out the dial under way: a second wait is the next user's
+                if ssh is None and self._full_host_wait and time.monotonic() + _FULL_HOST_REDIAL_SEC > give_up_at:
+                    raise self._error
                 await self._end_dial()
-                self._open()
+                self._open(give_up_at)
                 ssh = await self._dialled()
                 if ssh is None:
                     raise self._error
