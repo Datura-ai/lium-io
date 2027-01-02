@@ -207,19 +207,28 @@ async def test_a_stop_has_the_same_cause_as_before_sysbox_pods_were_wrapped(
     assert container_gone_cause(state) == cause
 
 
-def test_term_after_the_command_ended_exits_promptly(tmp_path):
+def test_term_after_the_command_ended_exits_promptly(tmp_path, monkeypatch):
+    # a TERM while the shell still starts its idle `sleep` is lost, so the stop waits until that one runs
+    bin_dir, idle = tmp_path / "bin", tmp_path / "idle"
+    bin_dir.mkdir()
+    (bin_dir / "sleep").write_text(f'#!/bin/sh\ntouch {idle}\nexec {shutil.which("sleep")} "$@"\n')
+    (bin_dir / "sleep").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     code_file, proc = _wrapper(tmp_path, "true")
-    assert _wait_for(code_file.exists)
+    assert _wait_for(idle.exists)
+    assert code_file.exists()
     _docker_stop(proc)
     assert proc.wait(timeout=5) == 0
 
 
 def test_a_restart_clears_the_previous_exit_code(tmp_path):
-    code_file = tmp_path / "code"
+    code_file, ready = tmp_path / "code", tmp_path / "ready"
     code_file.write_text("1\n")
-    _, proc = _wrapper(tmp_path, "sleep", "30")
+    # a TERM while the shell still starts the command is lost, so the stop waits until the command runs
+    _, proc = _wrapper(tmp_path, "sh", "-c", f"touch {ready}; exec sleep 30")
     try:
-        assert _wait_for(lambda: not code_file.exists())
+        assert _wait_for(ready.exists)
+        assert not code_file.exists()
     finally:
         _docker_stop(proc)
         proc.wait(timeout=5)

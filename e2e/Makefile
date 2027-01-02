@@ -37,7 +37,8 @@ COMPOSE := docker compose --env-file stack.env $(COMPOSE_FILES)
 # fs.read=..: the build contexts read ../neurons and ../datura; buildx refuses them otherwise.
 E2E_CACHE ?=
 E2E_CACHE_REF ?=
-BAKE_IMAGES := dind executor miner validator tester
+# no tester: it is the validator image plus a small pip install, and its cache upload costs more than it saves
+BAKE_IMAGES := dind executor miner validator
 ifeq ($(E2E_CACHE),registry)
 BAKE_CACHE = $(foreach i,$(BAKE_IMAGES),--set '$(i).cache-from=type=registry,ref=$(E2E_CACHE_REF):$(i)' --set '$(i).cache-to=type=registry,ref=$(E2E_CACHE_REF):$(i),mode=min,ignore-error=true')
 POD_CACHE = --cache-from type=registry,ref=$(E2E_CACHE_REF):pod --cache-to type=registry,ref=$(E2E_CACHE_REF):pod,mode=min,ignore-error=true

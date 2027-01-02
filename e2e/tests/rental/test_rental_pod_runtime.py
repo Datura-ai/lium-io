@@ -27,7 +27,7 @@ def services():
     return ioc
 
 
-def test_an_image_whose_default_command_is_a_bare_shell_stays_up(services):
+def test_an_image_whose_default_command_is_a_bare_shell_stays_up(services, monkeypatch):
     """`pytorch/pytorch` and `nvidia/cuda` default to CMD ["/bin/bash"], which exits at once without a TTY. A
     create with no start command runs `sleep infinity` instead, so the pod stays up and the renter's key opens
     it (lium-io#1529). The image is the stack's pod image with its CMD set to a bare shell, made on the
@@ -57,6 +57,8 @@ def test_an_image_whose_default_command_is_a_bare_shell_stays_up(services):
             )
             assert rc == 0 and out.strip() == "true", (rc, out)
         finally:
+            # `sleep infinity` ignores TERM: the delete would wait out the 30 s grace
+            monkeypatch.setattr("services.docker_service.CONTAINER_STOP_GRACE_SECONDS", 1)
             _release_and_delete(services, pod_id, created)
     finally:
         # a refused create leaves the pending flag (no ContainerCreated to release): clear it for the next case
