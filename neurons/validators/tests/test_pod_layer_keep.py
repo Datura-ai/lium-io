@@ -221,6 +221,7 @@ async def test_the_replacement_gets_the_files_and_the_old_container_goes_before_
 
     assert isinstance(done.result, ContainerCreated)
     assert helper.events == ["open", *SWAP, "commit", "close"]
+    assert any("lium_gpu_start_test" in c and f" {OLD})" in c for c in done.commands)  # the container it parks
     prepared, created = helper.requests["prepare"], helper.requests["create"]
     # also under the name the recovery parks a pod it stopped (__stopped): the pod's only copy then
     assert prepared["names"] == [done.pod, f"{done.pod}__prev", f"{done.pod}__stopped"]
@@ -710,7 +711,7 @@ async def test_a_start_finishes_what_a_cut_off_recreate_left_and_takes_the_lock_
 
 @pytest.mark.asyncio
 async def test_an_edit_finishes_what_a_cut_off_recreate_left_before_it_parks(monkeypatch):
-    finish, listings = AsyncMock(), iter(["", "unfinished\npod_pod-1 old\n", ""])  # the GPU start test answers first
+    finish, listings = AsyncMock(), iter(["unfinished\npod_pod-1 old\n", ""])
     monkeypatch.setattr(docker_service, "finish_layer_swap", finish)
     swap = docker_service._EditSwap(Mock(), "pod_pod-1", {})
     swap._run = AsyncMock(side_effect=lambda command, **_: _ssh_result(stdout=next(listings)))

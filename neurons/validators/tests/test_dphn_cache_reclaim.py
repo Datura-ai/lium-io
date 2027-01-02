@@ -410,6 +410,8 @@ CHECK_ID = "a1" * 32
         "lium_capability_check_4242_18f3d5c07e9b1a20",
         "lium_storage_check_4242_18f3d5c07e9b1a20",
         "lium_egress_probe_4242_1798035945555157572",
+        # an edit's GPU start test
+        "lium_gpu_start_test_4242_1798035945555157572",
     ],
 )
 def test_only_old_never_started_checks_are_picked(name):
