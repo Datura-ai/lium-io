@@ -47,6 +47,7 @@ from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
     NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
+    InventoryUnknown,
     apply_rules,
     verify_rules,
 )
@@ -268,6 +269,7 @@ from services.rental_docker_observability import (
 )
 from services.executor_api_client import ExecutorApiClient, applies_rental_egress
 from services.pod_layer_keep import (
+    LAYER_LOCK_WAIT_SECONDS,
     LAYER_START_TIMEOUT_SECONDS,
     KeptLayer,
     LayerNotKept,
@@ -685,6 +687,9 @@ _VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC = 30
 # (30 s), which the FILLER_CONTAINER_STOP_GRACE_SECONDS and the removal already fill.
 _VOLUME_WIPE_TIMEOUT_SEC = 30
 _OWN_SSH_CONNECTION_MARGIN_SEC = 5
+# an edit or restart at a host's connection limit waits this long for a node check to leave, before the pod is touched
+_FULL_HOST_WAIT_SEC = 80
+_FULL_HOST_REDIAL_SEC = 5
 # dockerd's default data-root; the repair reads the real one from `docker info` and uses this only
 # when that lookup fails (DAH-3217).
 _DEFAULT_DOCKER_ROOT_DIR = "/var/lib/docker"
@@ -3331,7 +3336,12 @@ class _EditSwap:
                     await self.bring_up(self.container_name, True, budget.when())
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
-                self.put_back_failed = self.keeps_layer and (budget.expired() or is_rental_docker_start_timeout(exc))
+                self.put_back_failed = self.keeps_layer and (
+                    budget.expired()
+                    or is_rental_docker_start_timeout(exc)
+                    # the layer helper still had the connection's only session
+                    or isinstance(_last_attempt_exception(exc), asyncssh.ChannelOpenError)
+                )
                 self.undo_guard_refused = isinstance(_last_attempt_exception(exc), _GUARD_REFUSALS)
                 if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
                     self.undo_bridge_lost = _last_attempt_exception(exc)
@@ -3507,7 +3517,8 @@ class _KeepLayerSwap(_EditSwap):
                 await self._put_back()
                 self.put_back_failed = False
                 await self._forget(self._own_swap_key)
-            await self.layer.close()  # its start lock would refuse the start below
+            # its start lock, and on a host with MaxSessions=1 its channel, would refuse the start below
+            await self.layer.close(LAYER_LOCK_WAIT_SECONDS)
             if stopped_by_us:
                 # by name: the undo keeps the replacement as the pod when somebody removed the old container
                 self.parked_id = self.container_name
@@ -3943,8 +3954,10 @@ async def require_rental_egress_rules(
                 if executor_apply is None:  # an older executor: the validator writes them here, before anything changes
                     applied = (await apply_rules(run))[1] is None
                 found, error = await verify_rules(run)
-            except BaseException:
-                own_ssh.abort()
+            except BaseException as exc:
+                # InventoryUnknown: the host answered, so a lent connection is free for its next user
+                if not (lent and isinstance(exc, InventoryUnknown)):
+                    own_ssh.abort()
                 raise
             if not lent:
                 own_ssh.abort()  # nothing more runs on it: no close to wait on
@@ -4784,10 +4797,12 @@ class _CreateOwnSsh:
     EXECUTOR_UPLOADED_KEY_TTL_S (900 s) after its upload, and an open connection outlives that while a new dial does
     not: a create whose image step ran 17 min was refused its pod bridge's guard (8 Dec, 5e0e8399). Only when the
     connection is gone (a user aborted it after a stall, or it never opened) does its next user dial again, and that
-    one is kept for the users after it: by then the key may be gone."""
+    one is kept for the users after it: by then the key may be gone. ``full_host_wait``: seconds a dial is tried again
+    while the host takes no further connection (one with a low limit, during a node check)."""
 
-    def __init__(self, dial: Callable[..., Any]):
+    def __init__(self, dial: Callable[..., Any], full_host_wait: float = 0):
         self._dial = dial
+        self._full_host_wait = full_host_wait
         self._lock = asyncio.Lock()
         self._open()
 
@@ -4797,13 +4812,20 @@ class _CreateOwnSsh:
         self._holder = asyncio.create_task(self._hold())
 
     async def _hold(self) -> None:
+        give_up_at = time.monotonic() + self._full_host_wait
         try:
-            async with self._dial(
-                keepalive_interval=_CREATE_CONTAINER_SSH_KEEPALIVE_INTERVAL_SEC,
-                keepalive_count_max=_CREATE_CONTAINER_SSH_KEEPALIVE_COUNT_MAX,
-            ) as ssh:
-                self._ready.set_result(ssh)
-                await asyncio.Event().wait()  # until the create ends
+            while True:
+                try:
+                    async with self._dial(
+                        keepalive_interval=_CREATE_CONTAINER_SSH_KEEPALIVE_INTERVAL_SEC,
+                        keepalive_count_max=_CREATE_CONTAINER_SSH_KEEPALIVE_COUNT_MAX,
+                    ) as ssh:
+                        self._ready.set_result(ssh)
+                        await asyncio.Event().wait()  # until the create ends
+                except (ConnectionError, TimeoutError, asyncssh.ConnectionLost):
+                    if self._ready.done() or time.monotonic() + _FULL_HOST_REDIAL_SEC > give_up_at:
+                        raise
+                    await asyncio.sleep(_FULL_HOST_REDIAL_SEC)
         except Exception as exc:  # noqa: BLE001 - its next user dials again, and that dial's error is theirs
             self._error = exc
             logger.warning(_m("Create's own SSH connection not opened", extra={"error": repr(exc)[:300]}))
@@ -4811,24 +4833,34 @@ class _CreateOwnSsh:
             if not self._ready.done():
                 self._ready.set_result(None)
 
+    async def _end_dial(self) -> None:
+        self._holder.cancel()
+        await asyncio.gather(self._holder, return_exceptions=True)
+
+    async def _dialled(self) -> Any:
+        try:
+            return await asyncio.shield(self._ready)
+        except asyncio.CancelledError:
+            if not self._ready.done():  # its user gave up: the next one dials anew, not behind the same stalled login
+                await self._end_dial()
+            raise
+
     async def aclose(self) -> None:
         # its users are done: nothing waits on a close the host may never answer. Never raises: the create's own outcome,
         # a failure included, is what leaves the exit stack this runs in
         ssh = self._ready.result() if self._ready.done() else None
         if (abort := getattr(ssh, "abort", None)) is not None:
             abort()
-        self._holder.cancel()
-        await asyncio.gather(self._holder, return_exceptions=True)
+        await self._end_dial()
 
     @contextlib.asynccontextmanager
     async def __call__(self):
         async with self._lock:
-            ssh = await asyncio.shield(self._ready)
+            ssh = await self._dialled()
             if ssh is None or ssh.is_closed():
-                self._holder.cancel()
-                await asyncio.gather(self._holder, return_exceptions=True)
+                await self._end_dial()
                 self._open()
-                ssh = await asyncio.shield(self._ready)
+                ssh = await self._dialled()
                 if ssh is None:
                     raise self._error
             yield ssh
@@ -14024,13 +14056,14 @@ class DockerService:
                 )
                 # DAH-6737: the pod bridge's guard, renewals and release run on a connection of their own, with the
                 # same pinned key, opened now while the key is there (closed after the edit's undo, entered below)
-                connect_own_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                own_dial = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
+                connect_own_ssh = _CreateOwnSsh(own_dial, _FULL_HOST_WAIT_SEC if local_volume else 0)
                 connections.push_async_callback(connect_own_ssh.aclose)
                 # an edit's undo holds the pod's host start lock for its whole start, beside the guard's connection:
                 # one more connection of its own, opened now for the same reason
                 start_lock_ssh = None
                 if local_volume:
-                    start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                    start_lock_ssh = _CreateOwnSsh(own_dial, _FULL_HOST_WAIT_SEC)
                     connections.push_async_callback(start_lock_ssh.aclose)
                 detached_volume: str | None = None  # read below, once the host reads have left the session
 

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import asyncssh
 import pytest
 from helpers import FakeRedis, no_host_start_lock, shared_pod_start_stop_lock
 from miner_jobs import pod_layer_swap
@@ -371,6 +372,8 @@ def _the_stop_after_our_limit_fails_too():
     (RuntimeError("docker start: no such device"), False),
     (docker_service.RentalEgressGuardRefused("refused"), True),
     (_the_stop_after_our_limit_fails_too, True),
+    # the layer helper was still on the connection the start lock needs
+    (asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "open failed"), True),
 ])
 @pytest.mark.asyncio
 async def test_a_refused_pod_docker_cannot_start_again_is_the_hosts(recreate, start_error, ours):

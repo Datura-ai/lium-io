@@ -3135,6 +3135,52 @@ async def test_a_create_own_connection_lent_one_user_at_a_time_and_redialled_onl
     assert len(dials) == 2 and own._holder.done()
 
 
+@pytest.mark.asyncio
+async def test_a_stalled_dial_of_a_creates_own_connection_ends_with_its_user():
+    dials, ended = [], []
+
+    @contextlib.asynccontextmanager
+    async def dial(**options):
+        dials.append(options)
+        if len(dials) == 1:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(True)
+        yield Mock(is_closed=lambda: False)
+
+    own = docker_service_module._CreateOwnSsh(dial)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            async with own():
+                pass
+    assert ended  # closed before the next dial: the host's limit counts both
+    async with asyncio.timeout(1), own() as ssh:
+        assert ssh is not None
+    await own.aclose()
+    assert len(dials) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("refused", "wait", "opens"), [(2, 1, True), (99, 0.05, False), (1, 0, False)])
+async def test_an_own_connection_waits_for_a_full_host_only_as_long_as_it_may(monkeypatch, refused, wait, opens):
+    monkeypatch.setattr(docker_service_module, "_FULL_HOST_REDIAL_SEC", 0.01)
+    dials = []
+
+    @contextlib.asynccontextmanager
+    async def dial(**options):
+        dials.append(options)
+        if len(dials) <= refused:
+            raise ConnectionResetError("the host takes no fifth connection")
+        yield Mock(is_closed=lambda: False)
+
+    own = docker_service_module._CreateOwnSsh(dial, wait)
+    async with asyncio.timeout(5):
+        assert (await own._ready is not None) == opens
+        await own.aclose()
+    assert len(dials) == 1 if not wait else len(dials) > 1
+
+
 class RecordingSSHConnectionManager(DummySSHConnectionManager):
     closed = False
 

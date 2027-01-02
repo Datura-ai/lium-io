@@ -117,13 +117,13 @@ class LayerSession:
                 raise LayerNotKept("connection_lost", type(exc).__name__) from exc
             return await self._read()
 
-    async def close(self) -> None:
+    async def close(self, wait: float = 10) -> None:
         """The helper ends once its step under way has, and the lock with it."""
         process, self._process = self._process, None
         with suppress(asyncssh.Error, OSError):
             if process is not None:
                 process.stdin.write_eof()
-                async with asyncio.timeout(10):
+                async with asyncio.timeout(wait):
                     await process.wait_closed()
         if process is not None:
             process.close()
