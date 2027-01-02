@@ -33,6 +33,7 @@ class CheckRequestReason(StrEnum):
     MAINTENANCE_ENDED = "maintenance_ended"
     POD_GPUS_REPLACED = "pod_gpus_replaced"
     HOST_RETURNED = "host_returned"
+    POD_BACK_ONLINE = "pod_back_online"
     UNSPECIFIED = "unspecified"
 
     @classmethod
