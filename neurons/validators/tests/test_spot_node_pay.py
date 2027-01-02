@@ -1664,7 +1664,7 @@ _FLEX_CONFIG: dict = {"executor_configs": {_EXECUTOR_ID: {"tier": "flex"}}}
 _ON_ALL_TIER_LISTS: dict = {"provider_spot_executor_ids": [_EXECUTOR_ID], **_FLEX_CONFIG}
 def _flex(uuid: str = "flex-1", **overrides) -> JobResult:
     # a node on all three tier lists, with the pay flags the current settings resolve for it
-    pay_flags: dict = rental_pay_flags(_spot_reply(**_ON_ALL_TIER_LISTS), _EXECUTOR_ID)
+    pay_flags: dict = rental_pay_flags(_spot_reply(**_ON_ALL_TIER_LISTS), _EXECUTOR_ID, "hk")
     return _node(uuid, **{**pay_flags, "filler_revenue_usd_per_hour": AMPLE_FILLER_EARNINGS, **overrides})
 
 
@@ -1692,10 +1692,22 @@ def _run_with_gpu_totals(results: list[JobResult], config: IncentiveConfig) -> N
 def test_the_tier_lists_and_the_algorithm_resolve_the_pay_flags(monkeypatch, lists, algorithm, expected_flags):
     monkeypatch.setattr(settings.incentive, "algorithm", algorithm)
 
-    pay_flags = rental_pay_flags(_spot_reply(**lists), _EXECUTOR_ID)
+    pay_flags = rental_pay_flags(_spot_reply(**lists), _EXECUTOR_ID, "hk")
 
     resolved = tuple(pay_flags[flag] for flag in ("is_spot", "is_on_spot_pay_list", "is_flex"))
     assert resolved == expected_flags
+
+
+@pytest.mark.parametrize("listed_for", ["hk", "other-hk"])
+@pytest.mark.parametrize("sent, connected", [(None, (True, True)), ([], (False, False)), ([_EXECUTOR_ID], (True, False))])
+def test_a_discord_list_that_was_not_sent_leaves_every_miner_connected(sent, connected, listed_for):
+    reply = RentedExecutorsResponse(
+        executors={}, executor_owner_hotkeys={_EXECUTOR_ID: listed_for}, provider_discord_connected_executor_ids=sent
+    )
+
+    flags = rental_pay_flags(reply, _EXECUTOR_ID, "hk")
+
+    assert flags["provider_discord_connected"] is connected[listed_for != "hk"]
 
 
 @pytest.mark.parametrize(

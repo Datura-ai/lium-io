@@ -67,6 +67,7 @@ def _state(
     max_limit: float = 450,
     count: int = 1,
     default_job_owner: str | None = None,
+    listed_owner: str | None = None,
     rented_data_known: bool = True,
     min_limit: float | None = None,
 ) -> ContextState:
@@ -87,6 +88,7 @@ def _state(
         rented_data = RentedExecutorsResponse(
             executors={},
             default_job_owner_by_executor=owner_map,
+            executor_owner_hotkeys={_EXECUTOR_UUID: listed_owner} if listed_owner else {},
         )
     return build_state(
         gpu_model="NVIDIA L40S",
@@ -411,6 +413,22 @@ async def test_power_limit_missing_rented_data_passes_without_restoring(
     # is ours), but don't mutate anything.
     read_records_mock.return_value = _read_result(_restore_record())
     ctx = context_factory(state=_state(current_limit=105, default_limit=350, rented_data_known=False))
+
+    result = await GpuPowerLimitCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == "GPU_POWER_LIMIT_RESTORED_STALE_CAP"
+    restore_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_power_limit_does_not_restore_a_stale_cap_listed_under_another_miner(
+    context_factory, read_records_mock, restore_mock
+) -> None:
+    read_records_mock.return_value = _read_result(_restore_record())
+    ctx = context_factory(
+        state=_state(current_limit=105, default_limit=350, listed_owner="other-miner-hotkey")
+    )
 
     result = await GpuPowerLimitCheck().run(ctx)
 

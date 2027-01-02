@@ -36,6 +36,7 @@ from ..messages import GpuPowerLimitMessages as Msg
 from ..messages import render_message, shown
 from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
+from .rental_owner import uuid_listed_under_another_miner
 
 
 class GpuPowerMeasurement(BaseModel):
@@ -151,7 +152,9 @@ class GpuPowerLimitCheck:
         # filler stops. Scoped to owner="lium" only: a miner's own default job gets no power-limit pass.
         rented_data = ctx.state.rented_data
         default_job_owner: str | None = (
-            rented_data.get_default_job_owner(ctx.executor.uuid) if rented_data else None
+            rented_data.get_default_job_owner(ctx.executor.uuid)
+            if rented_data and not uuid_listed_under_another_miner(ctx, rented_data)
+            else None
         )
         if default_job_owner == DEFAULT_JOB_OWNER_LIUM:
             # DAH-2786: this is the only moment we can tell a host that raises our cap back
@@ -534,7 +537,12 @@ class GpuPowerLimitCheck:
             if time.time() - record.capped_at >= STALE_CAP_GRACE_SECONDS
         ]
         records_restored = 0
-        if self.restore_stale_caps and stale_records and ctx.state.rented_data is not None:
+        if (
+            self.restore_stale_caps
+            and stale_records
+            and ctx.state.rented_data is not None
+            and not uuid_listed_under_another_miner(ctx, ctx.state.rented_data)
+        ):
             records_restored = await restore_tracked_gpu_power_limits(
                 ctx.ssh,
                 ctx.services.redis,

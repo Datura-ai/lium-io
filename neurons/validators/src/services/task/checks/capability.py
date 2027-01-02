@@ -1289,7 +1289,7 @@ def allcards_enforced() -> bool:
 
 def get_filler_only_container(ctx: Context) -> str | None:
     rented_data = ctx.state.rented_data
-    if not rented_data:
+    if not rented_data or uuid_listed_under_another_miner(ctx, rented_data):
         return None
 
     filler_container = rented_data.get_filler_container(ctx.executor.uuid)

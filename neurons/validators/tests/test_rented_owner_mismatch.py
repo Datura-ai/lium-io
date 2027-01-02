@@ -5,6 +5,8 @@ rented UUID would halt as rented and keep its score without the matmul ever runn
 """
 
 import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -230,3 +232,63 @@ async def test_port_count_ignores_another_miners_filler_ports(context_factory):
 
     assert (await run("other-miner-hotkey")).updates["port_count"] == 0
     assert (await run("miner-hotkey")).updates["port_count"] == 2
+
+
+# one node with every per-node entry, listed under the given owner
+def _all_entries_owned_by(owners: dict[str, str]) -> RentedExecutorsResponse:
+    return RentedExecutorsResponse(
+        executors={},
+        spot_executor_ids=[EXECUTOR_UUID],
+        provider_spot_executor_ids=[EXECUTOR_UUID],
+        provider_discord_connected_executor_ids=[EXECUTOR_UUID],
+        default_job_owner_by_executor={EXECUTOR_UUID: "lium"},
+        all_filler_containers_by_executor={EXECUTOR_UUID: ["filler_1"]},
+        network_ema={EXECUTOR_UUID: {"ema_verifyx_download_speed": 900.0, "ema_verifyx_upload_speed": 900.0}},
+        executor_owner_hotkeys=owners,
+    )
+
+
+OWN = [{EXECUTOR_UUID: "miner-hotkey"}, {}, {"another-node": "other-miner-hotkey"}]  # no owner sent, or none for it: as before
+
+
+@pytest.mark.parametrize("owners, own", [*((owners, True) for owners in OWN), ({EXECUTOR_UUID: "other-miner-hotkey"}, False)])
+def test_pay_flags_come_from_the_miners_own_node(owners, own):
+    from neurons.validators.src.services.task.result_handler import rental_pay_flags
+
+    flags = rental_pay_flags(_all_entries_owned_by(owners), EXECUTOR_UUID, "miner-hotkey")
+
+    # not connected leaves the node out of both pay pools, as a node on no list
+    assert flags["provider_discord_connected"] is own
+    assert flags["has_lium_filler"] is own
+    assert flags["is_spot"] is own
+    assert flags["default_job_owner"] == ("lium" if own else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner, own", [("miner-hotkey", True), ("other-miner-hotkey", False)])
+async def test_verifyx_reads_the_filler_and_ema_of_the_miners_own_node(context_factory, owner, own):
+    from neurons.validators.src.services.task.checks import capability, sshd_bootstrap, verifyx
+
+    ctx = context_factory(
+        state=build_state(rented_data=_all_entries_owned_by({EXECUTOR_UUID: owner})),
+        miner_hotkey="miner-hotkey",
+        ssh=SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(stdout="", stderr="", exit_status=0))),
+    )
+    assert (capability.get_filler_only_container(ctx) == "filler_1") is own
+    assert (verifyx._get_filler_only_container(ctx) == "filler_1") is own
+    assert (verifyx.stored_network_ema(ctx) is not None) is own
+    assert await sshd_bootstrap.SshdBootstrapCheck()._running_filler_fails(ctx) is None
+    assert ctx.ssh.run.await_count == int(own)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner, own", [("miner-hotkey", True), ("other-miner-hotkey", False)])
+async def test_the_power_check_is_skipped_only_for_the_nodes_own_lium_job(context_factory, owner, own):
+    from neurons.validators.src.services.task.checks.gpu_power_limit import GpuPowerLimitCheck
+
+    state = build_state(
+        gpu_details=[{"name": "NVIDIA RTX 4090", "power_limit": 105.0, "power_default_limit": 350.0}],
+        rented_data=_all_entries_owned_by({EXECUTOR_UUID: owner}),
+    )
+    result = await GpuPowerLimitCheck(restore_stale_caps=False).run(context_factory(state=state, miner_hotkey="miner-hotkey"))
+    assert result.passed is own
