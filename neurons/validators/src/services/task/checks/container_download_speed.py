@@ -476,14 +476,17 @@ def record_download(
 async def slow_download_mbps(
     redis: Any, miner_hotkey: str, executor_uuid: str, direction: str = "download"
 ) -> float | None:
-    """The node's last usable download (or upload), idle or rented, when it was slow; None when it was not."""
+    """The node's last usable download, idle or rented, when it was slow; None when it was not. An upload is one short
+    transfer and never read again like a slow download, so it is the faster of the last two."""
     key = _download_key(miner_hotkey, executor_uuid, direction)
     last = _UNSAVED_DOWNLOADS.get(key)
     try:
+        raw = await redis.get(key)
+        saved = json.loads(raw) if raw else None
         if last is None:
-            raw = await redis.get(key)
-            last = json.loads(raw) if raw else None
+            last = saved
         else:
+            last = (*last, saved[0] if saved else None)
             await redis.set(key, json.dumps(last), ex=_REDIS_TTL_SECONDS)
             _UNSAVED_DOWNLOADS.pop(key, None)
     except Exception:
@@ -491,9 +494,17 @@ async def slow_download_mbps(
         logger.warning(
             _m("Container download: Redis read or save failed", extra={"executor_uuid": executor_uuid}), exc_info=True
         )
-    if last is None or last[0] >= SLOW_MBPS:
+    if last is None:
         return None
-    return max(round(last[0], 1), 0.1)  # the backend reads 0 as unknown
+    mbps = last[0]
+    if direction == "upload":
+        before = last[2] if len(last) > 2 else None
+        if before is None:
+            return None  # one reading alone says nothing yet
+        mbps = max(mbps, before)
+    if mbps >= SLOW_MBPS:
+        return None
+    return max(round(mbps, 1), 0.1)  # the backend reads 0 as unknown
 
 
 def _only_upload_refused(readings: list[EndpointReading]) -> bool:
