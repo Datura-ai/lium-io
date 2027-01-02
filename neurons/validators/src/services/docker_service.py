@@ -18701,8 +18701,8 @@ class DockerService:
         docker_client: RentalDockerSdkClient,
         payload: ContainerDeleteRequest,
         log: _BoundLog,
-    ) -> bool:
-        """True once the container is stopped or absent."""
+    ) -> Exception | None:
+        """None once the container is stopped or absent, else why it is not."""
         # DAH-2364: SIGTERM plus a grace window, so the workload exits cleanly before the forced
         # removal. Never fatal — the forced removal stays the single source of truth for deletion.
         # Called directly rather than through run_logged_rental_docker_sdk_operation so that an
@@ -18734,8 +18734,8 @@ class DockerService:
                     container_name=payload.container_name,
                     error=str(exc),
                 )
-                return False
-            return True
+                return exc
+            return None
 
         log.info(
             "Graceful container stop completed",
@@ -18743,7 +18743,7 @@ class DockerService:
             stop_grace_seconds=stop_grace_seconds,
             duration_ms=int((time.monotonic() - stop_started) * 1000),
         )
-        return True
+        return None
 
     async def _removal_after_read_timeout(
         self,
@@ -19194,6 +19194,7 @@ class DockerService:
 
                 # a failed or skipped first wipe keeps the SDK stop: its fresh SSH dial may fail while the open
                 # Docker connection is healthy, and the own-connection wait would then skip the grace
+                stop_failure = None
                 wipe_token = new_wipe_token()
                 if self._wipes_volume_before_stop(payload) and await self._wipe_volume(
                     connect_ssh, payload, log, wipe_token, stage="before the stop"
@@ -19202,7 +19203,8 @@ class DockerService:
                     if not stopped:
                         await self._wipe_volume(connect_ssh, payload, log, wipe_token, stage="before the kill")
                 else:
-                    stopped = await self._stop_container_gracefully(docker_client, payload, log)
+                    stop_failure = await self._stop_container_gracefully(docker_client, payload, log)
+                    stopped = stop_failure is None
 
                 # Fatal boundary: the forced removal is the only step whose failure fails the
                 # undeploy. Every step below runs after the container is gone and is best-effort.
@@ -19219,7 +19221,7 @@ class DockerService:
                                 await _sweep_wedged_gpus_after_teardown(ssh_client, log)
                         pending_deletions.mark(payload.pod_id)
                         return removal.failure
-                except Exception:
+                except Exception as exc:
                     await _restore_cap_claims_if_container_alive()
                     # DAH-2427: a failed force-remove (backend FAILED / STOP_FAILED) is the
                     # classic wedge path — sweep before propagating so a wedged card does not
@@ -19227,6 +19229,9 @@ class DockerService:
                     if payload.workload_kind == WorkloadKind.FILLER:
                         with _best_effort_delete_step(log, "sweep_wedged_gpus_after_failed_remove"):
                             await _sweep_wedged_gpus_after_teardown(ssh_client, log)
+                    if "cannot stop container" in str(stop_failure).lower():
+                        # DAH-9270: as in _force_remove_or_kill, dockerd did answer before the link dropped
+                        raise RuntimeError(f"{stop_failure}; then: {exc}") from exc
                     raise
 
                 if payload.workload_kind == WorkloadKind.FILLER:
