@@ -14,6 +14,7 @@
 # Other file systems (btrfs, ZFS) and devices without a writeback setting keep the host setting: on btrfs
 # the node limit did not shorten the Docker wait (113 s with and without it).
 # A node with a rental on a folder volume is skipped until that rental ends: its saves go to the Docker disk.
+# A slow disk (the 256 MB floor applies) that also holds the host's / is skipped: the limit stalls the host's services.
 # A lower limit that the provider set is kept. The values reset at reboot; the executor sets them again at start.
 # Rollback: lower ALLOWED_GROUP (-1 = no host). At its next start a host out of the release gets its values back.
 #
@@ -129,6 +130,12 @@ bdi=$(bdi_of "$dev")
 case "$fs" in ext2/ext3|ext4|xfs) ;; *) log "file system $fs: no limit here; host setting kept"; exit 0 ;; esac
 [ -n "$bdi" ] || { log "device $dev has no writeback setting: no limit here; host setting kept"; exit 0; }
 mb_per_s=${DIRTY_LIMIT_MB_S:-$(measure_mb_per_s "$HOST$docker_root")}
+# 25 Dec 2026: with the 256 MB floor on an 82 MB/s disk that also held the host's /, journald and DNS on the host hung
+if [ "$((mb_per_s * 2))" -lt 256 ] && [ "$bdi" = "$(bdi_of "${DIRTY_LIMIT_SYSTEM_DEV:-$(device_of "$HOST/" 2>/dev/null)}")" ]; then
+    log "the system disk writes only $mb_per_s MB/s: the limit would stall the host's own services; host setting kept"
+    remove_ours
+    exit 0
+fi
 
 node_mb=$(clamp $((mb_per_s * 10)) 1000 "$(min $((ram_bytes / MB / 10)) 32000)")
 disk_mb=$(clamp $((mb_per_s * 2)) 256 "$(min 2000 $((node_mb / 2)))")
