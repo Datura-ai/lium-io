@@ -570,6 +570,7 @@ def test_a_flow_that_failed_without_a_word_still_reports_an_error(tmp_path, rc, 
 
 
 # DAH-7387: a slow Hugging Face fetch is read again over several connections, and that speed is the listing's
+LONG_16 = "lium_path_long bytes=20000000 start=100.0 end=110.0\n"
 LONG_64 = "lium_path_long bytes=80000000 start=100.0 end=110.0\n"
 HF_SLOW = RENTALS + line("pypi", CAP_BYTES, 1.4, 0) + line("hf", CAP_BYTES, 4.2, 0)
 HF_FAST = RENTALS + line("pypi", CAP_BYTES, 30.0, 0) + line("hf", CAP_BYTES, 0.9, 0)
@@ -578,7 +579,8 @@ HF_FAST = RENTALS + line("pypi", CAP_BYTES, 30.0, 0) + line("hf", CAP_BYTES, 0.9
 @pytest.mark.parametrize(
     "stdout, sent",
     [
-        (HF_SLOW + UP + LONG_64, 64.0),
+        (HF_SLOW + UP + LONG_16, 16.0),
+        (HF_SLOW + UP + LONG_64, None),  # a long read always takes 10 s: its speed says whether it was slow
         (HF_SLOW + UP, 12.0),  # no time for the longer read: the fast PyPI fetch does not clear the last one
         (HF_SLOW + UP + "lium_path_long bytes=0 start=1.0 end=11.0\n", 12.0),
         (HF_SLOW + UP + "lium_path_long bytes= start=1.0 end=4.0\n", 12.0),  # a connection failed
@@ -587,9 +589,9 @@ HF_FAST = RENTALS + line("pypi", CAP_BYTES, 30.0, 0) + line("hf", CAP_BYTES, 0.9
         (HF_FAST + UP, None),
         (SLOW, 12.0),  # slow short fetches alone: never the listing's speed
         (RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", 0, 0.1, 1, "wget: bad address") + UP, 12.0),
-        ((HF_SLOW + UP + LONG_64).replace(RENTALS, BRIDGE), 12.0),  # not the renter's path
+        ((HF_SLOW + UP + LONG_16).replace(RENTALS, BRIDGE), 12.0),  # not the renter's path
     ],
-    ids=["long", "no_long", "long_read_nothing", "long_cut", "long_stopped", "long_fast", "hf_fast", "both_slow", "hf_failed", "bridge"],
+    ids=["long", "long_not_slow", "no_long", "long_read_nothing", "long_cut", "long_stopped", "long_fast", "hf_fast", "both_slow", "hf_failed", "bridge"],
 )
 async def test_the_listing_gets_the_long_hugging_face_download(stdout, sent):
     with flags(), patch.dict(module._UNSAVED_DOWNLOADS, clear=True):

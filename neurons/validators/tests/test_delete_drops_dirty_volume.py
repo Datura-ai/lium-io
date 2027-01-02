@@ -723,3 +723,16 @@ async def test_force_remove_never_removes_a_container_whose_processes_outlived_t
         await docker_service._force_remove_or_kill(Mock(), _delete_payload(), ssh, Mock())
 
     assert remove.await_count == 1 and ssh.run.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drops_at", ["kill", "second_remove"])
+async def test_a_link_dropped_after_dockerd_refused_still_reports_the_refusal(docker_service, drops_at):
+    refused = Exception("could not kill container: tried to kill container, but did not receive an exit event")
+    dropped = Exception("Timeout opening channel.")
+    docker_service._force_remove_container = AsyncMock(side_effect=[refused, dropped])
+    answer = _make_ssh_command_result(stdout="killed pid=7 shim=8 init=gone\n")
+    ssh = Mock(run=AsyncMock(side_effect=[dropped if drops_at == "kill" else answer]))
+
+    with pytest.raises(RuntimeError, match="could not kill container: .*; then: Timeout opening channel"):
+        await docker_service._force_remove_or_kill(Mock(), _delete_payload(), ssh, Mock())

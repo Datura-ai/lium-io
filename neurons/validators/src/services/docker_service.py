@@ -3929,6 +3929,7 @@ async def require_rental_egress_rules(
     miner_hotkey: str,
     *,
     edit: bool = False,
+    lent: bool = False,
 ) -> Callable[[], Awaitable[bool]] | None:
     """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
     writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
@@ -3939,7 +3940,7 @@ async def require_rental_egress_rules(
     again, so an unread host refuses before the running pod is touched. The pod's own bridge is made and guarded right before its start
     (``_guard_pod_network_before_start``), which binds the container to it by ID. Returns the executor's own apply when
     it writes the rules, for that pre-start guard to call then read back; None for an older executor, whose rules the
-    guard writes."""
+    guard writes. ``lent``: ``connect_ssh`` lends a connection others use next, so only a read that failed ends it."""
     client = ExecutorApiClient(
         keypair,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
@@ -3972,8 +3973,11 @@ async def require_rental_egress_rules(
                 if executor_apply is None:  # an older executor: the validator writes them here, before anything changes
                     applied = (await apply_rules(run))[1] is None
                 found, error = await verify_rules(run)
-            finally:
-                own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
+            except BaseException:
+                own_ssh.abort()
+                raise
+            if not lent:
+                own_ssh.abort()  # nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         if not applied or edit:  # unread, not a confirmed miss: the guard's refusal, which holds the node
             raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
@@ -4089,9 +4093,19 @@ _exiting_fillers_of_create: contextvars.ContextVar[dict[str, float] | None] = co
 )
 
 
+# The five most common kernel stacks among the threads of $p, as `STACK<TAB>pid<TAB><threads>x <stack>`. The main thread
+# of a killed process is mostly a zombie without a stack, while its other threads still wait in the GPU driver.
+_COMMON_THREAD_STACKS = (
+    "grep -s . /proc/$p/task/*/stack /dev/null | "
+    "awk -v p=\"$p\" '{ i = index($0, \":\"); file = substr($0, 1, i - 1); if (file != last) { if (s) n[s]++; s = \"\"; last = file } "
+    "s = s substr($0, i + 1) \"|\" } END { if (s) n[s]++; for (s in n) print \"STACK\\t\" p \"\\t\" n[s] \"x \" s }' | "
+    "sort -s -t \"$(printf '\\t')\" -k3,3nr | head -5"
+)
+
+
 def _kill_and_read_filler_processes_command(container_ids: list[str]) -> str:
     """DAH-5012: SIGKILL every host process whose cgroup names one of ``container_ids``, wait a second,
-    then print `PROC<TAB>id<TAB>pid<TAB>state<TAB>flags<TAB>wchan` and `STACK<TAB>pid<TAB>kernel stack` per process
+    then print `PROC<TAB>id<TAB>pid<TAB>state<TAB>flags<TAB>wchan` and `_COMMON_THREAD_STACKS` per process
     still there, then the host's Dirty/Writeback. `HOSTPID` first when dockerd is visible: without the host's
     pid namespace no process line proves anything."""
     ids = " ".join(shlex.quote(container_id) for container_id in container_ids)
@@ -4104,7 +4118,7 @@ def _kill_and_read_filler_processes_command(container_ids: list[str]) -> str:
         "echo \"$pairs\" | while read -r id p; do [ -n \"$p\" ] || continue; "
         "s=$(sed 's/^.*) //' /proc/$p/stat 2>/dev/null); [ -n \"$s\" ] || continue; set -- $s; "
         "printf 'PROC\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$id\" \"$p\" \"$1\" \"$7\" \"$(cat /proc/$p/wchan 2>/dev/null)\"; "
-        "printf 'STACK\\t%s\\t%s\\n' \"$p\" \"$(tr '\\n' '|' < /proc/$p/stack 2>/dev/null)\"; done; "
+        f"{_COMMON_THREAD_STACKS}; done; "
         # a dockerd umount waiting on writeback of a huge dirty page cache shows here (Mikhail, 21 Oct B300)
         "grep -E '^(Dirty|Writeback):' /proc/meminfo"
     )
@@ -4799,23 +4813,37 @@ class _CreateOwnSsh:
     create connects and lent to one user at a time (MaxSessions=1). The executor removes the validator's uploaded key
     EXECUTOR_UPLOADED_KEY_TTL_S (900 s) after its upload, and an open connection outlives that while a new dial does
     not: a create whose image step ran 17 min was refused its pod bridge's guard (8 Dec, 5e0e8399). Only when the
-    connection is gone (a user aborted it after a stall, or it never opened) does a user dial its own."""
+    connection is gone (a user aborted it after a stall, or it never opened) does its next user dial again, and that
+    one is kept for the users after it: by then the key may be gone."""
 
-    def __init__(self, dial: Callable[..., Any]):
+    def __init__(self, dial: Callable[..., Any], *, after: "Sequence[_CreateOwnSsh]" = ()):
+        # some hosts take four connections from one address: an extra one is dialled once the ones in `after` are up
+        self._after = after
         self._dial = dial
         self._lock = asyncio.Lock()
+        self._open()
+
+    def _open(self) -> None:
+        self._error: Exception | None = None
         self._ready: asyncio.Future = asyncio.get_running_loop().create_future()
         self._holder = asyncio.create_task(self._hold())
 
+    async def opened(self) -> bool:
+        return await asyncio.shield(self._ready) is not None
+
     async def _hold(self) -> None:
         try:
+            for needed in self._after:
+                if not await needed.opened():
+                    raise ConnectionError("the host refused a connection the create needs more")
             async with self._dial(
                 keepalive_interval=_CREATE_CONTAINER_SSH_KEEPALIVE_INTERVAL_SEC,
                 keepalive_count_max=_CREATE_CONTAINER_SSH_KEEPALIVE_COUNT_MAX,
             ) as ssh:
                 self._ready.set_result(ssh)
                 await asyncio.Event().wait()  # until the create ends
-        except Exception as exc:  # noqa: BLE001 - its users dial their own, and that dial's error is theirs
+        except Exception as exc:  # noqa: BLE001 - its next user dials again, and that dial's error is theirs
+            self._error = exc
             logger.warning(_m("Create's own SSH connection not opened", extra={"error": repr(exc)[:300]}))
         finally:
             if not self._ready.done():
@@ -4834,11 +4862,22 @@ class _CreateOwnSsh:
     async def __call__(self):
         async with self._lock:
             ssh = await asyncio.shield(self._ready)
-            if ssh is not None and not ssh.is_closed():
-                yield ssh
-                return
-        async with self._dial() as own_ssh:
-            yield own_ssh
+            if ssh is None or ssh.is_closed():
+                self._holder.cancel()
+                await asyncio.gather(self._holder, return_exceptions=True)
+                self._open()
+                ssh = await asyncio.shield(self._ready)
+                if ssh is None:
+                    raise self._error
+            yield ssh
+
+
+async def _on_extra_ssh(extra: _CreateOwnSsh, ssh_client: Any, work: Callable[[Any], Awaitable[Any]]) -> Any:
+    """``work`` on a connection that only keeps a stall off the create's others, or on the create's own session when the
+    host refused one more. That session is not aborted: the rollback needs it, and the key may be gone by then."""
+    if await extra.opened():
+        return await _on_own_ssh(extra, work)
+    return await work(ssh_client)
 
 
 async def _run_on_own_ssh_connection(
@@ -8482,7 +8521,7 @@ class DockerService:
                     "container_names": fillers,
                     "host_pid_view": host_pid_view,
                     "processes": [process._asdict() for process in processes[:20]],
-                    "stacks": [line.split("\t", 2)[1:] for line in lines if line.startswith("STACK\t")][:20],
+                    "stacks": [line.split("\t", 2)[1:] for line in lines if line.startswith("STACK\t")][:50],  # 8 GPU processes
                     "dirty_writeback": [line for line in lines if line.startswith(("Dirty:", "Writeback:"))],
                     "exiting": exiting,
                 }),
@@ -9789,7 +9828,7 @@ class DockerService:
         if kept_volume_ssh is None:
             result = await ssh_client.run(command, check=False)
         else:
-            result = await _on_own_ssh(kept_volume_ssh, lambda ssh: ssh.run(command, check=False))
+            result = await _on_extra_ssh(kept_volume_ssh, ssh_client, lambda ssh: ssh.run(command, check=False))
         if result.exit_status != 0:
             stderr = (result.stderr or "")[:200]
             stdout = (result.stdout or "")[:200]
@@ -14065,14 +14104,18 @@ class DockerService:
                     connections.callback(digest_lookup.cancel)
                 # DAH-6855: on a connection of its own, so it runs beside the SSH connect and the host reads; its answer
                 # is judged at the rental_egress step, before any container, volume or image on the node is touched.
-                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked
+                # An edit runs it at that step only: a read from before the memory guard must not get its pod parked. By
+                # then it has its pod guard's connection open and borrows it: some hosts take four from one address
                 check_rental_egress = partial(
                     require_rental_egress_rules,
-                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                    (lambda: connect_own_ssh())
+                    if local_volume
+                    else partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
                     executor_info,
                     keypair,
                     payload.miner_hotkey,
                     edit=bool(local_volume),
+                    lent=bool(local_volume),
                 )
                 early_egress_check: asyncio.Task[Callable[[], Awaitable[bool]] | None] | None = None
                 if not local_volume:
@@ -14107,6 +14150,8 @@ class DockerService:
                 # an edit's undo holds the pod's host start lock for its whole start, beside the guard's connection:
                 # one more connection of its own, opened now for the same reason
                 start_lock_ssh = None
+                # the rest only keep a stall off the connections above, and do without on a host that takes four
+                dial_own_ssh = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
                 kept_volume_ssh = None
                 cache_ssh = None
                 s3fs_ssh = None
@@ -14114,14 +14159,16 @@ class DockerService:
                     start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                     connections.push_async_callback(start_lock_ssh.aclose)
                     if removes_every_filler and payload.volume_limit_gb:
-                        cache_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                        cache_ssh = _CreateOwnSsh(dial_own_ssh, after=(connect_own_ssh, start_lock_ssh))
                         connections.push_async_callback(cache_ssh.aclose)
                     if payload.enable_volume_encryption and payload.workload_kind != WorkloadKind.FILLER:
                         # A stalled encryption read must leave the edit's rollback connections free.
-                        kept_volume_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                        kept_volume_ssh = _CreateOwnSsh(dial_own_ssh, after=(connect_own_ssh, start_lock_ssh))
                         connections.push_async_callback(kept_volume_ssh.aclose)
                 if external_volume_info:
-                    s3fs_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                    s3fs_ssh = _CreateOwnSsh(
+                        dial_own_ssh, after=(connect_own_ssh, *([start_lock_ssh] if start_lock_ssh else []))
+                    )
                     connections.push_async_callback(s3fs_ssh.aclose)
                 # ends once the swap below has settled the old container, which may have the same Volume
                 s3fs_turn = await connections.enter_async_context(AsyncExitStack())
@@ -14143,9 +14190,8 @@ class DockerService:
                 if payload.keep_container_layer:
                     if not local_volume:
                         raise LayerNotKept("no_volume", retry=False)
-                    layer_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
-                    connections.push_async_callback(layer_ssh.aclose)
-                    swap_class = partial(_KeepLayerSwap, connect=layer_ssh, pod_id=payload.pod_id)
+                    # the undo takes the start lock only after the layer session closed: both use one connection in turn
+                    swap_class = partial(_KeepLayerSwap, connect=start_lock_ssh, pod_id=payload.pod_id)
                 # DAH-2740: undoes a failed edit while this SSH session is still open
                 edit_swap = await connections.enter_async_context(
                     swap_class(
@@ -14866,7 +14912,7 @@ class DockerService:
                     async def take_sizing_turn() -> None:
                         if external_volume_info:
                             await s3fs_turn.enter_async_context(self._s3fs_volume_turn(
-                                payload, external_volume_info.name, default_extra, partial(_on_own_ssh, s3fs_ssh)
+                                payload, external_volume_info.name, default_extra, partial(_on_extra_ssh, s3fs_ssh, ssh_client)
                             ))
                         lock = inflight_creates.volume_sizing_locks.setdefault(executor_key(payload), asyncio.Lock())
                         await volume_sizing_turn.enter_async_context(lock)
@@ -14907,7 +14953,9 @@ class DockerService:
                     async with asyncio.timeout(CACHE_RECLAIM_TIMEOUT_SECONDS):
                         if cache_ssh:
                             try:
-                                reclaimed_cache_volumes = await _on_own_ssh(cache_ssh, reclaim_cache)
+                                reclaimed_cache_volumes = await _on_extra_ssh(
+                                    cache_ssh, ssh_client, lambda ssh: reclaim_cache(ssh_client=ssh)
+                                )
                             except (asyncssh.Error, OSError) as exc:
                                 logger.warning("Cache reclaim SSH connection failed (%s)", type(exc).__name__)
                         else:
@@ -15002,8 +15050,9 @@ class DockerService:
                 ):
                     current_step = "encrypted_volume_check"
                     try:
-                        volume_check = _on_own_ssh(
+                        volume_check = _on_extra_ssh(
                             kept_volume_ssh,
+                            ssh_client,
                             lambda ssh: self._volume_holds_gocryptfs(ssh, payload.local_volume, default_extra),
                         )
                         holds_gocryptfs = await asyncio.wait_for(volume_check, VOLUME_SIZING_TIMEOUT_SECONDS)
@@ -15204,8 +15253,8 @@ class DockerService:
                     current_step = "external_volume_creation"
                     sysbox_subuid_base: int | None = None
                     if payload.is_sysbox:
-                        owner_read = _on_own_ssh(
-                            s3fs_ssh, partial(self.resolve_sysbox_subuid_base, log_extra=default_extra)
+                        owner_read = _on_extra_ssh(
+                            s3fs_ssh, ssh_client, partial(self.resolve_sysbox_subuid_base, log_extra=default_extra)
                         )
                         sysbox_subuid_base = await asyncio.wait_for(owner_read, _HOST_READ_TIMEOUT_SECONDS)
                     create_volume = partial(
@@ -15215,7 +15264,7 @@ class DockerService:
                         log_tag=log_tag,
                         sysbox_subuid_base=sysbox_subuid_base,
                     )
-                    setup = _on_own_ssh(s3fs_ssh, lambda ssh: create_volume(ssh_client=ssh))
+                    setup = _on_extra_ssh(s3fs_ssh, ssh_client, lambda ssh: create_volume(ssh_client=ssh))
                     success, _ = await asyncio.wait_for(setup, S3FS_SETUP_TIMEOUT_SECONDS)
                     if success:
                         # Add profiler for docker volume creation
@@ -19070,7 +19119,7 @@ class DockerService:
 
         Retrying the same `rm -f` every 10 min failed 4 times in ticket-0287 and left the orphan
         holding the rental ports. Kill its init + shim over SSH (the executor runs pid: host,
-        privileged), then remove once more; a second failure propagates as before.
+        privileged), then remove once more; a second failure is raised with the first refusal.
         """
         try:
             return await self._force_remove_container(docker_client, payload, log)
@@ -19082,12 +19131,17 @@ class DockerService:
                 container_name=payload.container_name,
                 error=str(exc),
             )
-        killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
-        log.info("Killed the container's processes", result=(killed.stdout or "").strip())
-        if DockerCommand.processes_left(killed.stdout):
-            # removing the container now would confirm a delete while its processes still run on the host
-            raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
-        return await self._force_remove_container(docker_client, payload, log)
+            refusal = str(exc)
+        try:
+            killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
+            log.info("Killed the container's processes", result=(killed.stdout or "").strip())
+            if DockerCommand.processes_left(killed.stdout):
+                # removing the container now would confirm a delete while its processes still run on the host
+                raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
+            return await self._force_remove_container(docker_client, payload, log)
+        except Exception as exc:
+            # DAH-9270: the backend reads a bare dropped link as a node that never answered; dockerd did answer
+            raise RuntimeError(f"{refusal}; then: {exc}") from exc
 
     async def _reset_leftover_clock_locks_before_create(
         self, ssh_client, payload: ContainerCreateRequest, default_extra: dict

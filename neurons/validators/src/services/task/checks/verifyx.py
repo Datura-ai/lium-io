@@ -29,6 +29,7 @@ from ..check_schedule import CheckSchedule, Measurement
 from ..invalidation import VERIFYX_RULE
 from ..messages import VerifyXMessages as Msg, render_message, shown
 from ..pipeline import CheckResult, Context
+from .disk_space import kept_volume_note
 from .rental_probe import has_standing_failure
 from .network_ema import compute_ema
 from .task_time import task_seconds_left
@@ -550,12 +551,16 @@ class VerifyXCheck:
             diagnostics.get("failure_class"), Msg.VERIFY_FAILED
         )
         what: dict[str, Any] = {"errors": error_message, **diagnostics}
+        # the storage verdict, not the error text: a disk write error is the node's own wording
+        storage = (result.data or {}).get("hard_disk") or {}
+        note = kept_volume_note(ctx) if storage.get("success") is False else ""
 
         event = render_message(
             template,
             ctx=ctx,
             check_id=self.check_id,
             what=what,
+            remediation=note + template.remediation,
         )
 
         return CheckResult(passed=False, event=event)
